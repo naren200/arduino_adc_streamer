@@ -119,7 +119,7 @@ def test_controller_unloaded_stage_preserves_plan_raw_evidence_and_replay(tmp_pa
     rig[1].scan.force = lambda t: 0.
     measure(ctl)
     assert ctl.last_unloaded["status"] == "qualified"
-    assert ctl.last_unloaded_result.duration_s < 7
+    assert 30 <= ctl.last_unloaded_result.duration_s < 31
     assert ctl.last_weight_result.duration_s > 15  # later zero captures must not replace the weight plot's samples
     assert Path(trial.capture_file).read_bytes() == raw
 
@@ -185,6 +185,53 @@ def test_linear_section_search_rejects_startup_curve_and_checks_later_data():
     assert abs(late["check_corrected_q_rate_c_per_s"]) < 1e-12
 
 
+def adaptive_samples(profile, duration=60.):
+    model = fm.RouteModel((2, 0), 470e3, 100e-12, 1.25, .08, .01, .001, 0., 1.2)
+    t = np.arange(0., duration + .002, .002)
+    tc = np.full(len(t), 1.5e-6)
+    voltage = np.full(len(t), 1.2)
+    for k in range(1, len(t)):
+        voltage[k] = fm.predict(model, voltage[k-1], tc[k]) + profile(t[k])
+    return model, {"t": t, "volts": voltage, "tc": tc}
+
+
+def test_adaptive_training_moves_windows_past_slow_startup_and_validates_later_data():
+    model, data = adaptive_samples(lambda t: .0002 + .0008 * np.exp(-t / 8))
+    args = dict(window_s=20, min_settle_s=10, model_basis="model", signature="scan",
+                max_rate_error_c_per_s=1e-12)
+    early = zero.analyse_linear({model.ref:model}, {model.ref:data}, end_s=30, **args)
+    late = zero.analyse_linear({model.ref:model}, {model.ref:data}, end_s=60, **args)
+    assert early["status"] == "rejected"
+    assert late["status"] == "qualified"
+    assert late["fit_window_s"] == (40,50) and late["check_window_s"] == (50,60)
+    with pytest.raises(fm.ModelError, match="settling"):
+        zero.analyse_linear({model.ref:model}, {model.ref:data}, end_s=29, **args)
+
+
+def test_opposite_channel_changes_below_old_voltage_floor_do_not_cancel():
+    from dataclasses import replace
+    model, data = adaptive_samples(lambda t: .0005 + (20e-6 if t >= 20 else 0), duration=31)
+    other = replace(model, ref=(2,1))
+    result = zero.analyse_linear({model.ref:model,other.ref:other}, {model.ref:data,other.ref:data},
+        end_s=30, window_s=20, min_settle_s=10, model_basis="model", signature="scan",
+        max_rate_error_c_per_s=1.5e-12, route_polarity={model.ref:1,other.ref:-1})
+    assert abs(result["check_corrected_q_rate_c_per_s"]) < 1e-22
+    assert all(row["stable"] for row in result["routes"].values())
+    assert result["status"] == "rejected"
+    assert result["slope_change_bound_c_per_s"] > 1.5e-12
+    assert any("combined" in reason for reason in result["reasons"])
+
+
+def test_changing_check_window_is_rejected_even_if_its_average_matches_training():
+    model, data = adaptive_samples(lambda t: .0005 + (20e-6 if 20<=t<25 else -20e-6 if t>=25 else 0), duration=31)
+    result = zero.analyse_linear({model.ref:model}, {model.ref:data}, end_s=30, window_s=20,
+        min_settle_s=10, model_basis="model", signature="scan", max_rate_error_c_per_s=1e-12)
+    row = result["routes"]["2:0"]
+    assert abs(row["check_q_rate_c_per_s"]-row["q_rate_c_per_s"]) < 1e-13
+    assert row["check_half_change_c_per_s"] > 1e-12
+    assert result["status"] == "rejected"
+
+
 def test_charge_rate_correction_uses_actual_visit_time_and_preserves_force():
     model = fm.RouteModel((2, 0), 470e3, 100e-12, 1.25, .08, .01, .001)
     dt = np.resize([.001, .003, .002], 3000)
@@ -217,7 +264,7 @@ def test_continuous_drift_pretest_arms_weight_without_restarting_capture(tmp_pat
     assert ctl.unloaded_correction["correction_kind"] == "charge_rate"
     assert ctl.wizard.phase == fc.BASELINE and ctl.trials == []
     origin = ctl.wizard.marks["capture_start"]
-    assert origin >= 8
+    assert origin >= 30
     advance_to(ctl, origin + ctl.baseline_s + .05)
     assert ctl.wizard.phase == fc.PLACE_ARMED
     place = ctl.now + .1
@@ -257,7 +304,8 @@ def test_continuous_drift_pretest_arms_weight_without_restarting_capture(tmp_pat
     ctl.cancel_trial()
 
 
-def test_unstable_continuous_pretest_times_out_without_fitting_the_transient(tmp_path, monkeypatch):
+@pytest.mark.parametrize("continuous", [False, True])
+def test_unstable_continuous_pretest_times_out_without_fitting_the_transient(tmp_path, monkeypatch, continuous):
     from test_force_session import make_rig, make_controller
     from captest import force_session as fs
     gm = sensor_groups.resolve("TestBoard_7953")
@@ -268,7 +316,7 @@ def test_unstable_continuous_pretest_times_out_without_fitting_the_transient(tmp
     monkeypatch.setattr(fs, "LINEAR_SETTLE_TIMEOUT_S", 8.)
     monkeypatch.setattr(zero, "analyse_linear", lambda *a, **kw: {
         "status": "rejected", "reasons": ["slope changing"], "routes": {}})
-    ctl.start_trial(unloaded_duration_s=6, linear_pretest=True)
+    ctl.start_trial(unloaded_duration_s=30, linear_pretest=continuous)
     assert "Waiting for enough quiet samples" in ctl.drift_precheck_message()
     assert "Waiting for enough quiet samples" in ctl.drift_precheck_message()
     for _ in range(100000):
@@ -278,6 +326,45 @@ def test_unstable_continuous_pretest_times_out_without_fitting_the_transient(tmp
     assert ctl.session is None and ctl.last_unloaded["status"] == "rejected"
     assert ctl.unloaded_correction == previous and ctl.trials == []
     assert ctl.wizard.current.mass_g == 50
+
+
+def test_standalone_training_keeps_waiting_and_preserves_previous_until_later_windows_pass(tmp_path, monkeypatch):
+    from test_force_session import make_rig, make_controller, advance_to
+    gm = sensor_groups.resolve("TestBoard_7953")
+    ctl = make_controller(gm, make_rig(gm,noise=0), tmp_path)
+    measure(ctl)
+    previous = copy.deepcopy(ctl.unloaded_correction)
+    original = zero.analyse_linear
+    def settling(*args, **kwargs):
+        record = original(*args, **kwargs)
+        if kwargs['end_s'] < 35:
+            record.update(status="rejected", reasons=["startup still changing"])
+        return record
+    monkeypatch.setattr(zero,"analyse_linear",settling)
+    ctl.start_trial(unloaded_duration_s=30)
+    session = ctl.session
+    advance_to(ctl,31.)
+    assert ctl.session is session and ctl.last_unloaded["status"] == "rejected"
+    assert ctl.unloaded_correction == previous
+    advance_to(ctl,36.)
+    assert ctl.session is None and ctl.last_unloaded["status"] == "qualified"
+    assert ctl.unloaded_correction["fit_window_s"][0] >= 15
+    assert ctl.unloaded_correction["training_mode"] == "unloaded_only"
+
+
+def test_new_adaptive_correction_preserves_loading_hold_and_removal():
+    models, samples = synthetic(duration=31)
+    result = zero.analyse_linear(models,samples,end_s=30,window_s=20,min_settle_s=10,
+        model_basis="model",signature="scan",max_rate_error_c_per_s=1e-12)
+    _, loaded = synthetic(duration=18,with_weight=True)
+    marks=fc.Marks((.3,2.5),3.,3.7,14.,14.7)
+    trial=fc.analyze_trial(fc.Capture(loaded),models,marks,50,1,
+        fixed_bias=zero.bias_values(result),fixed_drift=zero.drift_values(result),bias_source="adaptive-test")
+    assert result["status"] == "qualified" and trial.accepted, trial.reasons
+    expected=.05*fm.STANDARD_GRAVITY*300e-12
+    assert trial.events[0].plain_delta_q == pytest.approx(expected,rel=1e-8)
+    assert trial.events[1].plain_delta_q == pytest.approx(-expected,rel=1e-8)
+    assert abs(trial.hold_drift_c_per_s) < 1e-20
 
 
 def test_recording_prefix_is_valid_after_append_but_detects_changed_training_data(tmp_path):

@@ -28,7 +28,7 @@ from collections import deque
 import struct
 import time
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -89,6 +89,7 @@ class ScanConfig:
     lag_us: int = 0                          # idle time added after every sweep
     spi_clock_hz: int = 20_000_000
     vmid_frames: int = 1
+    record_routes: Tuple[Tuple[int, int], ...] = ()  # optional telemetry subset; scan unchanged
 
     def __post_init__(self) -> None:
         if not self.routes or len(self.routes) > MAX_ROUTES:
@@ -106,6 +107,13 @@ class ScanConfig:
             raise CaptureError("capture protocol 1 resets with exactly one Vmid frame per route")
         if not 0 <= self.lag_us <= 1_000_000:
             raise CaptureError("lag must be 0..1000000 us")
+        if self.record_routes and (len(set(self.record_routes)) != len(self.record_routes) or
+                tuple(r for r in self.routes if r in self.record_routes) != self.record_routes):
+            raise CaptureError("record routes must be a unique subset in scan order")
+
+    @property
+    def wire_routes(self):
+        return self.record_routes or self.routes
 
     @classmethod
     def for_routes(cls, routes: Sequence[Tuple[int, int]], **kw) -> "ScanConfig":
@@ -121,6 +129,8 @@ class ScanConfig:
         lines = ["capcfg begin %d %d %d %d*" % (self.gap_ns, self.first_clock_delay_ns,
                                                 self.lag_us, self.vmid_frames)]
         lines += ["capcfg route %d %d*" % r for r in self.routes]
+        if self.record_routes:
+            lines += ["capcfg emit %d*" % self.routes.index(r) for r in self.record_routes]
         lines.append("capcfg commit*")
         return lines
 
@@ -142,7 +152,8 @@ class ScanConfig:
         return {"routes": [list(r) for r in self.routes], "gap_ns": self.gap_ns,
                 "first_clock_delay_ns": self.first_clock_delay_ns, "lag_us": self.lag_us,
                 "spi_clock_hz": self.spi_clock_hz, "vmid_frames": self.vmid_frames,
-                "signature": self.signature()}
+                "signature": self.signature(),
+                **({"record_routes": [list(r) for r in self.record_routes]} if self.record_routes else {})}
 
 
 def schedule_mismatches(manifest_signature: str, config: ScanConfig) -> List[str]:
@@ -265,17 +276,19 @@ class CaptureAssembler:
     """Validates chunks in order and accumulates the kept routes' samples."""
 
     def __init__(self, config: ScanConfig, span_volts: float = 2.5, bits: int = 12,
-                 keep_routes: Optional[Sequence[Tuple[int, int]]] = None, expected_boot: Optional[int] = None):
+                 keep_routes: Optional[Sequence[Tuple[int, int]]] = None, expected_boot: Optional[int] = None,
+                 on_samples=None):
         self.config = config
         self.span = span_volts
         self.bits = bits
-        self.keep = tuple(keep_routes) if keep_routes is not None else config.routes
-        missing = [r for r in self.keep if r not in config.routes]
+        self.on_samples = on_samples
+        self.keep = tuple(keep_routes) if keep_routes is not None else config.wire_routes
+        missing = [r for r in self.keep if r not in config.wire_routes]
         if missing:
             raise CaptureError("kept routes %s are not in the scan" % missing)
-        self._cols = [config.routes.index(r) for r in self.keep]
+        self._cols = [config.wire_routes.index(r) for r in self.keep]
         self._adc_cols: Dict[int, List[int]] = {}
-        for i, (adc, _) in enumerate(config.routes):
+        for i, (adc, _) in enumerate(config.wire_routes):
             self._adc_cols.setdefault(adc, []).append(i)
         self.problems: List[Problem] = []
         self.session: Optional[int] = None
@@ -290,6 +303,8 @@ class CaptureAssembler:
         self.sweeps = 0
         self._t: List[np.ndarray] = []
         self._tc: List[np.ndarray] = []
+        self._toff: List[np.ndarray] = []         # off time before each visit (s), NaN for the first
+        self._last_rel: Optional[np.ndarray] = None
         self._v: List[np.ndarray] = []
         self._ok: List[np.ndarray] = []
         self._vm: List[np.ndarray] = []
@@ -297,8 +312,8 @@ class CaptureAssembler:
         self._all_t_rel: List[np.ndarray] = []      # (n_sweeps, n_routes) seconds, for revisit stats
         self._tc_all: List[np.ndarray] = []
         self._vd_ref: Dict[int, float] = {}
-        self.tag_errors = {r: 0 for r in config.routes}
-        self.reset_failures = {r: 0 for r in config.routes}
+        self.tag_errors = {r: 0 for r in config.wire_routes}
+        self.reset_failures = {r: 0 for r in config.wire_routes}
         self.latest_time_s = 0.0
         self._since_merge = 0
         self.lock = threading.RLock()     # a worker feeds chunks while the GUI takes snapshots
@@ -343,9 +358,9 @@ class CaptureAssembler:
             self._feed(chunk)
 
     def _feed(self, chunk: Chunk) -> None:
-        if chunk.n_routes != len(self.config.routes):
+        if chunk.n_routes != len(self.config.wire_routes):
             self._problem(FIRMWARE, "chunk has %d routes, the scan has %d"
-                          % (chunk.n_routes, len(self.config.routes)))
+                          % (chunk.n_routes, len(self.config.wire_routes)))
             return
         if self.session is None:
             self.session = chunk.session
@@ -375,6 +390,8 @@ class CaptureAssembler:
         self._last_dropped = chunk.dropped_total
         if chunk.flags & FLAG_ERROR:
             self._problem(FIRMWARE, "the board reported a transfer error", chunk.first_sweep)
+        if chunk.flags & FLAG_TAG_ERRORS:
+            self._problem(TAG, "the board reported a wrong tag in the full scan", chunk.first_sweep)
         if chunk.flags & FLAG_FINAL:
             self.finished = True
         if chunk.n_sweeps == 0:
@@ -390,6 +407,12 @@ class CaptureAssembler:
         conn = (cycles[:, :, 0] - self._origin) / float(self.cpu_hz)
         rel = (cycles[:, :, 1] - self._origin) / float(self.cpu_hz)
         tc = rel - conn
+        # Off time of a visit: its connection minus the previous visit's release of the same
+        # route (the previous sweep, also across chunks). The very first visit has none.
+        previous = np.vstack([self._last_rel if self._last_rel is not None
+                              else np.full((1, n_rt), np.nan), rel[:-1]])
+        toff = conn - previous
+        self._last_rel = rel[-1:].copy()
         sensor_code = (c.sensor & 0x0FFF).astype(np.float64)
         sensor_tag = (c.sensor >> 12).astype(np.int64)
         vmid_code = (c.vmid & 0x0FFF).astype(np.float64)
@@ -397,7 +420,7 @@ class CaptureAssembler:
         lsb = self.span / float(1 << self.bits)
         volts = sensor_code * lsb
         vmid_v = vmid_code * lsb
-        channels = np.array([ch for _, ch in self.config.routes])
+        channels = np.array([ch for _, ch in self.config.wire_routes])
         tag_ok = (sensor_tag == channels[None, :]) & (vmid_tag == protocol.VMID_CHANNEL)
         # Vmid reference per ADC: its median over the first sweeps seen (self-referenced), so
         # a reset that did not return the node to Vmid shows as a deviation.
@@ -408,7 +431,7 @@ class CaptureAssembler:
                 self._vd_ref[adc] = float(np.median(block))
             reset_ok[:, cols] = np.abs(block - self._vd_ref[adc]) <= RESET_TOLERANCE_V
             self._vmid_all[adc].append(block.reshape(-1))
-        for i, route in enumerate(self.config.routes):
+        for i, route in enumerate(self.config.wire_routes):
             bad_tags = int((~tag_ok[:, i]).sum())
             bad_reset = int((~reset_ok[:, i]).sum())
             if bad_tags:
@@ -426,9 +449,15 @@ class CaptureAssembler:
         cols = self._cols
         self._t.append(rel[:, cols].T.copy())            # (kept route, sweeps)
         self._tc.append(tc[:, cols].T.copy())
+        self._toff.append(toff[:, cols].T.copy())
         self._v.append(volts[:, cols].T.copy())
         self._ok.append(valid[:, cols].T.copy())
         self._vm.append(vmid_v[:, cols].T.copy())
+        if self.on_samples is not None and not self.problems:
+            self.on_samples({ref: {"t": rel[:, col].copy(), "tc": tc[:, col].copy(),
+                "toff": toff[:, col].copy(), "volts": volts[:, col].copy(),
+                "valid": valid[:, col].copy(), "vmid_volts": vmid_v[:, col].copy()}
+                for ref,col in zip(self.keep,cols)})
         self._all_t_rel.append(rel)
         self._tc_all.append(tc)
         self.sweeps += n_sw
@@ -443,7 +472,7 @@ class CaptureAssembler:
         n, self._since_merge = self._since_merge, 0
         if n < 2:
             return
-        for pieces, axis in ((self._t, 1), (self._tc, 1), (self._v, 1), (self._ok, 1), (self._vm, 1),
+        for pieces, axis in ((self._t, 1), (self._tc, 1), (self._toff, 1), (self._v, 1), (self._ok, 1), (self._vm, 1),
                              (self._all_t_rel, 0), (self._tc_all, 0)):
             tail = pieces[-n:]
             pieces[-n:] = [np.concatenate(tail, axis=axis)]
@@ -459,11 +488,11 @@ class CaptureAssembler:
             if not self._t:
                 return {}, 0
             self._merge_tail()                    # also joins the statistics' pieces
-            t, tc, v, ok, vm = (np.concatenate(p, axis=1) for p in
-                                (self._t, self._tc, self._v, self._ok, self._vm))
+            t, tc, toff, v, ok, vm = (np.concatenate(p, axis=1) for p in
+                                      (self._t, self._tc, self._toff, self._v, self._ok, self._vm))
             # keep the joined arrays as the only pieces: the next snapshot joins just the news
-            self._t, self._tc, self._v, self._ok, self._vm = [t], [tc], [v], [ok], [vm]
-            samples = {ref: {"t": t[i], "volts": v[i], "tc": tc[i], "valid": ok[i],
+            self._t, self._tc, self._toff, self._v, self._ok, self._vm = [t], [tc], [toff], [v], [ok], [vm]
+            samples = {ref: {"t": t[i], "volts": v[i], "tc": tc[i], "toff": toff[i], "valid": ok[i],
                              "vmid_volts": vm[i]} for i, ref in enumerate(self.keep)}
             return samples, self.sweeps
 
@@ -478,12 +507,13 @@ class CaptureAssembler:
         if self._t:
             t = np.concatenate(self._t, axis=1)
             tc = np.concatenate(self._tc, axis=1)
+            toff = np.concatenate(self._toff, axis=1)
             v = np.concatenate(self._v, axis=1)
             ok = np.concatenate(self._ok, axis=1)
             vm = np.concatenate(self._vm, axis=1)
             for i, ref in enumerate(self.keep):
-                samples[ref] = {"t": t[i], "volts": v[i], "tc": tc[i], "valid": ok[i],
-                                "vmid_volts": vm[i]}
+                samples[ref] = {"t": t[i], "volts": v[i], "tc": tc[i], "toff": toff[i],
+                                "valid": ok[i], "vmid_volts": vm[i]}
         vd = {}
         for adc, parts in self._vmid_all.items():
             if parts:
@@ -495,7 +525,7 @@ class CaptureAssembler:
         if include_timing and self._all_t_rel:
             rel = np.concatenate(self._all_t_rel, axis=0)
             tc_all = np.concatenate(self._tc_all, axis=0)
-            for i, route in enumerate(self.config.routes):
+            for i, route in enumerate(self.config.wire_routes):
                 if len(rel) > 1:
                     revisit[route] = float(np.median(np.diff(rel[:, i])) * 1e6)
                 tcs[route] = float(np.median(tc_all[:, i]) * 1e6)
@@ -557,7 +587,7 @@ def replay_file(path, keep_routes=None, span_volts: float = 2.5) -> CaptureResul
     cfg = head["config"]
     config = ScanConfig(tuple(tuple(r) for r in cfg["routes"]), cfg["gap_ns"],
                         cfg["first_clock_delay_ns"], cfg["lag_us"], cfg["spi_clock_hz"],
-                        cfg["vmid_frames"])
+                        cfg["vmid_frames"], tuple(tuple(r) for r in cfg.get("record_routes", [])))
     asm = CaptureAssembler(config, span_volts, keep_routes=keep_routes)
     pos += 4 + n
     while pos < len(data):
@@ -649,12 +679,19 @@ class CaptureSession:
     def __init__(self, client, config: ScanConfig, keep_routes: Sequence[Tuple[int, int]],
                  record_path=None, span_volts: float = 2.5, meta: Optional[dict] = None,
                  poll_timeout: float = 0.2, max_chunks_per_poll: int = 32,
-                 background_read: bool = False, receive_queue_bytes: int = RECEIVE_QUEUE_BYTES):
+                 background_read: bool = False, receive_queue_bytes: int = RECEIVE_QUEUE_BYTES,
+                 prefer_filtered: bool = False, on_samples=None, poll_budget_s: Optional[float] = None):
         self.client = client
         self.max_chunks_per_poll = max_chunks_per_poll
+        self.poll_budget_s = poll_budget_s
         self.config = config
-        self.assembler = CaptureAssembler(config, span_volts, keep_routes=keep_routes)
-        self.recorder = ChunkRecorder(record_path, config, meta) if record_path else None
+        self.on_samples = on_samples
+        self.assembler = CaptureAssembler(config, span_volts, keep_routes=keep_routes, on_samples=on_samples)
+        self.recorder = None  # header must describe the negotiated telemetry subset
+        self._record_path, self._record_meta = record_path, meta
+        self._keep_routes, self._span_volts = tuple(keep_routes), span_volts
+        self.prefer_filtered = prefer_filtered
+        self.capabilities = {}
         self.poll_timeout = poll_timeout
         self.running = False
         self.stopping = False
@@ -667,8 +704,18 @@ class CaptureSession:
         if self.closed:
             raise CaptureError("session already finished")
         self.client.resync()                      # nothing stale from an earlier capture
-        self.client.capture_require()
-        self.client.capture_configure(self.config)
+        self.capabilities = self.client.capture_require() or {}
+        if self.prefer_filtered and int(self.capabilities.get("route_filter", 0)) == 1:
+            self.config = replace(self.config, record_routes=tuple(r for r in self.config.routes if r in self._keep_routes))
+            self.assembler = CaptureAssembler(self.config, self._span_volts, keep_routes=self._keep_routes,
+                                              on_samples=self.on_samples)
+        elif self.config.record_routes and not int(self.capabilities.get("route_filter", 0)):
+            raise CaptureUnavailable("filtered capture needs CapTest firmware 1.7.0 or newer")
+        configured = self.client.capture_configure(self.config) or {}
+        if self.config.record_routes and int(configured.get("record_routes", -1)) != len(self.config.wire_routes):
+            raise CaptureError("firmware did not confirm the requested telemetry route count")
+        if self._record_path:
+            self.recorder = ChunkRecorder(self._record_path, self.config, self._record_meta)
         self.client.capture_start(max_sweeps)
         self.running = True
         if self._background_read:
@@ -690,6 +737,7 @@ class CaptureSession:
         if not self.running:
             return 0
         n = 0
+        deadline = time.monotonic() + self.poll_budget_s if self.poll_budget_s is not None else None
         try:
             for kind, payload in self._items():
                 if kind == "chunk":
@@ -697,7 +745,7 @@ class CaptureSession:
                         self.recorder.write(payload)
                     self.assembler.feed_bytes(payload)
                     n += 1
-                    if n >= self.max_chunks_per_poll:
+                    if n >= self.max_chunks_per_poll or (deadline is not None and time.monotonic() >= deadline):
                         break                       # keep each call short; the caller polls again
                 elif kind == "ack":
                     self.running = False            # the device finished (max sweeps / stop)

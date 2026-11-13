@@ -28,7 +28,11 @@ FLAG_INCOMPLETE = 1 << 2
 FLAG_TAG_ERRORS = 1 << 3
 FLAG_CONTINUE_MODE = 1 << 4
 FLAG_ALTERNATE = 1 << 5
+FLAG_OFFSTATE = 1 << 6             # capoff (firmware 1.5.0): prepare / disconnected wait / probe
 MAX_RUN_FRAMES = 8
+MAX_OFF_WAIT_US = 60_000_000       # longest disconnected wait of one capoff (firmware limit)
+OFFSTATE_MIN_FIRMWARE = (1, 5, 0)
+OFFSTATE_PREP_MIN_FIRMWARE = (1, 6, 0)
 
 _HEADER = struct.Struct("<2sBBBBHHBBIIIIIIIIIIHH")
 assert _HEADER.size == HEADER_BYTES
@@ -298,3 +302,86 @@ def timestamps_to_seconds(timestamps: np.ndarray, cpu_hz: float, origin_index: i
     # frames before the origin.
     deltas = np.where(deltas >= 1 << 31, deltas - (1 << 32), deltas)
     return deltas.astype(np.float64) / float(cpu_hz)
+
+
+# ------------------------------------------------------------ off-state (capoff, 1.5.0)
+
+def format_offstate_command(adc: int, channel: int, prep_frames: int, wait_us: int,
+                            probe_frames: int, park_us: int, gap_ns: int, sensor_run: int,
+                            vmid_run: int, first_clock_delay_ns: Optional[int] = None,
+                            prep_hold_us: int = 0) -> str:
+    """capoff: park, `prep_frames` capalt-style commands that charge the sensor near V_D,
+    release, a disconnected wait of `wait_us` (no reads, no recharge of that sensor), then
+    `probe_frames` capalt-style commands with the same timing. Both frame counts are whole
+    multiples of sensor_run + vmid_run. One packet comes back (prep frames, then probe frames)."""
+    text = "capoff %d %d %d %d %d %d %d %d %d" % (
+        adc, channel, prep_frames, wait_us, probe_frames, park_us, gap_ns, sensor_run, vmid_run)
+    if first_clock_delay_ns is not None or prep_hold_us:
+        text += " %d" % (25 if first_clock_delay_ns is None else first_clock_delay_ns)
+    if prep_hold_us:
+        text += " %d" % prep_hold_us
+    return text + "*"
+
+
+@dataclass
+class OffStateBurst:
+    """One decoded capoff reply: the combined packet plus the firmware's off-state line.
+
+    Frames 0 .. prep_frames+1 are the preparation phase, the rest the probe phase; inside a
+    phase frame j >= 2 returns the sample of command j - 2 (as in any burst). ``gap_cycles`` is
+    the firmware's 64-bit cycle count from the last preparation frame to the first probe
+    frame (it spans every wrap of the 32-bit counter), so the off time is unambiguous."""
+
+    burst: BurstData
+    prep_frames: int            # commands of the preparation phase
+    probe_frames: int
+    sensor_run: int
+    vmid_run: int
+    wait_requested_us: int
+    gap_cycles: int
+    park_frames_probe: int = 0
+    prep_hold_cycles: int = 0
+
+    @property
+    def prep_offset(self) -> int:
+        return 0
+
+    @property
+    def probe_offset(self) -> int:
+        return self.prep_frames + LEAD_FRAMES
+
+    @property
+    def cycle(self) -> int:
+        return self.sensor_run + self.vmid_run
+
+    def valid_layout(self) -> bool:
+        length = self.cycle
+        total = self.prep_frames + self.probe_frames + 2 * LEAD_FRAMES
+        return (length > 0 and self.prep_frames % length == 0 and self.probe_frames % length == 0
+                and self.prep_frames >= length and self.probe_frames >= length
+                and self.burst.n_frames == total)
+
+
+def parse_offstate_info(line: str) -> Dict[str, int]:
+    """'# capoff prep=.. probe=.. ... gap_hi=.. gap_lo=..' -> integers (gap_cycles combined)."""
+    values = parse_key_values(line)
+    try:
+        out = {key: int(values[key]) for key in
+               ("prep", "probe", "sensor_run", "vmid_run", "wait_us", "gap_hi", "gap_lo")}
+    except (KeyError, ValueError) as exc:
+        raise FormatError("not a capoff line: %r" % line) from exc
+    out["gap_cycles"] = (out["gap_hi"] << 32) | out["gap_lo"]
+    out["probe_park_frames"] = int(values.get("probe_park", 0))
+    out["prep_hold_cycles"] = (int(values.get("prep_hold_hi", 0)) << 32) | int(values.get("prep_hold_lo", 0))
+    return out
+
+
+def offstate_burst_from(packet: bytes, info_line: str) -> OffStateBurst:
+    info = parse_offstate_info(info_line)
+    burst = decode_burst_packet(packet)
+    result = OffStateBurst(burst, info["prep"], info["probe"], info["sensor_run"],
+                           info["vmid_run"], info["wait_us"], info["gap_cycles"],
+                           info["probe_park_frames"], info["prep_hold_cycles"])
+    if not result.valid_layout():
+        raise FormatError("capoff packet layout does not match its info line")
+    return result

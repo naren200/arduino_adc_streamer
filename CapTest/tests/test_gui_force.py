@@ -9,7 +9,7 @@ import pytest
 
 QtWidgets = pytest.importorskip("PyQt6.QtWidgets")
 
-from captest import force_calibration as fc, force_export as fx, gui
+from captest import force_calibration as fc, force_export as fx, force_model as fm, gui
 
 
 @pytest.fixture(scope="module")
@@ -17,8 +17,16 @@ def app():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def isolated_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("CAPTEST_SETTINGS_DIR", str(tmp_path / "settings"))
+    monkeypatch.setenv("CAPTEST_RESULTS_DIR", str(tmp_path / "results"))
+
+
 @pytest.fixture
 def window(app, tmp_path, monkeypatch):
+    # Existing simulator scenarios contain no constant-current leakage.
+    monkeypatch.setattr(fm, "DEFAULT_OFF_LEAKAGE_PC_PER_S", 0)
     monkeypatch.setenv("CAPTEST_RESULTS_DIR", str(tmp_path / "results"))
     win = gui.MainWindow()
     win.sim_virtual_clock = True
@@ -48,6 +56,51 @@ def measure_group(window, app, array=1, pzt="PZT1"):
     app.processEvents()
 
 
+def test_default_current_control_zeroing_live_residuals_and_saved_package_value(app, tmp_path, monkeypatch):
+    from captest import force_calibration_panel
+    import json
+    monkeypatch.setenv("CAPTEST_RESULTS_DIR", str(tmp_path))
+    win = gui.MainWindow()
+    win.save_board_state = lambda: None
+    try:
+        panel = win.force_panel
+        assert panel.off_leakage_spin.value() == 150
+        win.sim_virtual_clock = True
+        win.sim_check.setChecked(True)
+        win.connect_device()
+        measure_group(win, app)
+        assert panel.add_results_to_file(str(tmp_path / "full.json"))
+        assert panel.prepare()
+        ctl = panel.controller
+        assert ctl.off_leakage_pc_per_s == 150 and len(ctl.leakage_models) == 5
+        ctl.start_trial(unloaded_duration_s=6)
+        while ctl.now < 1:
+            ctl.tick()
+        assert ctl.live_view() is not None
+        samples = ctl.session.assembler.result().samples
+        assert force_calibration_panel._residual_data(ctl.models, samples, ctl.leakage_models)
+        ctl.cancel_trial()
+        panel.off_leakage_spin.setValue(0)
+        assert pump(app, lambda: panel._offline_worker is not None and not panel._offline_worker.isRunning())
+        app.processEvents()
+        assert ctl.off_leakage_pc_per_s == 0 and not ctl.leakage_models
+        saved = fx.ForceInputs.load(tmp_path / "full.json")
+        assert saved.off_leakage_pc_per_s("A1_PZT1") == 0
+        assert saved.off_leakage_pc_per_s("A1_PZT3") == 150
+        small = json.loads(saved.sensor_params_path.read_text())
+        assert all(row["off_leakage"]["application_status"] == "disabled"
+                   for row in small["groups"]["A1_PZT1"]["channels"])
+        panel.pzt_combo.setCurrentIndex(panel.pzt_combo.findText("PZT3"))
+        assert panel.off_leakage_spin.value() == 150
+        panel.pzt_combo.setCurrentIndex(panel.pzt_combo.findText("PZT1"))
+        assert panel.off_leakage_spin.value() == 0
+    finally:
+        if win.force_panel.controller is not None and win.force_panel.controller.session is not None:
+            win.force_panel.controller.cancel_trial()
+        win.disconnect_device()
+        win.close()
+
+
 def test_tab_exists_for_the_7953_with_all_ten_packages(window):
     panel = window.force_panel
     assert panel is not None
@@ -59,6 +112,29 @@ def test_tab_exists_for_the_7953_with_all_ten_packages(window):
     assert "A1_PZT1" in panel.routes_label.text() and "ADC2 input 4" in panel.routes_label.text()
     assert not panel.start_button.isEnabled()                       # no electrical record yet
     assert "Select a package" in panel.prompt_label.text()
+
+
+def test_hardware_calibration_worker_does_not_sleep_between_polls(app, monkeypatch):
+    from captest.force_calibration_panel import CaptureWorker
+    class Controller:
+        simulated = False
+        session = object()
+        ticks = 0
+        def tick(self):
+            self.ticks += 1
+            if self.ticks == 5:
+                self.session = None
+            return "unloaded_drift"
+        def refresh_view(self, **kwargs):
+            pass
+    ctl = Controller()
+    worker = CaptureWorker(ctl)
+    sleeps, errors = [], []
+    monkeypatch.setattr(worker, "msleep", sleeps.append)
+    worker.done.connect(errors.append)
+    worker.run()
+    assert ctl.ticks == 5 and errors == [""]
+    assert not sleeps
 
 
 def test_other_boards_do_not_get_the_tab(app):
@@ -82,7 +158,7 @@ def test_measure_package_then_export_partial_file_and_update(window, app, tmp_pa
     forces = fx.ForceInputs.load(path, panel.group_map)
     assert forces.ready_groups() == ["A1_PZT1"] and forces.data["provenance"]["origin"] == "simulated"
     assert forces.data["provenance"]["board_instance"] == "board-9"
-    assert forces.data["provenance"]["firmware"]["version"] == "1.4.0"
+    assert forces.data["provenance"]["firmware"]["version"] == "1.7.0"
     # later: measure another package and update the same file
     measure_group(window, app, 1, "PZT6")
     assert panel.add_results_to_file(str(path))
@@ -306,6 +382,40 @@ def test_force_zero_reference_and_residuals_share_the_live_time_range(window, ap
         panel.controller = previous
 
 
+def test_unloaded_plot_shows_individual_signs_and_shared_time_range_then_clears(window, app):
+    import numpy as np
+    from types import SimpleNamespace
+    panel = window.force_panel
+    panel._timer.stop()
+    group = panel.group_map.get(panel.group_id())
+    t = np.linspace(0., 60., 6001)
+    channels = {route.ref: (t, (i - 2) * t / 60) for i, route in enumerate(group.routes)}
+    view = SimpleNamespace(t=t, force_n=np.zeros(len(t)), residuals={ref: (t, np.zeros(len(t))) for ref in channels},
+        phase="unloaded_drift", sampling={}, headroom={}, problems=[], channel_force_n=channels,
+        prompt="Adaptive unloaded drift", device_time_s=60.)
+    previous = panel.controller
+    try:
+        panel.controller = SimpleNamespace(session=object(), latest_view=lambda: view, group=group, _linear_pretest=False)
+        panel._last_measure_time = time.monotonic()
+        panel.refresh_plots()
+        assert not panel.force_curve.isVisible()
+        assert panel.force_legend.isVisible()
+        assert set(panel.channel_force_curves) == {r.position for r in group.routes}
+        for i, route in enumerate(group.routes):
+            curve = panel.channel_force_curves[route.position]
+            assert curve.isVisible()
+            assert curve.xData[[0, -1]] == pytest.approx([30., 60.])
+            assert curve.yData[[0, -1]] == pytest.approx([(i - 2) / 2, i - 2])
+        assert all(curve.xData[[0, -1]] == pytest.approx([30., 60.]) for curve in panel.resid_curves)
+        panel.controller = previous
+        panel.clear_displays()
+        assert not panel.force_legend.isVisible()
+        assert all(not curve.isVisible() and (curve.xData is None or len(curve.xData) == 0)
+                   for curve in panel.channel_force_curves.values())
+    finally:
+        panel.controller = previous
+
+
 def test_completed_trial_without_stable_events_still_shows_force_and_full_residuals(window, tmp_path):
     from test_force_session import make_rig, make_controller, drive_trial
     panel = window.force_panel
@@ -404,12 +514,20 @@ def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction
     measure_group(window, app)
     assert panel.add_results_to_file(str(tmp_path / "inputs.json"))
     panel.zero_duration_spin.setValue(6)
+    assert panel.zero_duration_spin.value() == 30
+    assert "10-20 s" in panel.zero_duration_spin.toolTip() and "20-30 s" in panel.zero_duration_spin.toolTip()
     assert panel.zero_button.isEnabled() and panel.measure_unloaded_drift()
     ctl = panel.controller
     assert not panel.placed_button.isEnabled() and not panel.masses_edit.isEnabled()
     assert pump(app, lambda: not panel.worker.isRunning(), 30)
     assert pump(app, lambda: "Frozen correction applied" in panel.result_label.text(), 5), panel.result_label.text()
+    assert not panel.force_curve.isVisible() and panel.force_legend.isVisible()
+    assert all(curve.isVisible() and len(curve.xData) > 100 for curve in panel.channel_force_curves.values())
     assert ctl.trials == [] and ctl.wizard.current.mass_g == 20
+    assert ctl.unloaded_correction["fit_window_s"] == pytest.approx([10,20], abs=.2)
+    assert ctl.unloaded_correction["check_window_s"] == pytest.approx([20,30], abs=.2)
+    assert ctl.unloaded_correction["correction_kind"] == "charge_rate"
+    assert ctl.unloaded_correction["training_mode"] == "unloaded_only"
     correction = ctl.unloaded_correction.copy()
     evidence = read_json(correction["sidecar"])
     assert evidence["purpose"] == "unloaded_drift" and evidence["state"] == "unloaded_qualified"
@@ -419,11 +537,17 @@ def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction
     view = ctl.live_view()
     import numpy as np
     assert view is not None and np.isfinite(view.force_n).all()
+    ctl.refresh_view(force=True)
+    panel.refresh_plots()
+    assert panel.force_curve.isVisible() and not panel.force_legend.isVisible()
+    assert all(not curve.isVisible() for curve in panel.channel_force_curves.values())
     panel.cancel_trial()
     assert ctl.unloaded_correction == correction
     assert panel.replay_trial_evidence(correction["sidecar"])
     assert pump(app, lambda: "Offline unloaded-drift evidence: qualified" in panel.result_label.text(), 15)
     assert pump(app, lambda: not panel.is_busy(), 5)
+    assert not panel.force_curve.isVisible() and panel.force_legend.isVisible()
+    assert all(curve.isVisible() and len(curve.xData) > 100 for curve in panel.channel_force_curves.values())
     assert ctl.unloaded_correction == correction
     assert panel.clear_unloaded_correction()
     assert pump(app, lambda: not panel.is_busy(), 15)
@@ -689,3 +813,42 @@ def test_force_tab_takes_the_whole_right_hand_area(window):
         assert panel.workspace.isAncestorOf(getattr(panel, name))                 # all in the big area
     window.tabs.setCurrentIndex(0)
     assert window.right_stack.currentIndex() == 0
+
+
+@pytest.mark.parametrize("wait_mode", [0, 2])
+def test_tau_off_buttons_measure_then_apply_only_on_request(window, app, tmp_path, monkeypatch, wait_mode):
+    panel = window.force_panel
+    measure_group(window, app, 1, "PZT1")
+    assert panel.add_results_to_file(str(tmp_path / "f.json"))
+    panel.lag_spin.setValue(1500)
+    panel.repeats_spin.setValue(1)
+    # the electrical record exists but tau_off was never measured: unmeasured is not zero
+    panel.refresh_state()
+    assert "not measured" in panel.tau_label.text() and not panel.tau_apply_button.isEnabled()
+    assert panel.tau_measure_button.isEnabled() and not panel.tau_cancel_button.isEnabled()
+    selected_waits = panel.TAU_WAIT_SETS[wait_mode][0]
+    def choose_waits(*args, **kwargs):
+        assert args[4] == 2  # Adaptive is the package dialog default as well.
+        return selected_waits, True
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", staticmethod(choose_waits))
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getInt", staticmethod(lambda *a, **k: (3, True)))
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getDouble", staticmethod(lambda *a, **k: (100.0, True)))
+    assert panel.measure_tau_off()
+    assert pump(app, lambda: panel._offline_worker is not None and not panel._offline_worker.isRunning(), 120.0)
+    app.processEvents()
+    ctl = panel.controller
+    assert len(ctl.off_states) == 5 and ctl.leakage_models == {}                 # nothing applied
+    assert all(r.settings["adaptive"] == (wait_mode == 2) for r in ctl.off_states.values())
+    assert "nothing is applied yet" in panel.result_label.text()
+    assert "applied" not in panel.tau_label.text().split(":")[0].replace("not applied", "")
+    assert all(r.model() is not None for r in ctl.off_states.values())      # the simulated sensors qualify
+    assert panel.tau_apply_button.isEnabled()
+    assert panel.apply_tau_off()                                            # explicit action only
+    assert pump(app, lambda: not panel._offline_worker.isRunning(), 60.0)
+    app.processEvents()
+    assert all(m.needs_toff for m in ctl.leakage_models.values())
+    assert panel.tau_rollback_button.isEnabled() and not panel.tau_apply_button.isEnabled()
+    assert "stale" in panel.result_label.text()
+    assert panel.apply_tau_off(True)
+    assert pump(app, lambda: not panel._offline_worker.isRunning(), 60.0)
+    assert ctl.leakage_models == {}

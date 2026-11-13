@@ -45,6 +45,10 @@ uint32_t ScanEngine::framesPerSweep(const ScanSetup &setup) {
 
 bool ScanEngine::valid(const ScanSetup &setup, uint32_t spi_clock_hz) {
   if (setup.n_routes < 1 || setup.n_routes > kMaxScanRoutes || spi_clock_hz == 0) return false;
+  if (setup.n_emit > setup.n_routes) return false;
+  for (uint8_t i = 0; i < setup.n_emit; ++i) {
+    if (setup.emit[i] >= setup.n_routes || (i && setup.emit[i] <= setup.emit[i - 1])) return false;
+  }
   if (setup.gap_ns > kMaxGapNs || setup.first_clock_delay_ns > kMaxFirstClockDelayNs ||
       setup.lag_us > kMaxScanLagUs) {
     return false;
@@ -87,16 +91,17 @@ void ScanEngine::begin(const ScanSetup &setup, uint32_t session, uint32_t boot_i
   max_sweeps_ = max_sweeps;
   sweep_no_ = dropped_ = dropped_reported_ = seq_ = 0;
   head_ = tail_ = 0;
-  tag_error_ = error_ = stopped_ = final_pending_ = chunk_ready_ = false;
+  error_ = stopped_ = final_pending_ = chunk_ready_ = false;
   pending_sweeps_ = 0;
+  const uint8_t wire_routes = setup.n_emit ? setup.n_emit : setup.n_routes;
   const uint16_t per = (kMaxChunkBytes - kChunkHeaderBytes - 2) /
-                       (static_cast<uint16_t>(setup.n_routes) * kChunkRecordBytes);
+                       (static_cast<uint16_t>(wire_routes) * kChunkRecordBytes);
   per_chunk_ = per < 1 ? 1 : (per > kMaxSweepsPerChunk ? kMaxSweepsPerChunk : per);
   last_send_ms_ = millis();
   state_ = ScanState::Running;
 }
 
-bool ScanEngine::runSweep(Ads7953Adc *const *adcs, ScanRecord *records) {
+bool ScanEngine::runSweep(Ads7953Adc *const *adcs, ScanRecord *records, bool &tag_error) {
   const uint32_t cpu_hz = F_CPU_ACTUAL;
   uint8_t i = 0;
   while (i < setup_.n_routes) {
@@ -148,7 +153,7 @@ bool ScanEngine::runSweep(Ads7953Adc *const *adcs, ScanRecord *records) {
       rec.vmid = response[2 * r + 3];
       if (adc.returnedChannel(rec.sensor) != setup_.channel[i + r] ||
           adc.returnedChannel(rec.vmid) != testboard_config::kDefaultVmidChannel) {
-        tag_error_ = true;
+        tag_error = true;
       }
     }
     i = end;
@@ -168,12 +173,14 @@ bool ScanEngine::sweep(Ads7953Adc *const *adcs) {
     return true;
   }
   const uint32_t slot = head_ % kRingSweeps;
-  if (!runSweep(adcs, ring_[slot])) {
+  bool tag_error = false;
+  if (!runSweep(adcs, ring_[slot], tag_error)) {
     error_ = true;
     startDraining(false);
     return false;
   }
   sweep_stamp_[slot] = sweep_no_;
+  sweep_tag_error_[slot] = tag_error;
   ++head_;
   ++sweep_no_;
   return true;
@@ -214,7 +221,9 @@ bool ScanEngine::nextChunk(const uint8_t *&data, uint16_t &length) {
     // Keep sending data before the final chunk; the final chunk only when the ring is empty.
     uint16_t flags = 0;
     if (dropped_ != dropped_reported_) flags |= FLAG_CHUNK_OVERRUN;
-    if (tag_error_) flags |= FLAG_CHUNK_TAG_ERRORS;
+    for (uint32_t s = 0; s < count; ++s) {
+      if (sweep_tag_error_[(tail_ + s) % kRingSweeps]) flags |= FLAG_CHUNK_TAG_ERRORS;
+    }
     if (error_) flags |= FLAG_CHUNK_ERROR;
     const bool final_chunk = count == 0;
     if (final_chunk) {
@@ -231,7 +240,8 @@ bool ScanEngine::nextChunk(const uint8_t *&data, uint16_t &length) {
     put32(p + 12, seq_);
     put32(p + 16, first);
     put16(p + 20, static_cast<uint16_t>(count));
-    put16(p + 22, setup_.n_routes);
+    const uint8_t wire_routes = setup_.n_emit ? setup_.n_emit : setup_.n_routes;
+    put16(p + 22, wire_routes);
     put16(p + 24, flags);
     put16(p + 26, 0);
     put32(p + 28, dropped_);
@@ -239,8 +249,11 @@ bool ScanEngine::nextChunk(const uint8_t *&data, uint16_t &length) {
     uint16_t offset = kChunkHeaderBytes;
     for (uint32_t s = 0; s < count; ++s) {
       const ScanRecord *rec = ring_[(tail_ + s) % kRingSweeps];
-      memcpy(p + offset, rec, static_cast<size_t>(setup_.n_routes) * kChunkRecordBytes);
-      offset += static_cast<uint16_t>(setup_.n_routes) * kChunkRecordBytes;
+      for (uint8_t i = 0; i < wire_routes; ++i) {
+        const uint8_t index = setup_.n_emit ? setup_.emit[i] : i;
+        memcpy(p + offset, rec + index, kChunkRecordBytes);
+        offset += kChunkRecordBytes;
+      }
     }
     put16(p + offset, crc16CcittFalse(p, offset));
     offset += 2;
@@ -261,7 +274,6 @@ void ScanEngine::chunkSent() {
   tail_ += pending_sweeps_;
   ++seq_;
   dropped_reported_ = dropped_;
-  tag_error_ = false;
   if (final_chunk) {
     final_pending_ = false;
     state_ = ScanState::Done;

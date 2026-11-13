@@ -24,6 +24,8 @@ struct ScanSetup {
   uint8_t n_routes = 0;
   uint8_t adc[kMaxScanRoutes] = {};      // 1..4, grouped (one block per ADC)
   uint8_t channel[kMaxScanRoutes] = {};
+  uint8_t n_emit = 0;  // 0 = all scanned routes; otherwise telemetry indices in scan order
+  uint8_t emit[kMaxScanRoutes] = {};
 };
 
 struct ScanRecord {  // on-wire record (little-endian, 12 bytes)
@@ -71,7 +73,7 @@ class ScanEngine {
   uint32_t lastSendMs() const { return last_send_ms_; }
 
  private:
-  bool runSweep(Ads7953Adc *const *adcs, ScanRecord *records);
+  bool runSweep(Ads7953Adc *const *adcs, ScanRecord *records, bool &tag_error);
   void startDraining(bool stopped_by_host);
 
   ScanSetup setup_;
@@ -82,10 +84,11 @@ class ScanEngine {
   uint32_t last_send_ms_ = 0;
   uint8_t per_chunk_ = 1;
   uint8_t pending_sweeps_ = 0;  // sweeps in the chunk being sent
-  bool tag_error_ = false, error_ = false, stopped_ = false, final_pending_ = false;
+  bool error_ = false, stopped_ = false, final_pending_ = false;
   bool chunk_ready_ = false;
   uint16_t chunk_length_ = 0;
   uint32_t sweep_stamp_[kRingSweeps];
+  bool sweep_tag_error_[kRingSweeps];
   ScanRecord ring_[kRingSweeps][kMaxScanRoutes];
   uint8_t chunk_[kMaxChunkBytes];
 };

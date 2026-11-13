@@ -1,7 +1,9 @@
 # Plan: CapTest measurement revision
 
 Status: PARTLY IMPLEMENTED, direction changed for TestBoard_7953 (see section 0).
-Date: 2026-10-30, revised 2026-11-03; status table updated 2026-11-04
+Date: 2026-10-30, revised 2026-11-03; status table updated 2026-11-04;
+off-state characterization extension added 2026-11-10 (software implemented the same day,
+simulator-verified only, see section 0.1).
 Scope: `CapTest/`, `Arduino_Sketches/TestBoard_7953_CapTest/`, `Arduino_Sketches/TestBoard_ADC124_CapTest/`. Production firmware stays untouched.
 
 ## 0. Status on 2026-11-04
@@ -54,6 +56,60 @@ Method and board results: `docs/reports/TestBoard_7953_capacitance_report.md`, s
 - Vinf mode on the open inputs, in particular 2:11 and 4:11, whose calculated `Vinf` sits 29-60 mV below their neighbours with and without strips. This shows whether the alternating baseline production uses is also low there.
 - An LCR meter on one small and one large sensor: whether subtracting the board baseline gives the sensor capacitance (about 4 pF is left over on the large sensors).
 - Two or three repeat bursts of the strip-swap runs: they were taken with one burst per channel, so only the `-b` repeats give any repeatability estimate.
+
+## 0.1 Extension - 10 November 2026: off-state tau_off (initial hardware timing issue corrected)
+
+The independent off-time measurement and its electrical-fit consequences are
+specified in [Force Calibration plan, section 6.4](plan-CapTest-Force_calibration.md#64-measure-tau_off-independently-then-use-it-in-both-fit-paths).
+Prepare each unloaded channel near VD, disconnect it for several measured Toff
+values, then probe once with the same read sequence; re-prepare for every repeat.
+Test the observed discharge toward zero rather than assuming one exponential.
+The existing capalt short/long intervals vary connected time, not independent
+off time. A future capalt fit using appreciable Toff must include the identified
+off-state evolution, or report why its effect is independently bounded negligible.
+Keep connected tau/Rb/Ctotal and tau_off distinct.
+
+Status: the TestBoard_7953 `capoff` command (introduced in firmware 1.5.0, timing fix in 1.5.1), the acquisition and qualification
+(`captest/offstate.py`, `offstate_run.py`), the per-visit Toff recorded by the capalt fit, and its use of an
+applied model or bound are implemented and simulator-tested. Initial A2_PZT7 hardware runs exposed a
+three-cycle undercount in the 64-bit gap: every condition failed the exact timestamp consistency check.
+Firmware 1.5.1 fixes the counter update; the host repairs only that exact legacy discrepancy and records
+the adjustment. The corrected build needs hardware acceptance. TestBoard_ADC124 has no off-state measurement.
+Automatic and Manual now each provide a tau_off button (checked ADCs / checked channels), wait-set/repeat
+inputs, Stop and a dedicated results table. Results survive first export and reload, update a loaded full/
+compact bundle, and require explicit package application before force calculations use them. Remeasure
+unloaded drift after applying. The capalt fit now records
+the actual off time between cycles (`m.off_state`, `connect_info["toff_max_us"]`); with the Vmid run alone
+(about 1-3 frames, microseconds) it is a short-Toff fit exactly as before, and an off time above 1 ms without a
+qualified model or bound sets `OFFSTATE_UNQUALIFIED`. A constant omitted Toff does not show as a bad fit: it is
+absorbed into `C_share` and the offset `q` (simulation: 1 ms off per cycle at tau_off = 10 ms raises `C_share/C_total`
+from 0.14 to 0.23), which is why the off time must be measured, not inferred from the residual. Details:
+[Force Calibration plan, "Implementation status of section 6.4"](plan-CapTest-Force_calibration.md#64-measure-tau_off-independently-then-use-it-in-both-fit-paths).
+It does not change the historical implementation/results status table above.
+
+11 November update: Extra preparation is selectable (100 ms default, 0 legacy, up to 10 s) before
+every off-state repeat. Firmware 1.6.0 performs cooperative cancellable charging and reports its actual
+duration separately from Toff. Final preparation length uses measured C_total; V_release and VD are
+medians remeasured per condition. A non-settled preparation is excluded. Tau fitting uses medians of
+the repeated observations/times/references at each wait, with raw repeats retained for validation.
+Compare 0/100/500/1000 ms preparation on one channel before repeating a whole board. Parameter interval
+and force error-budget caveats are in section 6.4 of the Force Calibration plan; longer charging and
+median estimation do not independently establish a valid leakage law.
+
+Comparison update, 11 November: Extended waits now end at 300 ms (remove the 1 s and 3 s tests).
+Adaptive update, 11 November: make Adaptive the default in Automatic, Manual and package measurement.
+Begin with 0.1–300 ms, use the latest compensated median voltage relative to the short reference to
+choose each longer wait (1.25–2x increase), aim for 40% decay and stop by 10 s. Stop earlier for
+electrical coverage or insufficient valid repeats. Keep fixed Short/Extended modes. Recharge every
+repeat, include short controls in added stages and retain the complete plan plus decision evidence.
+Keep batch progress monotonic as plans grow. Report maximum measured wait and adaptive stop reason
+in the results/CSV. This changes acquisition range, not qualification or automatic application.
+Each channel also gets diagnostic exponential and linear fits directly to compensated median sensor
+voltages, with the same points/weights. Show exponential tau even for poor fits, measured linear V/s,
+optional derived sensor C/s using extracted Cs (C_total minus a compatible unflagged board baseline),
+both residual RMS values and a lower-RMS indicator. Without usable Cs, leave C/s blank. Select
+a row for fitted/residual plots; retain results in per-batch CSV and raw/full JSON. These comparisons
+do not qualify/apply a new force model or export rejected candidates as runtime parameters.
 
 ## 1. Why this plan exists
 

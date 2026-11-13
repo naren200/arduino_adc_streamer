@@ -1,12 +1,37 @@
 """A paused analysis consumer must not pause reception or hide transport faults."""
 import queue
 import threading
+from collections import deque
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from captest import capture as cap, protocol
 from captest.settings import all_channels
+
+
+@pytest.mark.parametrize("budget,first_count", [(None, 32), (.005, 5)])
+def test_poll_time_budget_preserves_every_queued_chunk(monkeypatch, budget, first_count):
+    pending = deque(range(100))
+    processed = []
+    clock = [0]
+    def items(timeout):
+        while pending:
+            yield "chunk", pending.popleft()
+    def feed(payload):
+        processed.append(payload)
+        clock[0] += 1
+    monkeypatch.setattr(cap, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1000.))
+    client = SimpleNamespace(capture_items=items)
+    session = cap.CaptureSession(client, cap.ScanConfig.for_routes([(2, 0)]), [(2, 0)],
+                                 max_chunks_per_poll=32, poll_budget_s=budget)
+    monkeypatch.setattr(session.assembler, "feed_bytes", feed)
+    session.running = True
+    assert session.poll() == first_count
+    while pending:
+        session.poll()
+    assert processed == list(range(100))  # a short poll retains the untouched queue suffix
 
 
 class StreamingClient:

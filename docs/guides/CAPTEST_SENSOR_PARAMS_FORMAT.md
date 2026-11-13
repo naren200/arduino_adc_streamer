@@ -7,7 +7,9 @@ calibration phase outcomes replace that same companion atomically. The full file
 `sensor_params_export.file` records the name, so reopening the full file preserves it.
 Independent full files get different companion names, even within one second.
 
-The format is `captest-sensor-params-1`, schema version 1. It contains the latest
+The format is `captest-sensor-params-1`, schema version 3 (version 2 added measured off-state data;
+version 3 adds assumed constant-current off leakage). Version 1 files have no
+per-channel `off_state` block; a missing block means *unmeasured*, never zero leakage. It contains the latest
 parameters and statuses only: no raw packets, waveforms, per-burst data, or trial
 histories. Keep the full input JSON and recordings for verification and refitting.
 Adding compact-export state does not change the electrical-manifest identity.
@@ -39,8 +41,29 @@ an empty string, NaN, or the initial display sensitivity.
 | `groups.<id>.capture_signature` | Scan and polarity context of force/drift testing. Do not silently reuse corrections at another scan rate/order or setup. |
 | `groups.<id>.d33_eff_c_per_n` | Signed **package** sensitivity, populated only after known-mass fit and independent validation pass. A provisional fit or finger test leaves it `null`. |
 | `groups.<id>.force_ready` | All package electrical inputs are usable and a current validated gain is available. This does not waive runtime clipping, model-range or transport checks. |
-| `groups.<id>.leakage` | Applied model only (`lam`, `v_leak_v`, `kind`), otherwise `null`. A proposed/evaluated correction is not exported as applied. |
+| `groups.<id>.leakage` | Applied model only, otherwise `null`. A fixed-lambda correction exports `lam`, `v_leak_v`, `kind`; an applied measured off-state model exports `kind: "tau_off"` with a per-channel `tau_off_s`, `target_v`, model `kind`, `status` and `revision`. A proposed/evaluated correction is not exported as applied. |
 | `groups.<id>.channels` | Five channel records with position, ADC/input, coefficients and statuses. All mapped channels are present, including unmeasured ones. |
+
+Each channel has an `off_state` block (schema version 2), the runtime result of the
+disconnected-discharge characterization (`tau_off`, firmware 1.5.0, `captest/offstate.py`):
+
+| Field | Meaning |
+| --- | --- |
+| `acquisition_status` | `not_measured`, `acquired`, `failed` or `cancelled`. |
+| `qualification_status` | `not_evaluated`, `qualified`, `bounded_negligible` (only a lower bound on tau_off), `not_identified`, `rejected`, or `stale` (the electrical inputs were re-measured since). |
+| `application_status` | `not_applied`, `applied` or `applied_as_bound`. A proposed or failed model is never applied automatically. |
+| `kind`, `tau_off_s`, `target_v` | `zero_target_exponential` or `effective_observation`; the time constant (s) of `V_off(T) = target + (V_release - target) * exp(-T/tau_off)` with `target_v = 0`. `null` unless qualified. It is the combined off-state behaviour of sensor, strip, PCB and unselected mux path in the tested wiring, not an isolated sensor leakage, and it needs no Coff; no Roff is ever reported. |
+| `tau_lower_bound_s` | 95 % lower bound when no measurable discharge was seen. A bound never changes predictions. |
+| `revision`, `scope`, `toff_range_s`, `v_range` | Model identity, background activity during the wait (`parked`) and the tested off-time and stored-voltage domain. Outside it the model is an extrapolation. |
+
+The full file keeps the raw sweep summary, preparation/timing settings, uncertainty and
+fit/check evidence (`off_state` in the full manifest, schema 3) and links a hashed
+evidence file with the raw packets. A qualified `tau_off_s` is applied with the **actual
+off time of each visit**, `lam = exp(-Toff/tau_off)`, to the stored voltage **before** the
+read map: `V_stored = target + (V_previous - target)*lam`, then `d_prev = VD - V_stored`.
+`Toff` is the interval from the previous release to this connection; `E` keeps only the
+connected time `Tc`. Do not also apply a fixed lambda or a residual-bias/charge-rate
+correction that was fitted for the same leakage.
 
 Channel coefficients are `r_bias_ohm`, `c_total_f`, `v_d_v`, `c0`, `c1_per_v`, and
 `qv_v`. `tau = r_bias_ohm * c_total_f`, so a redundant tau is omitted. `d_min_v` and
@@ -54,6 +77,22 @@ When available, validated force and voltage ranges accompany a calibrated gain.
 Measurement times are nullable when the full source has no corresponding record.
 
 ## Statuses
+
+Each channel also has `off_leakage` (schema 3): `kind=constant_current`,
+`current_c_per_s`, `source=user_assumed`, `enabled`, `application_status`,
+`capacitance_f` and `capacitance_source`. The UI default is **150 pC/s per channel**;
+zero disables it. It is saved per PZT package and is an assumption, not a qualified measurement.
+Positive current drains charge before channel polarity. For an enabled correction use the actual
+release-to-connection time: `V_before = V_previous - current_c_per_s * Toff / capacitance_f`,
+then apply the connected read map and convert its residual using C_total. The capacitance is
+extracted Cs when a compatible board baseline exists; otherwise it is the explicitly labelled loaded
+C_total approximation. This does not independently establish total floating-node capacitance.
+Do not add this correction alongside tau_off/fixed lambda. Current must be zero to apply those models.
+`application_status` distinguishes `applied`, `not_applied` (configured only), and `disabled`.
+The group `leakage` snapshot records applied per-channel models. Changing the current withholds
+the old force gain and drift until they are remeasured/refitted. Full manifests now use schema 4;
+older versions remain readable. A missing current field in an old consumer export means it did
+not specify this correction; do not inject a default into replay of old recordings.
 
 - `captest_status`: `not_measured`, `failed`, `high_residual`, `invalid`, or
   `complete`. `captest_issues` retains blocking quality reasons. Coverage alone

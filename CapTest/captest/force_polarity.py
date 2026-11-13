@@ -48,7 +48,7 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
     for ref in refs:
         d = samples[ref]
         e = fm.residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                         (leakage or {}).get(ref, fm.NO_LEAKAGE))
+                         (leakage or {}).get(ref, fm.NO_LEAKAGE), d.get("toff"))
         residuals[ref] = e
         ix = np.floor(np.asarray(d["t"]) / AUTO_BIN_S).astype(int)
         use = (ix >= 0) & (ix < count) & np.isfinite(e)
@@ -178,7 +178,7 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
     for ref, model in models.items():
         d = samples[ref]
         e = fm.residuals(model, d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                         (leakage or {}).get(ref, fm.NO_LEAKAGE))
+                         (leakage or {}).get(ref, fm.NO_LEAKAGE), d.get("toff"))
         bias[ref] = fm.estimate_bias(ref, d["t"], e, marks.baseline).bias_v
     # Deliberately omit existing common/relative signs and frozen signed drift.
     charge = fm.accumulate(models, samples, bias, leakage=leakage)

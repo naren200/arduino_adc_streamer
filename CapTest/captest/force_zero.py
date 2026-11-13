@@ -8,6 +8,10 @@ import numpy as np
 
 from . import force_model as fm
 
+UNLOADED_SETTLE_S = 10.
+UNLOADED_MIN_WINDOW_S = 20.  # independent fit/check halves of at least 10 s
+UNLOADED_MIN_DURATION_S = UNLOADED_SETTLE_S + UNLOADED_MIN_WINDOW_S
+
 
 def bias_values(record):
     if record and record.get("correction_kind") == "charge_rate":
@@ -40,15 +44,15 @@ def verify_source(record, directory=None):
 
 def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
                    max_rate_error_c_per_s, leakage=None, polarity=1., span_volts=2.5,
-                   route_polarity=None):
+                   route_polarity=None, min_settle_s=2.):
     """Search caller's recent tail for a line, then check its frozen slope on a later half.
 
     No fit uses the startup transient or a prior trial's baseline subtraction.
     The charge-rate correction uses actual inter-visit times, not a display detrend.
     """
-    if (not all(math.isfinite(x) for x in (window_s, end_s, max_rate_error_c_per_s))
-            or window_s < 6 or end_s < window_s + 2 or max_rate_error_c_per_s <= 0):
-        raise fm.ModelError("linear drift test needs 2 s settling plus a window of at least 6 s")
+    if (not all(math.isfinite(x) for x in (window_s, end_s, max_rate_error_c_per_s, min_settle_s))
+            or min_settle_s < 0 or window_s < 6 or end_s < window_s + min_settle_s or max_rate_error_c_per_s <= 0):
+        raise fm.ModelError("linear drift test needs its settling interval plus the fit/check window")
     start, middle = end_s - window_s, end_s - window_s / 2
     if set(models) != set(samples):
         raise fm.ModelError("linear drift capture does not contain every selected route")
@@ -78,7 +82,10 @@ def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
         mid_fit = (start + middle) / 2
         early = (np.interp(mid_fit, t, charge) - np.interp(start, t, charge)) / (mid_fit - start)
         late = (np.interp(middle, t, charge) - np.interp(mid_fit, t, charge)) / (middle - mid_fit)
-        change = max(abs(checked - fitted), abs(late - early))
+        mid_check = (middle + end_s) / 2
+        check_early = (np.interp(mid_check, t, charge) - np.interp(middle, t, charge)) / (mid_check - middle)
+        check_late = (np.interp(end_s, t, charge) - np.interp(mid_check, t, charge)) / (end_s - mid_check)
+        change = max(abs(checked - fitted), abs(late - early), abs(check_late - check_early))
         budget = max_rate_error_c_per_s
         stable = change <= budget
         if not stable:
@@ -87,6 +94,8 @@ def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
         routes["%d:%d" % ref] = {"bias_v": 0., "q_rate_c_per_s": fitted,
             "check_q_rate_c_per_s": checked, "remaining_q_rate_c_per_s": checked - fitted,
             "slope_change_c_per_s": change, "rate_error_budget_c_per_s": budget,
+            "fit_half_change_c_per_s": abs(late - early),
+            "check_half_change_c_per_s": abs(check_late - check_early),
             "fit_line_rms_c": slopes[0][1], "check_line_rms_c": slopes[1][1],
             "fit_window_s": (start, middle), "check_window_s": (middle, end_s),
             "stable": stable, "frozen": True}
@@ -116,7 +125,7 @@ def _blocks(t, e, window, block_s=.25):
 
 def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None,
             polarity=1., span_volts=2.5, skip_s=2., route_polarity=None):
-    """Fit the first quiet window and independently check the last one.
+    """Legacy residual-bias estimate; new controller training uses analyse_linear.
 
     A constant voltage residual per visit produces dQ = Ctotal*e. Subtracting
     the frozen residual bias corrects charge increments, not just the plot.
@@ -145,7 +154,7 @@ def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None
         if report["outside_fitted_range"]:
             reasons.append("%s: voltage fell below the electrical model's fitted range" % (ref,))
         e = fm.residuals(model, v, data["tc"], data.get("valid"), data.get("generation"),
-                         leak.get(ref, fm.NO_LEAKAGE))
+                         leak.get(ref, fm.NO_LEAKAGE), data.get("toff"))
         train = _blocks(t, e, fit_window)
         check = _blocks(t, e, check_window)
         bias, check_bias = float(train.mean()), float(check.mean())

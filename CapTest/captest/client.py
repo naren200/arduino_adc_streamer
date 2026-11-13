@@ -10,6 +10,10 @@ from . import protocol
 from .link import Link, LinkError
 
 
+class OffStateCancelled(protocol.ProtocolError):
+    """A capoff wait was cancelled by the host (the converters were parked)."""
+
+
 @dataclass
 class FirmwareInfo:
     kind: str                       # "captest" | "production" | "diagnostic" | "unknown"
@@ -164,6 +168,77 @@ class CapTestClient:
                                              first_clock_delay_ns)
         packet = self.burst_packet(text, protocol.HEADER_BYTES, protocol.packet_length_from_header)
         return protocol.decode_burst_packet(packet)
+
+    # ------------------------------------------------------------ off-state (capoff)
+    def offstate_burst(self, adc: int, channel: int, prep_frames: int, wait_us: int,
+                       probe_frames: int, park_us: int, gap_ns: int, sensor_run: int,
+                       vmid_run: int, first_clock_delay_ns: Optional[int] = None,
+                       should_cancel=None, poll_s: float = 0.25, prep_hold_us: int = 0):
+        """Run one prepare / disconnected wait / probe and return (OffStateBurst, packet).
+
+        The reply only comes after the wait, so the read polls in short steps; when
+        ``should_cancel()`` turns true a ``capabort`` is sent once (the firmware parks the
+        converters and answers #NOT_OK without a packet) and OffStateCancelled is raised
+        after the line has been drained. An incomplete burst still returns its partial packet."""
+        text = protocol.format_offstate_command(adc, channel, prep_frames, wait_us, probe_frames,
+                                                park_us, gap_ns, sensor_run, vmid_run,
+                                                first_clock_delay_ns, prep_hold_us=prep_hold_us)
+        self.link.write(text.encode("ascii"))
+        deadline = time.monotonic() + (wait_us + prep_hold_us) * 1e-6 + self.burst_timeout
+        comments: List[str] = []
+        cancelled = False
+        ok = None
+        while ok is None:
+            raw = self.link.readline(poll_s)
+            if raw is None:
+                if should_cancel is not None and not cancelled and should_cancel():
+                    self.link.write(b"capabort*")
+                    cancelled = True
+                if time.monotonic() > deadline:
+                    # End an outstanding wait before any later command is sent.
+                    # A timeout is terminal for this batch, not a condition to retry
+                    # against possibly delayed acknowledgements.
+                    try:
+                        self.link.write(b"capabort*")
+                        self._drain_acks(2, timeout=0.25)
+                        self.link.reset_input()
+                    except LinkError:
+                        pass  # retain the original timeout as the failure reason
+                    raise protocol.ProtocolError("no reply to capoff within %.1f s"
+                                                 % ((wait_us + prep_hold_us) * 1e-6 + self.burst_timeout))
+                continue
+            line = raw.decode("ascii", "replace").strip()
+            if line.startswith("#OK"):
+                ok = True
+            elif line.startswith("#NOT_OK"):
+                ok = False
+            elif line.startswith("#"):
+                comments.append(line)
+        if cancelled or (not ok and should_cancel is not None and should_cancel()):
+            # Drain the abort's own acknowledgement, then report the cancellation.
+            if cancelled:
+                self._drain_acks(1)
+            raise OffStateCancelled("off-state measurement cancelled")
+        header = self.link.read(protocol.HEADER_BYTES, self.burst_timeout if ok else 0.5)
+        if len(header) < protocol.HEADER_BYTES:
+            if not ok:
+                raise protocol.NotOkError("capoff rejected: %s" % text.rstrip("*"))
+            raise protocol.TruncatedPacketError("capoff header incomplete (%d bytes)" % len(header))
+        total = protocol.packet_length_from_header(header)
+        packet = header + self.link.read(total - protocol.HEADER_BYTES, self.burst_timeout)
+        info = next((c for c in comments if c.startswith("# capoff")), "")
+        if not info:
+            raise protocol.FormatError("capoff reply has no info line")
+        return protocol.offstate_burst_from(packet, info), packet, info
+
+    def _drain_acks(self, count: int, timeout: float = 1.0) -> None:
+        seen = 0
+        while seen < count:
+            raw = self.link.readline(timeout)
+            if raw is None:
+                return
+            if raw.decode("ascii", "replace").strip().startswith(("#OK", "#NOT_OK")):
+                seen += 1
 
     # ------------------------------------------------------- continuous capture
     def capture_require(self) -> dict:

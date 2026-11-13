@@ -21,6 +21,7 @@ def measured_inputs():
     inputs = fx.ForceInputs.new(gm, session.settings, simulated=True)
     inputs.add_package(group, fx.results_for_group(session.results, group), session.settings, gm,
                        simulated=True)
+    inputs.set_off_leakage_pc_per_s(GID, 0)  # legacy no-current scenarios below
     return inputs
 
 
@@ -33,10 +34,39 @@ def load_small(inputs):
     return json.loads(inputs.sensor_params_path.read_text())
 
 
+def test_default_off_current_is_assumed_and_exports_its_capacitance_basis(inputs, tmp_path):
+    assert fm.DEFAULT_OFF_LEAKAGE_PC_PER_S == 150
+    inputs.set_off_leakage_pc_per_s(GID, 150)
+    row = inputs.latest(GID)["routes"][0]
+    row["baseline"] = {"method": row["method"], "c_board_pf": row["c_total_f"] * 1e12 / 4}
+    inputs.save(tmp_path / "full.json")
+    group = load_small(inputs)["groups"][GID]
+    first = group["channels"][0]["off_leakage"]
+    assert first["current_c_per_s"] == pytest.approx(150e-12) and first["source"] == "user_assumed"
+    assert first["application_status"] == "not_applied"
+    assert first["capacitance_f"] == pytest.approx(row["c_total_f"] * .75)
+    assert "C_net" in first["capacitance_source"]
+    assert group["d33_eff_c_per_n"] is None
+    inputs.set_off_leakage_pc_per_s(GID, 0)
+    inputs.save(tmp_path / "full.json")
+    assert load_small(inputs)["groups"][GID]["channels"][0]["off_leakage"]["application_status"] == "disabled"
+    assert fx.ForceInputs.load(tmp_path / "full.json").off_leakage_pc_per_s(GID) == 0
+
+
+def test_changing_off_current_withholds_gain_and_drift_in_compact_export(inputs):
+    inputs.update_sensor_params(GID, snapshot(inputs, status="calibrated"))
+    assert sp.build(inputs)["groups"][GID]["d33_eff_c_per_n"] is not None
+    inputs.set_off_leakage_pc_per_s(GID, 150)
+    group = sp.build(inputs)["groups"][GID]
+    assert group["d33_eff_c_per_n"] is None and not group["force_ready"]
+    assert all(row["drift_correction"] is None for row in group["channels"])
+
+
 def snapshot(inputs, kind="charge_rate", status="workflow_tested"):
     signs = {"%d:%d" % ref: sign for ref, sign in inputs.route_polarity(GID).items()}
     return {"electrical_manifest_sha256": inputs.electrical_hash(), "route_polarity": signs,
         "capture_signature": "scan-at-500us", "force_status": status,
+        "off_leakage_pc_per_s": inputs.off_leakage_pc_per_s(GID),
         "tested_at": "2026-11-10T12:00:00Z", "drift_measured_at": "2026-11-10T11:59:00Z",
         "d33_eff_c_per_n": -320e-12 if status == "calibrated" else None,
         "unloaded_correction": {"status": "qualified", "signature": "scan-at-500us",
@@ -190,6 +220,36 @@ def test_controller_automatically_publishes_and_clears_measured_drift(tmp_path):
     assert group["capture_signature"] == ctl.signature()
     ctl.clear_unloaded_correction()
     assert all(r["drift_correction"] is None for r in load_small(ctl.forces)["groups"][GID]["channels"])
+
+
+def test_full_parameter_writes_happen_before_streaming_and_after_stop(tmp_path, monkeypatch):
+    from test_force_session import make_rig, make_controller, advance_to
+    from captest.force_evidence import read_json
+    gm = sensor_groups.resolve("TestBoard_7953")
+    rig = make_rig(gm)
+    rig[3].save(tmp_path / "full.json")
+    ctl = make_controller(gm, rig, tmp_path)
+    writes = []
+    update = ctl.forces.update_sensor_params
+    def guarded_update(gid, state):
+        assert ctl.session is None or not ctl.session.running, "large manifest write during capture"
+        writes.append(state["phase"])
+        update(gid, state)
+    monkeypatch.setattr(ctl.forces, "update_sensor_params", guarded_update)
+    ctl.start_trial(unloaded_duration_s=6)
+    try:
+        advance_to(ctl, 1.)
+        ctl._persist("capturing")
+        assert writes == ["starting"]
+        assert read_json(ctl._sidecar)["state"] == "capturing"  # small phase evidence is still durable
+        assert load_small(ctl.forces)["groups"][GID]["force_calibration_status"] == "in_progress"
+        advance_to(ctl, 31.)
+    finally:
+        if ctl.session is not None:
+            ctl.cancel_trial()
+    assert ctl.last_unloaded["status"] == "qualified"
+    assert writes[-1] == "unloaded_qualified"
+    assert all(r["drift_status"] == "included" for r in load_small(ctl.forces)["groups"][GID]["channels"])
 
 
 def test_actual_weight_validation_publishes_gain_and_invalidation_removes_it(tmp_path):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import copy
 import hashlib
 import json
 import math
@@ -29,7 +30,8 @@ from . import __version__, capfit, force_model, sensor_groups
 from .settings import Settings
 
 FORMAT = "captest-force-inputs-1"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4          # 4: assumed constant-current off leakage; older files still load
+ACCEPTED_SCHEMAS = (1, 2, 3, 4)
 
 Channel = Tuple[int, ...]
 
@@ -187,6 +189,13 @@ def route_record(result, position: str, settings: Settings, raw_ids: Dict[int, s
                      "flags": getattr(result.baseline, "flags", ""),
                      "note": result.net_note or result.baseline_note or ""},
     }
+    # Acquisition times come from the recorded packets, never the export clock.
+    times = [m.source.wall_time for m in result.measurements
+             if m.source is not None and _finite(m.source.wall_time) and m.source.wall_time > 0]
+    base["measurement_started_at"] = (datetime.fromtimestamp(min(times), timezone.utc).isoformat()
+                                         if times else None)
+    base["measured_at"] = (datetime.fromtimestamp(max(times), timezone.utc).isoformat()
+                           if times else None)
     if result.failed or not coeffs:
         reason = result.message or "no usable alternate-method burst"
         base.update({"status": "failed", "reason": reason, "flags": list(result.flags)})
@@ -288,6 +297,8 @@ class ForceInputs:
             "force_inputs": {
                 "coff_f": None, "leakage_law": None, "kq_c_per_v": None, "kf_n_per_v": None,
                 "d33_eff_c_per_n": {},
+                "off_leakage_pc_per_s": {g.group_id: {"value": force_model.DEFAULT_OFF_LEAKAGE_PC_PER_S,
+                    "source": "user_assumed", "updated": _now()} for g in group_map.ordered()},
                 "reason": NOT_ESTABLISHED + ": null means unavailable, never an inferred value",
             },
             "packages": {}, "raw_packets": {}, "merge_history": [],
@@ -361,7 +372,8 @@ class ForceInputs:
     def add_package(self, group: sensor_groups.PztGroup, results: Dict[Channel, object],
                     settings: Settings, group_map: sensor_groups.GroupMap, *,
                     board_instance: Optional[str] = None, simulated: bool = False,
-                    boot_id: Optional[int] = None, source: str = "") -> dict:
+                    boot_id: Optional[int] = None, source: str = "",
+                    merge_latest: bool = False) -> dict:
         """Record a measurement pass of one package. Raises ForceExportError when the file's
         board/layout/acquisition context does not match (nothing is changed then)."""
         problems = self.mismatches(group_map, settings, board_instance)
@@ -394,12 +406,23 @@ class ForceInputs:
             if result is None:
                 continue
             routes.append(route_record(result, route.position, settings, raw_ids))
+        if merge_latest and self.latest(group.group_id):
+            # A manual remeasurement replaces only those channels. Failed new
+            # measurements replace old successes too, so stale fits cannot win.
+            previous = {tuple(r["ref"]): copy.deepcopy(r)
+                        for r in self.latest(group.group_id)["routes"]}
+            previous.update({tuple(r["ref"]): r for r in routes})
+            routes = [previous[r.ref] for r in group.routes if r.ref in previous]
         status = package_status(routes, len(group.routes))
         revs = self.data["packages"].setdefault(group.group_id, [])
         for r in revs:
             r["superseded"] = True
         revision = (max((r["revision"] for r in revs), default=0)) + 1
-        entry = {"revision": revision, "measured_at": _now(), "status": status,
+        starts = [r["measurement_started_at"] for r in routes if r.get("measurement_started_at")]
+        ends = [r["measured_at"] for r in routes if r.get("measured_at")]
+        entry = {"revision": revision, "measured_at": max(ends) if ends else None,
+                 "measurement_started_at": min(starts) if starts else None,
+                 "recorded_at": _now(), "status": status,
                  "superseded": False, "routes": routes, "source": source,
                  "settings": json.loads(settings.to_json())}
         if status == INCOMPLETE:
@@ -426,9 +449,32 @@ class ForceInputs:
             "status": provenance.get("status", "fitted_provisional"),
             "electrical_manifest_sha256": self.electrical_hash(),
             "relative_polarity": self.relative_polarity(group_id),
+            "off_leakage_pc_per_s": self.off_leakage_pc_per_s(group_id),
             "charge_conversion_model": force_model.CHARGE_MODEL,
             "note": "effective system sensitivity for the capacitance proxy; apply once, "
                     "never divide by d33 twice"}
+        self._refresh()
+
+    def off_leakage_pc_per_s(self, group_id):
+        value = self.data["force_inputs"].get("off_leakage_pc_per_s", {}).get(group_id, {}).get(
+            "value", force_model.DEFAULT_OFF_LEAKAGE_PC_PER_S)
+        if not _finite(value):
+            raise ForceExportError("off leakage must be finite")
+        return float(value)
+
+    def set_off_leakage_pc_per_s(self, group_id, value):
+        if group_id not in self.group_ids or not _finite(value):
+            raise ForceExportError("off leakage needs a known package and a finite rate")
+        changed = value != self.off_leakage_pc_per_s(group_id)
+        self.data["force_inputs"].setdefault("off_leakage_pc_per_s", {})[group_id] = {
+            "value": float(value), "source": "user_assumed", "updated": _now()}
+        if value:
+            for entry in self.data.get("off_state", {}).get(group_id, {}).values():
+                entry["application_status"] = "not_applied"
+        if changed:
+            state = self.data.get("sensor_params_state", {}).get(group_id)
+            if state:
+                state.update(force_status="stale", d33_eff_c_per_n=None, unloaded_correction=None, leakage=None)
         self._refresh()
 
     def relative_polarity(self, group_id: str) -> dict:
@@ -476,9 +522,51 @@ class ForceInputs:
                 r["d_max_v"] if r["d_max_v"] is not None else float("nan"), signature)
         return models
 
+    def import_off_state_records(self, records, evidence) -> None:
+        """Attach measured tau_off only to unchanged electrical read maps.
+
+        This also transfers Automatic/Manual measurements on first export. A failed
+        remeasurement keeps an earlier qualified result and records the failed attempt.
+        """
+        from . import offstate as off
+
+        for gid in self.group_ids:
+            revision = self.latest(gid)
+            if revision is None:
+                continue
+            for route in revision["routes"]:
+                ref = tuple(route["ref"])
+                record = records.get(ref)
+                if record is None:
+                    continue
+                acquisition = self.data["acquisition"]["settings"]
+                if any(name in record.settings and record.settings[name] != acquisition.get(name)
+                       for name in ("spi_clock_hz", "gap_ns", "first_clock_delay_ns", "vref")):
+                    continue
+                names = {"r_bias": "r_bias_ohm", "c_total": "c_total_f", "v_d": "v_d_v",
+                         "c0": "c0", "c1": "c1_per_v", "qv": "qv_v"}
+                if record.read_map and any(
+                    route.get(dst) is None or record.read_map.get(src) is None or
+                    not math.isclose(route[dst], record.read_map[src], rel_tol=1e-9, abs_tol=1e-18)
+                    for src, dst in names.items()
+                ):
+                    continue  # a different electrical measurement needs a new tau_off test
+                entry = off.manifest_entry(record, evidence.get(ref))
+                key = "%d:%d" % ref
+                previous = self.off_state(gid).get(key)
+                if (previous and self.off_state_current(gid, key) and
+                        off.record_from_manifest(previous).model() is not None and
+                        record.qualification_status not in (off.QUAL_QUALIFIED, off.QUAL_BOUNDED)):
+                    entry = {**previous, "last_run": record.runtime(),
+                             "last_run_evidence": evidence.get(ref)}
+                self.set_off_state(gid, ref, entry)
+
     def _refresh(self) -> None:
         electrical = self.electrical_hash()
         for gid, entry in self.data["force_inputs"]["d33_eff_c_per_n"].items():
+            if entry.get("off_leakage_pc_per_s", 0) != self.off_leakage_pc_per_s(gid):
+                entry["status"] = "stale"
+                entry["stale_reason"] = "off leakage rate changed since force validation"
             if entry.get("electrical_manifest_sha256") not in (None, electrical):
                 entry["status"] = "stale"
                 entry["stale_reason"] = "electrical inputs changed since force validation"
@@ -574,6 +662,31 @@ class ForceInputs:
         if self.source_path is not None:
             self.save(self.source_path)
 
+    # ------------------------------------------------------------- off state (tau_off)
+    def off_state(self, group_id: str) -> Dict[str, dict]:
+        """Stored per-channel off-state entries of a package, keyed "adc:input" ({} for a legacy
+        file: missing tau_off means *unmeasured*, never zero leakage)."""
+        return dict(self.data.get("off_state", {}).get(group_id, {}))
+
+    def set_off_state(self, group_id: str, ref, entry: dict) -> None:
+        """Keep one channel's off-state entry (statuses, runtime values, the fit and the
+        condition summaries, plus a link to the hashed raw-evidence file). It is excluded from
+        the electrical identity: measuring it does not make a force calibration look stale by
+        itself, but the entry records which electrical manifest it was measured against."""
+        if group_id not in self.data["mapping"]["groups"]:
+            raise ForceExportError("unknown package %s" % group_id)
+        key = "%d:%d" % tuple(ref)
+        entry = dict(entry)
+        entry.setdefault("electrical_manifest_sha256", self.electrical_hash())
+        self.data.setdefault("off_state", {}).setdefault(group_id, {})[key] = sanitize(entry)
+        self.data["updated"] = _now()
+        if self.source_path is not None:
+            self.save(self.source_path)
+
+    def off_state_current(self, group_id: str, key: str) -> bool:
+        entry = self.data.get("off_state", {}).get(group_id, {}).get(key)
+        return bool(entry) and entry.get("electrical_manifest_sha256") == self.electrical_hash()
+
     @classmethod
     def load(cls, path, group_map: Optional[sensor_groups.GroupMap] = None) -> "ForceInputs":
         """Load and validate (schema, hash, strict JSON, packet hashes, group routes)."""
@@ -588,9 +701,17 @@ class ForceInputs:
             if isinstance(exc, ForceExportError):
                 raise
             raise ForceExportError("%s is not valid JSON: %s" % (path, exc)) from exc
+        if isinstance(data, dict) and data.get("format") == "captest-sensor-params-1":
+            source = data.get("source_file")
+            detail = " (%s)" % source if isinstance(source, str) and source else " (force_inputs_*.json)"
+            simulated = (" This export contains simulated test data." if
+                         data.get("board", {}).get("origin") == "simulated" else "")
+            raise ForceExportError("this is a compact SensorParams export. Force Calibration and Force Display "
+                                   "require the full force-input JSON%s, which includes electrical fit evidence.%s"
+                                   % (detail, simulated))
         if not isinstance(data, dict) or data.get("format") != FORMAT:
             raise ForceExportError("not a %s file" % FORMAT)
-        if data.get("schema_version") not in (1, SCHEMA_VERSION):
+        if data.get("schema_version") not in ACCEPTED_SCHEMAS:
             raise ForceExportError("unsupported schema version %r" % data.get("schema_version"))
         stored = data.get("content_sha256")
         self = cls(data)

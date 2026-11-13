@@ -77,8 +77,9 @@ class ScanSimulator:
         tokens = arguments.split()
         if command == "capcaps":
             dev._say("# capcaps capture=1 chunk=1 max_routes=%d sweeps_per_chunk=%d ring_sweeps=%d "
-                     "max_chunk_bytes=%d"
-                     % (capture.MAX_ROUTES, SWEEPS_PER_CHUNK, RING_SWEEPS, MAX_CHUNK_BYTES))
+                     "max_chunk_bytes=%d route_filter=%d"
+                     % (capture.MAX_ROUTES, SWEEPS_PER_CHUNK, RING_SWEEPS, MAX_CHUNK_BYTES,
+                        int(dev._version() >= (1, 7, 0))))
             dev._ack(True, arguments)
         elif command == "capcfg":
             self._configure_reply(tokens, arguments)
@@ -105,7 +106,7 @@ class ScanSimulator:
                 gap, fcd, lag, vmid = (int(x) for x in tokens[1:5])
                 if vmid != 1 or not (0 <= lag <= 1_000_000 and 0 <= gap <= 100_000 and 0 <= fcd <= 1000):
                     raise ValueError
-                self.staging = {"gap_ns": gap, "fcd_ns": fcd, "lag_us": lag, "routes": []}
+                self.staging = {"gap_ns": gap, "fcd_ns": fcd, "lag_us": lag, "routes": [], "emit": []}
             elif sub == "route":
                 adc, ch = int(tokens[1]), int(tokens[2])
                 from .settings import routed_channels, ADC_NUMBERS
@@ -114,6 +115,13 @@ class ScanSimulator:
                 if len(self.staging["routes"]) >= capture.MAX_ROUTES or (adc, ch) in self.staging["routes"]:
                     raise ValueError
                 self.staging["routes"].append((adc, ch))
+            elif sub == "emit":
+                index = int(tokens[1])
+                if (len(tokens) != 2 or dev._version() < (1, 7, 0) or self.staging is None or
+                        not 0 <= index < len(self.staging["routes"]) or
+                        (self.staging["emit"] and index <= self.staging["emit"][-1])):
+                    raise ValueError
+                self.staging["emit"].append(index)
             elif sub == "commit":
                 routes = self.staging["routes"]
                 seen, prev = set(), None
@@ -131,8 +139,8 @@ class ScanSimulator:
                 self.cfg = dict(self.staging)
                 blocks = len(seen)
                 frames = 2 * len(routes) + 2 * blocks
-                dev._say("# capcfg routes=%d blocks=%d frames_per_sweep=%d sweep_ns=%d"
-                         % (len(routes), blocks, frames, int(frames * period_ns)))
+                dev._say("# capcfg routes=%d record_routes=%d blocks=%d frames_per_sweep=%d sweep_ns=%d"
+                         % (len(routes), len(self.cfg["emit"] or routes), blocks, frames, int(frames * period_ns)))
             else:
                 raise ValueError
         except (ValueError, IndexError, TypeError):
@@ -160,7 +168,7 @@ class ScanSimulator:
         self.force_prev = float(self.force(0.0))
         self._prepare()
         self.per_chunk = max(1, min(SWEEPS_PER_CHUNK, (MAX_CHUNK_BYTES - capture.HEADER_BYTES - 2)
-                                    // (len(self.cfg["routes"]) * capture.RECORD_BYTES)))
+                                    // (len(self.cfg.get("emit") or self.cfg["routes"]) * capture.RECORD_BYTES)))
         self.streaming = True
         dev.parked = False
         dev._ack(True, arguments)
@@ -296,6 +304,9 @@ class ScanSimulator:
             ts_rel = np.stack([r[1] for r in rows])
             sensor = np.stack([r[2] for r in rows])
             vmid = np.stack([r[3] for r in rows])
+            channels = np.array([r[1] for r in self.cfg["routes"]])
+            if np.any((sensor >> 12) != channels) or np.any((vmid >> 12) != 15):
+                flags |= capture.FLAG_TAG_ERRORS
         else:
             ts_conn = ts_rel = np.zeros((0, n_routes), dtype=np.uint32)
             sensor = vmid = np.zeros((0, n_routes), dtype=np.uint16)
@@ -303,6 +314,10 @@ class ScanSimulator:
         boot = dev.boot_id
         if f.reboot_at_chunk is not None and self.seq >= f.reboot_at_chunk:
             boot = (boot ^ 0x5A5A) & 0xFFFFFFFF
+        if self.cfg.get("emit"):
+            cols = self.cfg["emit"]
+            ts_conn, ts_rel, sensor, vmid = (a[:, cols] for a in (ts_conn, ts_rel, sensor, vmid))
+            n_routes = len(cols)
         chunk = capture.Chunk(self.session, boot, self.seq, chunk_first, n_routes, flags,
                               self.dropped, dev.config.cpu_hz, ts_conn, ts_rel, sensor, vmid)
         data = capture.encode_chunk(chunk)

@@ -8,6 +8,24 @@ namespace {
 
 static constexpr uint16_t kContinueCommand = 0x0000;
 
+// One capalt-style phase: `n_commands` commands (sensor_run x channel, vmid_run x Vmid per
+// cycle) plus the two frames that return the last two results. The last two commands release
+// to Vmid. Frame j >= 2 returns the sample of command j - 2.
+bool runPhase(const FrameContext &ctx, uint16_t n_commands, uint8_t sensor_run, uint8_t vmid_run,
+              uint16_t sample_command, uint16_t park_command, uint16_t *words,
+              uint32_t *timestamps) {
+  const uint8_t cycle_frames = sensor_run + vmid_run;
+  uint8_t phase = 0;
+  const uint16_t frames = n_commands + kLeadFrames;
+  for (uint16_t recorded = 0; recorded < frames; ++recorded) {
+    const uint16_t command =
+        (recorded < n_commands && phase < sensor_run) ? sample_command : park_command;
+    if (!runFrame(ctx, command, words[recorded], timestamps[recorded])) return false;
+    if (++phase == cycle_frames) phase = 0;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool channelRouted(uint8_t adc_number, uint8_t channel) {
@@ -195,6 +213,185 @@ bool BurstEngine::run(Ads7953Adc &adc, const BurstRequest &request,
   }
   if (result.tag_errors != 0) result.flags |= FLAG_TAG_ERRORS;
   return recorded == frames_wanted;
+}
+
+bool BurstEngine::runOffState(Ads7953Adc &adc, const OffStateRequest &request,
+                              OffStateResult &result, bool (*cancelled)()) {
+  result = OffStateResult();
+  BurstResult &out = result.burst;
+  SpiController &spi = adc.spiController();
+  const uint32_t cpu_hz = F_CPU_ACTUAL;
+  out.cpu_hz = cpu_hz;
+  const FrameContext ctx = makeContext(adc, request.gap_ns, cpu_hz);
+  const uint16_t park_command = adc.manualCommand(testboard_config::kDefaultVmidChannel);
+  const uint16_t sample_command = adc.manualCommand(request.channel);
+  const uint32_t park_cycles = nsToCycles(request.park_us * 1000u, cpu_hz);
+  const uint16_t prep_total = request.prep_frames + kLeadFrames;
+  const uint16_t probe_total = request.probe_frames + kLeadFrames;
+  uint16_t word = 0;
+  uint32_t scratch_ts = 0;
+  uint32_t park_frames = 0;
+  bool ok = true;
+
+  // Phase 1: park on Vmid, then the preparation cycles, then release.
+  if (!spi.beginLpspiSession()) return false;
+  out.spi_clock_hz = spi.clockHz();
+  __disable_irq();
+  const uint32_t park_start = ARM_DWT_CYCCNT;
+  while (ok && (park_frames < 4 || ARM_DWT_CYCCNT - park_start < park_cycles)) {
+    ok = runFrame(ctx, park_command, word, scratch_ts);
+    vmid_words_[park_frames % kMaxVmidWords] = word;
+    ++park_frames;
+  }
+  __enable_irq();
+  // Extra charging time, without a long interrupt-masked burst or a huge packet.
+  // Keep cycling sensor/Vmid in short batches. Only the final preparation is
+  // returned; its timing and the subsequent probe keep the existing convention.
+  if (ok && request.prep_hold_us) {
+    const uint16_t cycle = request.sensor_run + request.vmid_run;
+    const uint32_t period_ns = nominalFramePeriodNs(out.spi_clock_hz, request.gap_ns);
+    uint16_t batch = static_cast<uint16_t>(5000000UL / period_ns);  // <= ~5 ms masked
+    if (batch > request.prep_frames) batch = request.prep_frames;
+    batch -= batch % cycle;
+    if (batch < 2 * cycle) batch = 2 * cycle;
+    const uint64_t target = static_cast<uint64_t>(request.prep_hold_us) * cpu_hz / 1000000ULL;
+    uint32_t last = ARM_DWT_CYCCNT;
+    while (ok && result.prep_hold_cycles < target) {
+      if (cancelled != nullptr && cancelled()) {
+        result.cancelled = true;
+        break;
+      }
+      __disable_irq();
+      ok = runPhase(ctx, batch, request.sensor_run, request.vmid_run, sample_command,
+                    park_command, words_, timestamps_);
+      __enable_irq();
+      yield();
+      const uint32_t now = ARM_DWT_CYCCNT;
+      result.prep_hold_cycles += static_cast<uint32_t>(now - last);
+      last = now;
+    }
+  }
+  __disable_irq();
+  if (ok && !result.cancelled) {
+    ok = runPhase(ctx, request.prep_frames, request.sensor_run, request.vmid_run, sample_command,
+                  park_command, words_, timestamps_);
+  }
+  for (uint8_t frame = 0; frame < kReleaseFrames - 2 && ok; ++frame) {
+    ok = runFrame(ctx, park_command, word, scratch_ts);
+  }
+  __enable_irq();
+  spi.endLpspiSession();
+
+  out.park_frames = park_frames;
+  out.n_vmid = park_frames < kMaxVmidWords ? park_frames : kMaxVmidWords;
+  if (park_frames > kMaxVmidWords) {
+    uint16_t ordered[kMaxVmidWords];
+    for (uint8_t index = 0; index < kMaxVmidWords; ++index) {
+      ordered[index] = vmid_words_[(park_frames + index) % kMaxVmidWords];
+    }
+    memcpy(vmid_words_, ordered, sizeof(ordered));
+  }
+
+  if (ok && !result.cancelled) {
+    // Phase 2: the disconnected wait. Nothing is commanded or read; interrupts are enabled and
+    // the cycle counter is accumulated in 64 bits from the last preparation frame, so a wait
+    // of any length (> 7 s wraps the 32-bit counter) is counted exactly.
+    uint64_t elapsed = 0;
+    uint32_t last = timestamps_[prep_total - 1];
+    const uint64_t wait_cycles = static_cast<uint64_t>(request.wait_us) * cpu_hz / 1000000ULL;
+    // Use the SAME counter reading for the increment and its new origin. Two
+    // reads lose the cycles between them (3 cycles on the original 1.5.0 build).
+    const uint32_t wait_start = ARM_DWT_CYCCNT;
+    elapsed += static_cast<uint32_t>(wait_start - last);
+    last = wait_start;
+    while (elapsed < wait_cycles) {
+      if (cancelled != nullptr && cancelled()) {
+        result.cancelled = true;
+        break;
+      }
+      yield();
+      const uint32_t now = ARM_DWT_CYCCNT;
+      elapsed += static_cast<uint32_t>(now - last);
+      last = now;
+    }
+
+    if (!result.cancelled) {
+      // Phase 3: reconnect once and probe with the same frame timing.
+      ok = spi.beginLpspiSession();
+      if (ok) {
+        const uint32_t now = ARM_DWT_CYCCNT;
+        elapsed += static_cast<uint32_t>(now - last);
+        last = now;
+        __disable_irq();
+        for (uint8_t frame = 0; frame < kProbeParkFrames && ok; ++frame) {
+          ok = runFrame(ctx, park_command, word, scratch_ts);
+        }
+        if (ok) {
+          ok = runPhase(ctx, request.probe_frames, request.sensor_run, request.vmid_run,
+                        sample_command, park_command, words_ + prep_total,
+                        timestamps_ + prep_total);
+        }
+        for (uint8_t frame = 0; frame < kReleaseFrames - 2 && ok; ++frame) {
+          ok = runFrame(ctx, park_command, word, scratch_ts);
+        }
+        __enable_irq();
+        spi.endLpspiSession();
+        if (ok) {
+          elapsed += static_cast<uint32_t>(timestamps_[prep_total] - last);
+          result.gap_cycles = elapsed;
+        }
+      }
+    }
+  }
+
+  if (!ok || result.cancelled) {
+    // Leave the converters parked after a failed or cancelled run.
+    park(adc, 4, nullptr);
+    out.flags |= FLAG_INCOMPLETE;
+    out.timeout_errors = ok ? 0 : 1;
+    out.n_frames = 0;
+    return false;
+  }
+
+  out.n_frames = prep_total + probe_total;
+  out.flags |= FLAG_ALTERNATE | FLAG_OFFSTATE;
+
+  // Frame period statistics inside each phase (the wait is not a frame period).
+  uint32_t minimum = 0xFFFFFFFFu, maximum = 0, sum = 0;
+  const uint16_t starts[2] = {0, prep_total};
+  const uint16_t counts[2] = {prep_total, probe_total};
+  for (uint8_t part = 0; part < 2; ++part) {
+    for (uint16_t index = starts[part] + 1; index < starts[part] + counts[part]; ++index) {
+      const uint32_t delta = timestamps_[index] - timestamps_[index - 1];
+      if (delta < minimum) minimum = delta;
+      if (delta > maximum) maximum = delta;
+      sum += delta;
+    }
+  }
+  out.period_min_cycles = minimum;
+  out.period_max_cycles = maximum;
+  out.period_sum_cycles = sum;
+  const uint32_t min_period_ns = cyclesToNs(minimum, cpu_hz);
+  if (min_period_ns < kMinFramePeriodNs) out.flags |= FLAG_PERIOD_TOO_SHORT;
+  const uint32_t clock_period_ns = 1000000000UL / out.spi_clock_hz;
+  const uint32_t edge_ns = request.first_clock_delay_ns + 13u * clock_period_ns;
+  if (min_period_ns < edge_ns + kMinAcquisitionNs) out.flags |= FLAG_ACQUISITION_SHORT;
+
+  // Channel tags of both phases.
+  const uint8_t cycle_frames = request.sensor_run + request.vmid_run;
+  for (uint8_t part = 0; part < 2; ++part) {
+    const uint16_t commands = part == 0 ? request.prep_frames : request.probe_frames;
+    for (uint16_t command = 0; command < commands; ++command) {
+      const uint8_t expected = (command % cycle_frames) < request.sensor_run
+                                   ? request.channel
+                                   : testboard_config::kDefaultVmidChannel;
+      if (adc.returnedChannel(words_[starts[part] + kLeadFrames + command]) != expected) {
+        ++out.tag_errors;
+      }
+    }
+  }
+  if (out.tag_errors != 0) out.flags |= FLAG_TAG_ERRORS;
+  return true;
 }
 
 }  // namespace captest

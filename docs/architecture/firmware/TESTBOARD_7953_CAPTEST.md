@@ -35,10 +35,11 @@ ASCII, terminated by `*`, answered by `#OK ...` / `#NOT_OK ...` as in production
 
 | Command | Reply |
 | --- | --- |
-| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.4.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
+| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.7.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
 | `capvmid <adc> [n]*` | `# capvmid adc=<a> n=<n> mean_code=<x> min=<c> max=<c> tag_errors=<e>` then `#OK` (average of `n` (default 16, max 64) channel-15 readings). |
 | `capburst <adc> <channel> <samples\|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode>]]*` | `#OK capburst ...` followed immediately by one binary packet. `hold_mode` 1 (firmware 1.1.0, default 0) sends the ADS7953 "continue" command (`0x0000`, SLAS605C Table 7) on every sample frame after the connecting one, so the channel is not re-commanded; see "Same channel re-commanded every frame" below. An incomplete burst (transfer timeout) is acknowledged `#NOT_OK` but still sends its packet with `FLAG_INCOMPLETE`. `auto` covers 6 tau of a guessed 100 pF behind the ADC's bias resistor, capped at 1024 samples. `first_clock_delay_ns` (default 25) is only reported back for the analysis; the firmware does not apply it. |
 | `capalt <adc> <channel> <frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns> [<gap_long_ns>]]*` | Firmware 1.2.0; `gap_long_ns` 1.3.0. Same park, limits and binary packet as `capburst`, with `FLAG_ALTERNATE` set. After the park the commands repeat `sensor_run` (1-8) commands of the channel, then `vmid_run` (1-8) commands of Vmid (input 15), like production with Vmid between channels (`channelrepeat` 1-3, then 2 Vmid frames). `frames` (8-2048) counts command frames; the last two always release to Vmid. Returned word `j >= 2` is the input commanded in frame `j - 2`, and its tag says which. Tag errors count tags that differ from that pattern. `gap_long_ns` (0 = off, otherwise at least `gap_ns`) is the CS-high gap of the frames during which the sensor is connected (command phases 1..`sensor_run`) in every second cycle, so one burst holds two connected times; the interrupt-masked limit is checked as if every frame used it. The CapTest application uses `capalt` with 1 sensor frame, 1 Vmid frame and an automatic long gap as its default TestBoard_7953 method (`captest/capfit.py` `analyze_alternate`; report step 5). |
+| `capoff <adc> <channel> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns>]*` | Firmware 1.5.0. Off-state (`tau_off`) characterization of one channel; see "Off-state measurement (`capoff`)" below. `#NOT_OK` for an argument outside the limits listed there. |
 | `capabort*` | parks all four ADCs on Vmid; `#OK`. `stop*` is an alias. |
 | `spiclock <hz>*` | 100 kHz .. 20 MHz (stricter than production's 30 MHz), both buses. |
 | `mcu*`, `help*` | as in production. |
@@ -46,6 +47,65 @@ ASCII, terminated by `*`, answered by `#OK ...` / `#NOT_OK ...` as in production
 Identification: the capacitance-test firmware answers `capstatus*` with `firmware=TestBoard_7953_CapTest`. The production firmware is unmodified; it answers `capstatus*` with `#NOT_OK` and still answers `status*` with `# Current mode: PZT ...`. The PC application reports "production firmware is running" in that case.
 
 `boot_id` is a hash of the SNVS RTC counter, the chip id and the cycle counter at the first host command; `uptime_ms` is also reported. A changed boot id (or a smaller uptime) tells the PC the board was reset or power-cycled, so every sensor is "fresh" again.
+
+## Off-state measurement (`capoff`, firmware 1.5.0)
+
+`capoff` measures how fast a *disconnected* sensor loses its voltage. It does one capalt-style preparation, a disconnected wait, and one probe, and returns **one standard burst packet** (protocol version 1, `FLAG_ALTERNATE | FLAG_OFFSTATE` = bit 6) holding both phases back to back.
+
+```text
+capoff <adc> <ch> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<fcd_ns> [<prep_hold_us>]]*
+```
+
+1. **Park** on Vmid (`park_us`, at least 4 frames), then the **preparation phase**: `prep_frames` command frames of `sensor_run` x channel then `vmid_run` x Vmid, repeated, like `capalt` (no long gap). The last two commands release to Vmid. This charges the sensor to the near-VD fixed cycle of the capalt map. Interrupts are masked for this phase only.
+2. **Wait** `wait_us` microseconds (0..60 000 000). The SPI session is ended; nothing is commanded, read or recharged. Interrupts are **enabled** and the wait polls the USB input: any received byte (the host's `capabort`) ends it early, parks the converters and answers `#NOT_OK` with no packet. The wait is never a long masked burst.
+3. **Probe phase**: a new SPI session, `kProbeParkFrames` (4) unrecorded Vmid frames, then `probe_frames` capalt-style command frames with the same gap and first-clock delay, then release. The first probe cycle reads the sensor `Tc` after reconnecting it; later probe cycles have only the Vmid run as off time and check the electrical read map in place.
+
+Firmware **1.6.0** adds `prep_hold_us` (default 0, maximum 10 000 000). After the initial park and
+before the recorded preparation, it repeats sensor/Vmid preparation cycles for at least that duration.
+Short batches (nominally up to about 5 ms; bounded further by prep_frames) mask interrupts separately;
+interrupts are enabled and `yield()`/cancellation are serviced between batches. Only the final ordinary
+preparation and probe are returned in the packet. An abort during warm-up follows the existing cancelled
+reply/no-packet path. Frame limits and the normal per-phase 20 ms limits still apply. Firmware 1.5.x
+supports the original command only; the host version-gates nonzero extra preparation.
+
+Validation (`#NOT_OK`, no packet): `sensor_run`, `vmid_run` in 1..8; `prep_frames >= 2*(sensor_run+vmid_run)` and `probe_frames >= sensor_run+vmid_run`, both whole multiples of the cycle length; `prep_frames + probe_frames + 4 <= 2050`; `wait_us <= 60 000 000`; the per-phase interrupt-masked time (`park_us + (prep_frames+12)*period` and `(probe_frames+4+12)*period`) at most 20 ms; channel, `gap_ns`, `park_us`, `fcd_ns` and the frame period/acquisition limits as for `capburst`.
+
+Reply, before the acknowledgement:
+
+```text
+# capoff prep=<n> probe=<m> sensor_run=<S> vmid_run=<V> wait_us=<req> gap_hi=<u32> gap_lo=<u32> probe_park=4 prep_hold_us=<req> prep_hold_hi=<u32> prep_hold_lo=<u32> [cancelled=1]
+#OK capoff ...
+<one binary burst packet>
+```
+
+`gap_hi:gap_lo` is the **64-bit** cycle count from the last preparation frame's time stamp to the first probe frame's time stamp: the firmware accumulates the free-running 32-bit cycle counter in the wait loop, so a wait of any length (the counter wraps every 7.16 s at 600 MHz) is counted exactly. The packet header's `n_samples` is `prep_frames`, `n_frames` is `prep_frames + probe_frames + 4`, the park fields describe the first park, and the period statistics cover each phase separately (the wait is not a frame period). Frame `j` of the preparation phase and frame `j - (prep_frames+2)` of the probe phase follow the usual rule: frames 0 and 1 return Vmid, frame `j >= 2` returns the sample of command `j - 2`.
+
+The PC derives the actual off time as `Toff = t_connect(probe) - t_release(prep)` with the capalt conventions of `capfit.analyze_alternate` (the sensor commanded in frame `j` is connected in frame `j+1`, released in frame `j+S+1`): `Toff_cycles = gap_cycles + (stamp[P+1] - stamp[P]) - (stamp[P-1] - stamp[release])` with `P = prep_frames + 2`. `captest/offstate.py` does this and checks that `gap_cycles` agrees with the 32-bit stamps (`TIMING_INCONSISTENT` otherwise).
+
+While the wait runs the other channels are **parked** (nothing scans). A result from this command therefore has `scope = "parked"`; a production-representative background scan during the wait is a different scope and is not claimed.
+
+The optional 1.6.0 `prep_hold_hi:prep_hold_lo` value is the measured 64-bit cycle count of the
+additional charging interval. It is stored as `OffCondition.prep_hold_s` and must not be added to
+Toff. The host reply deadline includes both requested preparation and disconnected wait. Warm-up is
+not an extended idle delay: it actively repeats charging cycles. Confirm final preparation medians
+and longer-term state reproducibility on hardware. The host stores the last nine preparation readings,
+uses their median for the released-state estimate and a median for VMID, and rejects an unsettled
+preparation. Repeat aggregation is performed on the host, with `aggregation=median_per_wait` in fit metadata.
+
+Firmware **1.5.1** fixes an error in the original wait initialization: accumulating from one DWT read
+and assigning the new origin from a second read lost three CPU cycles on the first hardware runs.
+The increment and origin now share one counter reading. The packet/command format is unchanged.
+For 1.5.0 compatibility, the host recognizes exactly a -3-cycle difference modulo 2^32, adds those
+cycles from the frame timestamps, and stores `GAP_COUNTER_ADJUSTED`, `gap_adjustment_cycles = 3`
+and `timing_source = firmware_gap64_timestamp_adjusted`. The raw packet and info line remain unchanged;
+other disagreements still set `TIMING_INCONSISTENT`.
+
+Verification status: simulator tests cover the command, limits, cancel, counter wrap and the observed
+legacy timing discrepancy, longer-preparation command/limits and host aggregation. Firmware 1.6.0 **builds**
+(`pio run`, Teensy 4.1), but has not been flashed in this change. Hardware acceptance must check cancellation
+during warm-up, achieved preparation time (including a >7.16 s wrap), gap/timestamp agreement, minimum Toff,
+release/connection timing, cancellation and parked-versus-production-scanning equivalence (Force Calibration
+plan section 6.4). Initial 1.5.0 hardware runs acquired data but rejected all conditions for the gap error.
 
 ## Continuous capture (capture protocol 1, firmware 1.4.0)
 
@@ -56,10 +116,11 @@ commands above are unchanged and keep working. While a capture runs the firmware
 
 | Command | Reply |
 | --- | --- |
-| `capcaps*` | `# capcaps capture=1 chunk=1 max_routes=64 sweeps_per_chunk=8 ring_sweeps=128 max_chunk_bytes=2048`, then `#OK`. |
+| `capcaps*` | `# capcaps capture=1 chunk=1 max_routes=64 sweeps_per_chunk=8 ring_sweeps=128 max_chunk_bytes=2048 route_filter=1`, then `#OK`. `route_filter` is new in 1.7.0. |
 | `capcfg begin <gap_ns> <first_clock_delay_ns> <lag_us> <vmid_frames>*` | Starts a configuration. `vmid_frames` must be 1 (one Vmid reset per route). `lag_us` (0-1000000) is idle time added after every sweep. |
 | `capcfg route <adc> <channel>*` | Adds one route (at most 64). Routes of one ADC must be contiguous (one block per ADC); no duplicates; input 15 and unrouted inputs are refused. |
-| `capcfg commit*` | Validates the whole configuration against the same limits as the burst commands (frame period >= 1.0 us, acquisition >= 325 ns, interrupt-masked block <= 5 ms). Reply `# capcfg routes=<n> blocks=<n> frames_per_sweep=<n> sweep_ns=<n>`, then `#OK`. |
+| `capcfg emit <index>*` | Optional 1.7.0 telemetry filter, after the route commands and before commit. Indices are zero-based positions in the full scan, unique and strictly increasing. At least one emit selects that subset; no emits keeps the legacy full stream. Every configured route is still sampled and parked with the same frame sequence. |
+| `capcfg commit*` | Validates the whole configuration against the same limits as the burst commands (frame period >= 1.0 us, acquisition >= 325 ns, interrupt-masked block <= 5 ms). Reply `# capcfg routes=<full_scan_n> record_routes=<wire_n> blocks=<n> frames_per_sweep=<n> sweep_ns=<n>`, then `#OK`. All timing counts refer to the full physical scan. |
 | `capstart [<max_sweeps>]*` | `#OK`, then chunks until `capstop`, `max_sweeps` (0 = unlimited) or an error. The last chunk has `FLAG_FINAL`. |
 | `capstop*` | Sends the remaining chunks and the final chunk (`FLAG_FINAL`, `FLAG_STOPPED`), parks every converter, then `#OK`. Also acknowledged when nothing runs. |
 | `capstat*` | `# capstat state=<idle\|running\|draining> session=0x<hex> sweeps=<n> chunks=<n> dropped=<n>`, then `#OK`. |
@@ -99,6 +160,30 @@ the ADC's Vmid reference, a backwards time stamp, a link error or a missing fina
 `.cap` recording file as received (replayable through the same decoder); cancel, error and
 disconnect always close the recording and park the converters.
 
+### Filtered capture telemetry (firmware 1.7.0)
+
+Force Calibration negotiates `route_filter=1`, configures all 50 scan routes, and adds emit indices
+for the selected package's five channels. The CK header's route count and payload describe only
+those emitted routes, in scan order. Session/sweep/sequence counters, CRC, and measured connection/
+release timestamps are unchanged. Wrong tags anywhere in a full scan are retained per ring sweep
+and reported on its chunk, including when that route is not emitted. Reset-voltage statistics are
+available only for emitted routes. No stream-integrity guard is relaxed.
+
+An ordinary one-sweep packet falls from 638 to 98 bytes; the ADC sequence and requested lag stay
+the same. Actual visit timing is still measured, not assumed identical across firmware builds.
+The `.cap` header stores both `routes` (full scan) and optional `record_routes` (wire subset).
+Replay maps columns using the wire subset. The physical scan signature excludes telemetry filtering.
+Old recordings without this field and old firmware without the capability keep the full-stream path;
+old hosts send no emits and receive the unchanged full stream from 1.7.0. The burst/off-state protocols
+and electrical coefficients are unchanged.
+
+Hardware acceptance is pending: flash 1.7.0, load the electrical inputs, remeasure drift on A2_PZT3
+and capture at 1000 us then 500 us for at least 60 s with a workflow press/release. Verify no gaps,
+CRC or overruns, compare measured Tc/Toff/rates, and replay the file. The 11 November 1.6.0 recording
+lost 87 chunks/97 sweeps after a valid drift prefix, without a recorded overrun or CRC error; the
+recording alone does not identify the layer that lost the bytes. Filtering reduces transport and
+host processing load; a hardware retest must establish whether it eliminates that failure.
+
 ## Burst packet (protocol version 1, little-endian)
 
 | Offset | Size | Field |
@@ -111,7 +196,7 @@ disconnect always close the recording and park the converters.
 | 6 | 2 | `n_samples` N requested |
 | 8 | 2 | `n_frames` recorded (N + 2 when complete) |
 | 10 | 1 | `n_vmid` pre-burst Vmid words (max 16) |
-| 11 | 1 | flags: bit0 period < 1.0 us, bit1 acquisition estimate < 325 ns, bit2 incomplete, bit3 tag errors, bit4 continue mode (`hold_mode` 1), bit5 sensor/Vmid alternation (`capalt`) |
+| 11 | 1 | flags: bit0 period < 1.0 us, bit1 acquisition estimate < 325 ns, bit2 incomplete, bit3 tag errors, bit4 continue mode (`hold_mode` 1), bit5 sensor/Vmid alternation (`capalt`), bit6 off-state measurement (`capoff`, firmware 1.5.0) |
 | 12 | 4 | `cpu_hz` (`F_CPU_ACTUAL`) |
 | 16 | 4 | `spi_clock_hz` |
 | 20 | 4 | `gap_ns` |

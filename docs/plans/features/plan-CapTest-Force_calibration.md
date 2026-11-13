@@ -1,8 +1,16 @@
 # Plan: CapTest force-data export and Force Calibration
 
-Status: software hardening implemented; hardware acceptance pending.
+Status: existing software hardening and off-state leakage characterization
+(section 6.4) implemented. The first hardware tau_off runs on 10 November 2026
+exposed a three-cycle gap-count error in firmware 1.5.0. Firmware 1.5.1 fixes
+the counter; the host recognizes and annotates that exact legacy discrepancy.
+Automatic/Manual batch measurement, results review and export/load integration
+are implemented and simulator-tested. Hardware acceptance of the corrected build
+and force accuracy is pending. The 11 November extension adds selectable longer
+preparation and median-per-wait fitting; it requires firmware 1.6.0 for nonzero
+extra preparation and awaits hardware acceptance.
 Created: 5 November 2026.
-Updated: 6 November 2026.
+Updated: 11 November 2026.
 
 ## Objective
 
@@ -31,6 +39,17 @@ supplies concrete regression cases. This plan defines the required behavior;
 the audit describes its reviewed snapshot, not a permanent statement that each
 finding remains unfixed. Verify the current implementation against these
 requirements before marking a slice complete.
+
+### Addition - 10 November 2026 (implemented, simulator-verified)
+
+Measure per-channel `tau_off` using controlled disconnected waits after charging
+the sensor near VD (section 6.4). The observed unloaded sensor discharges toward
+0 V, so near-VD preparation supplies a useful initial voltage for this test.
+Validate that a single exponential to zero describes the measurements; it is
+not established merely by observing eventual discharge. Apply the identified
+off-state model to long-lag force calibration and to the CapTest electrical fit
+itself whenever its actual off time makes leakage significant. See "Implementation
+status of section 6.4" below for what exists and what has not been verified on hardware.
 
 ### Implementation update — 6 November 2026
 
@@ -157,6 +176,7 @@ interpreting the force model, not only the current results-table columns.
 | Baseline and diagnostic values | Cshare at VD and 1 V below VD, q_cycle_pc, Cblank/C_net when measured, baseline matching/disconnection boundary, Vinf/quiet voltage and noise when available, existing fit/residual/timing/reset diagnostics and flags |
 | Repeats and evidence | Per-burst parameters, used/excluded status and reason, aggregation method, measured spread, raw ADC words/channel tags, frame timestamps and raw packets/settings sufficient to reproduce results |
 | Known and unknown force inputs | Optional independently established Coff, leakage law, KQ/KF or group d33_eff with their provenance; otherwise explicit unavailable/null, never an inferred measured value |
+| Off-state characterization | Per-channel tau_off_s, discharge target and model kind, preparation/read sequence, measured Toff values, fit/check domain and uncertainty, qualification/application status and raw evidence; separately identify the off-state model used by the electrical fit and by force reconstruction (section 6.4) |
 
 Canonical calculations use SI units. UI/CSV may show pF, pC/N, us and grams.
 Serialize unavailable numbers as JSON null with a reason; prohibit NaN/Infinity.
@@ -314,7 +334,11 @@ independent constant-force and force-response validation, linked as evidence,
 is required before the changed context becomes validated. A user acknowledgement
 alone is not validation. The off time between visits
 of the same sensor differs anyway (a full two-array revisit versus one capalt
-cycle), which is why leakage is handled in section 6. Also check that the
+cycle), which is why leakage is handled in section 6. The two existing capalt
+times are **connected times**, not an independent off-time sweep. If capalt
+itself uses appreciable off times, account for leakage during its parameter fit
+as well (section 6.4); do not defer all compensation to force processing.
+Also check that the
 steady-state distance below VD of each analyzed route lies inside the fitted
 voltage-distance range (section 2); report extrapolation instead of hiding it.
 
@@ -376,6 +400,14 @@ E = exp(-Tc / (Rb*Ctotal_loaded))
 V_pred = VD - E*((1 - c0 - c1*d_prev)*d_prev + qv)
 e = V_measured - V_pred
 ```
+
+With an identified off-state model, first propagate the stored state from its
+previous physical release to the next connection using the measured `Toff`
+(section 6.4), then apply the connected read map. Do not propagate through off
+time a second time in `E`, whose interval remains `Tc`. The ADC reading is not
+automatically the voltage left on the isolated sensor: retain a verified
+sample-to-release/read-state mapping, or label an observation-domain model as
+effective rather than physical. Use the same applied model in live and replay.
 
 Use measured VD and loaded Ctotal, not Cs, C_net, a board blank or
 `Ctotal-Cshare`. Compute in the calibrated physical voltage coordinate; apply
@@ -525,6 +557,13 @@ Use a stateful wizard driven by captured data and explicit user actions:
    calibration load must pass through the included package; record mounting,
    contact position and any load bypass. No external load-cell connection is
    required: the known mass supplies endpoint reference force.
+   Before weights, run **Measure tau_off** in Automatic (all valid inputs on
+   checked ADCs) or Manual (checked channels). Both support short/extended waits,
+   repeats and Stop with completed evidence preserved. Review the **tau_off results**
+   table, then explicitly **Apply tau_off** to the complete package in Force
+   Calibration, or retain an independently demonstrated negligible-leakage bound
+   over the intended timing domain. Qualify/revise the electrical fit as needed
+   (section 6.4), then measure remaining unloaded drift with that frozen model.
 2. **Unloaded baseline:** start continuous capture with no added mass. Record
    quiet voltage, VD stability, residual statistics and accumulated-force slope.
    Fit and freeze the per-route bias estimate (section 4) and report it against
@@ -653,6 +692,12 @@ several added inter-visit lags (section 3), always with the full two-array
 schedule. Compare per rate: bias, hold drift, fitted d33_eff, repeat spread and
 validation error. Keep each rate as a separate record; select the operating
 rate from this comparison rather than assuming the fastest one.
+The validation target is a common mounted-package sensitivity with correctly
+reconstructed force increments across the tested lags. After applying the
+timestamp-based off-state model, test a common d33_eff on independent known
+weights at several lags. Do not hide rate-dependent model error by automatically
+fitting another gain for every lag; retain separate applicability records until
+cross-rate transfer is actually demonstrated.
 
 Calibrate leakage to make constant-force intervals remain constant, **not by
 adjusting d33_eff to conceal drift**. Evaluate residual-vs-voltage and force
@@ -665,14 +710,17 @@ parameters and reference voltage. For a verified linear leakage path:
 
 ```text
 V_before_no_change = Vleak + (V_after_previous_visit - Vleak)
-                    * exp(-Toff/(Roff*Coff))
+                    * exp(-Toff/tau_off)
+tau_off = Roff*Coff                    # only for the verified resistive model
 ```
 
-This physical form needs independently known Coff and a verified mapping from
-ADC reading to stored sensor state. Otherwise fit a clearly labelled effective
+Using an identified `tau_off` does not require a separately known Coff.
+Reporting `Roff = tau_off/Coff` does require independently known Coff; neither
+Rb nor loaded Ctotal is a substitute. A physical stored-state model also needs
+a verified mapping from ADC reading to stored sensor state. Otherwise fit a clearly labelled effective
 observation/transition correction over the tested voltage/timing domain; do not
 claim that a hold slope alone measured Roff or assume Rb is Roff. Add targeted
-rest/variable-revisit characterization when needed to identify leakage.
+rest/variable-revisit characterization as specified in section 6.4.
 
 Fit supported nuisance parameters on constant-force data first, freeze them,
 then refit d33_eff from the load steps and validate both on separate trials.
@@ -684,14 +732,39 @@ time-dependent force decay/zeroing is never a substitute for leakage calibration
 
 ### 6.1 Separate unloaded-drift measurement before weights
 
+**Unloaded-drift plots (13 November 2026):** replace the group-sum force trace
+with five separate B/L/C/R/T traces while measuring unloaded drift, during the
+linear drift pretest, and in completed/offline unloaded-drift results. Use distinct
+stable colours and a channel legend on the shared force axis, with the dashed red
+zero line and time range linked to raw residuals. Convert each channel's accumulated
+charge using the same initial package d33_eff, keeping the configured signs and
+applicable leakage/drift corrections. These are channel contributions on the
+initial force scale, not independent force calibrations. Show the initial unloaded
+response immediately, before a baseline or new drift fit is available. Completed
+qualified results show each channel with the fitted correction; rejected results
+show raw channel responses and retain the prior calibration. Clear all channel
+traces when changing context. On transition to weight trials, restore the group-sum
+plot. This changes the diagnostic display only, not drift fitting or force sums.
+
 Offer **Measure unloaded drift** using the unchanged full scan, no added weights
-and hands off (default 10 s, adjustable 6-120 s). Discard 2 s of settling, fit a
-constant per-channel residual bias on the first remaining half, and independently
-check stationarity on the last half with block means. Reject invalid/headroom/
-below-fit or changing data, retaining the prior correction. A qualified result
-supplies frozen `bias_unloaded` to `dQ = polarity*Ctotal*(e-bias_unloaded)` in
-both live and offline processing. Do not adapt it during weight transitions or
-holds. This does not identify voltage-dependent leakage or physical Roff.
+and hands off. **Adaptive training revision (13 November 2026):** default/minimum
+30 s, adjustable up to 120 s. Exclude at least the first 10 s. Fit a per-channel
+charge drift rate over 10-20 s and independently validate 20-30 s. A larger
+minimum duration splits its post-startup portion into equal fit/check windows.
+If the slopes are unstable, slide both windows later and recheck about once per
+second until they qualify or the 120 s timeout is reached. Do not fall back to
+startup data. Legacy API requests of 6-29 s are promoted to the 30 s minimum.
+
+Compare fit/check slopes and the two subhalves of BOTH windows for each channel.
+Require the sum of absolute channel slope changes to stay within the force-error
+planning budget converted to charge rate by the initial package sensitivity; no
+opposite-sign cancellation and no fixed ADC-voltage tolerance floor. Reject invalid
+samples, ADC headroom/model-range violations and stream faults, retaining the prior
+qualified correction. A qualified result freezes `q_rate_c_per_s` per channel and
+subtracts `rate * actual_visit_interval` before force integration, including the
+configured electrical/off-leakage predictor and signs. Save the exact windows,
+startup guard, per-channel changes, budget, training mode and raw evidence.
+This does not identify voltage-dependent leakage or physical Roff.
 
 Check each weight trial's quiet baseline against the frozen correction; a shift
 keeps force validation provisional rather than silently changing the correction.
@@ -701,18 +774,22 @@ before/after held-out drift, models, scan and source hashes. Applying/replacing 
 clearing this correction replays weight trials and invalidates gain/validation.
 Changing the leakage predictor clears the old unloaded correction. Preserve an
 offline review path and retain previous correction/evidence on cancel/failure.
+Standalone training retains the existing trial-baseline check on later weight
+trials; it does not automatically add a continuous pretest to each trial. Previously
+saved residual-bias corrections remain loadable/replayable without reinterpretation.
 
 ### 6.2 Continuous linear-drift test followed by the first weight trial
 
 Add a combined **Drift test → first weight trial** workflow for the observed curved
-startup followed by linear drift. Search sliding recent windows for stable raw
-charge slopes, excluding the initial transient. Fit the first half, check the
-later half, and compare training subwindow slopes. Require the sum of absolute
+startup followed by linear drift. Use the same minimum 30 s policy and at least
+10 s startup exclusion as standalone training. Search sliding recent windows for
+stable raw charge slopes; fit the first half, check the later half, and compare
+subwindow slopes in both halves. Require the sum of absolute
 channel slope changes to fit a recorded drift budget. Convert the configured
 force-error budget (or hold-drift fraction of the smallest planned force) into a
 charge-rate planning budget using the initial sensitivity and hold duration;
-do not treat this as independent force validation. Wait up to 120 s or window
-plus 2 s; timeout keeps prior correction and never falls back to the transient.
+do not treat this as independent force validation. Wait up to 120 s (at least the
+requested minimum); timeout keeps prior correction and never uses the transient.
 
 Keep acquisition uninterrupted into the first weight prompt. Freeze per-channel
 charge drift rates and apply `dQ_corrected = dQ_raw - rate*actual_visit_interval`
@@ -757,6 +834,465 @@ rank; one known package load does not supply five independent channel forces.
 Require independent contact-position checks before claiming position-independent
 package accuracy. Bias and leakage corrections must never adapt during an
 unlabelled force transition and erase slow real loading/unloading.
+
+### 6.4 Measure tau_off independently, then use it in both fit paths
+
+**Scope and hypothesis.** Add a separate unloaded electrical characterization
+action, per physical ADC/input, available for a selected package and repeatable
+across the board. The reported sensor behavior is discharge toward 0 V while
+disconnected. Test the candidate model:
+
+```text
+V_sensor_off(T) = V0 * exp(-T/tau_off)    # candidate leakage-to-ground model
+```
+
+This measures the combined off-state behavior of the sensor, strip, PCB and
+unselected mux path in the tested wiring. Do not claim to isolate intrinsic
+sensor leakage. Starting near VD gives a useful voltage above the 0 V discharge
+target; no finger press or changing mechanical load is needed. Do not require
+the actual starting voltage to equal VD exactly, and do not replace the fitted
+electrical VD with the channel's repeating-scan baseline.
+
+**Controlled preparation and acquisition.** For each off-time condition:
+
+1. Keep wiring, plate and mechanical load unchanged and hands away. Connect the
+   target long enough to approach a repeatable voltage near measured VD. Record
+   preparation duration, actual observations and VD stability. Use the same
+   preparation and release sequence on every repeat; account for any read made
+   to establish the starting state.
+2. Deselect the target, then wait a requested disconnected duration without
+   reading or recharging that target. Control and record the other channels and
+   shared-node activity. Use production-representative background scanning for
+   the claimed force-calibration context; a parked-only test has its own scope
+   until equivalence is verified.
+3. Reconnect once and record an identical short probe/read sequence: fixed SPI
+   timing, connected duration, Vmid resets and sample association. Reinitialize
+   near VD before the next repeat or condition. A stream of repeated reads during
+   the wait is not a disconnected-discharge measurement.
+4. Repeat each condition and interleave/randomize condition order with a saved
+   seed. Include short-wait controls throughout to detect reference, preparation
+   or temperature changes. Record raw words, validity/tags and all timing needed
+   to reproduce the fit, including failed/cancelled measurements.
+
+Use several approximately logarithmically spaced **actual Toff** values. An
+initial configurable set can cover 0.1, 0.3, 1, 3, 10 and 30 ms, restricted to
+what the hardware/selected background schedule can achieve. Include the actual
+force-calibration revisit regimes, particularly the longer added sweep lags.
+Extend to 0.1 and 0.3 s to resolve more of the discharge. The current Extended
+set excludes mandatory 1 s and 3 s conditions after those readings exceeded the electrical read-map
+coverage on faster channels. The default **Adaptive** mode starts with the same 0.1–300 ms set,
+then uses median compensated sensor voltage at the latest wait relative to the short reference
+to propose the next wait. Aim for 40% decay; clamp each increase to 1.25–2x and to a 10 s maximum.
+Use the apparent exponential rate only to choose waits, not to qualify a model. Stop at the target,
+the time bound, insufficient valid repeats, or electrical coverage. Each added stage repeats the
+new wait with short controls and fresh preparation; keep all planned orders, readings and decisions
+in evidence. Out-of-domain points remain excluded. Preserve fixed Short and Extended choices.
+A short production-scale interval alone may show too little change above ADC noise.
+Choose repeats/range from measured noise and fit uncertainty rather than
+assuming this initial set always identifies a time constant. Unsupported short
+waits must be reported, not silently replaced by a different duration.
+
+Define `Toff[k] = t_connection[k] - t_release[k-1]`, with the physical connection
+and release conventions verified for the ADC pipeline. Added sweep lag is only
+one component; same-sensor sample spacing is not automatically Toff. Mark which
+times are measured versus derived. Handle clock wraps over long waits with
+sufficient monotonic timing information; one pair of 32-bit counters cannot
+resolve arbitrary unobserved wraps. Planned target omissions in this dedicated
+characterization are not lost packets in a normal force capture. Long waits
+must remain interruptible and must not be implemented as seconds-long masked
+bursts; cancel/error parks the converters and preserves the evidence.
+
+**Fit and qualification.** Fit the recorded ADC observations through the same
+connection/sharing/resistor read map used by CapTest, with its fixed timing.
+The sensor can approach zero while the first ADC read stays above zero because
+the shared node and Rb pull it toward VD. Do not fit that ADC reading as though
+it were an undisturbed floating-sensor voltage. Include sample-to-release
+effects and any independently justified read offset in the observation model.
+If that mapping is not identified, label the result an effective observed
+relaxation and retain the limitation; do not invent Roff or a physical state.
+
+Keep the existing short-Toff electrical fit as a bootstrap model. Where its
+neglected off-state contribution is not demonstrably small, jointly fit or
+iterate the independently measured off-state model and electrical read map
+with explicit convergence/identifiability checks. Do not silently assume a
+leakage-biased original fit is an exact observation map.
+
+Report per-channel tau_off, uncertainty/confidence interval, fit residuals,
+repeatability and tested voltage/time range. Test held-out repeats and off-time
+conditions, inspect residuals against both time and voltage, and compare the
+zero-target hypothesis with the evidence. Eventual discharge toward zero alone
+does not prove a single exponential. A stable read floor is not automatically a
+nonzero sensor leakage destination. If the model fails, the range is too small,
+or parameters are confounded, save `not_identified`/`rejected` with null physical
+parameters; preserve prior qualified results. Permit a bound, rather than an
+invented finite tau_off, when only negligible loss over a tested range is shown.
+
+Near-VD preparation tests discharge from that voltage toward zero. It does not
+validate leakage above VD or outside the observed range during force excursions.
+Additional controlled electrical starting states can extend that domain; use
+independent force trials to validate the final intended force range. Do not
+estimate physical leakage from an unmeasured finger-force hold.
+
+**Force calibration integration.** Before weight fitting, select/apply a
+qualified per-channel model and freeze its revision. For a supported time
+constant, compute `lambda[k] = exp(-Toff[k]/tau_off)` per actual visit rather
+than reusing a fixed lambda obtained at another lag. For the zero-target model,
+the stored state before reconnecting is its release state times lambda. Apply
+the read map next, then calculate the no-new-force residual. If loss during an
+interval is appreciable, the new-charge response/gain must use the same model
+and an explicit charge-arrival assumption; correcting only the old-state
+prediction does not establish correct recovery of newly generated charge.
+
+Use this path for the large sweep gaps in guided force calibration, live plots,
+offline replay and validation. After applying/replacing tau_off, replay affected
+trials, clear/re-estimate the remaining unloaded bias/drift, invalidate old
+d33_eff/validation and refit on known weights. Do not simultaneously retain a
+legacy fixed-lambda correction for the same leakage, or subtract its effect
+again as a previously fitted drift rate. Preserve before/after curves, especially
+per-channel unloaded, held and post-release slopes and loading/removal closure.
+
+**CapTest electrical-fit integration.** Record actual off times in the ordinary
+electrical measurement as well. Its short/long connected times identify the
+Rb/Ctotal response; they are not two measurements of tau_off. If the sensor is
+left disconnected for long enough, compose off-state evolution and the
+connected read map for every transition during fitting of Ctotal/c0/c1/qv.
+Do not absorb an omitted off-time loss into those coefficients or export that
+fit as interchangeable with a short-Toff fit.
+
+Allow the negligible-leakage simplification only when an independently supported
+bound, propagated through the read map, is below the recorded per-transition
+**and accumulated** error budgets over the whole tested burst/domain. If long
+Toff is used and neither a qualified correction nor such a bound exists, mark
+the electrical fit provisional/unqualified. Save the off-state model revision,
+its uncertainty and whether it was applied or bounded negligible with the fit.
+Changing that model requires electrical reanalysis first where applicable, then
+force-trial reanalysis; retain original coefficients and all raw evidence.
+
+**Workflow and persistence.** The sequence is: initial short-Toff CapTest
+parameters -> off-time characterization -> leakage-aware electrical refit when
+needed -> residual unloaded-drift check -> known-weight fit and independent
+validation. Preserve the distinction between a physical time constant, an
+effective read-domain correction and a constant residual bias. Give acquisition,
+qualification and application separate statuses and never auto-apply a proposed
+or failed model.
+
+Version the full input/calibration and compact SensorParams contracts when
+adding per-channel `tau_off_s`, zero-target/reference provenance, model kind,
+measurement time, validity/status and timing/voltage domain. Keep raw sweeps,
+preparation/timing details, uncertainty and fit/check evidence in the full
+record; put only runtime parameters, scope, revisions and statuses in the compact
+companion. Update the same linked companion after qualification/application,
+without filling d33_eff unless force validation has passed. Legacy missing
+tau_off means unmeasured, not zero leakage, and an old fixed lambda must not be
+silently converted to a physical time constant without its timing and model
+assumptions. ADC_Gui import remains later work.
+
+#### Implementation status of section 6.4 (10 November 2026)
+
+Implemented (software, all covered by the simulator tests in `CapTest/tests/test_offstate*.py`
+and `test_gui_force.py`):
+
+| Part | Where |
+| --- | --- |
+| `capoff` command: prepare near VD, interruptible disconnected wait with 64-bit cycle count, probe; firmware 1.5.1 fixes the 1.5.0 counter's lost three cycles without changing the wire format | `Arduino_Sketches/TestBoard_7953_CapTest` (`BurstEngine`, `CapTestFirmware`), `captest/protocol.py`, `captest/client.py` |
+| Actual `Toff` from time stamps + firmware gap, clock-wrap unwrapping, consistency check; only the exact legacy -3-cycle discrepancy is repaired, with `GAP_COUNTER_ADJUSTED`, `gap_adjustment_cycles` and timing provenance retained | `offstate.condition_from_burst` |
+| Randomised, interleaved, seeded condition plan with short-wait controls; cancel, failed-condition and raw-evidence preservation; firmware check | `offstate.plan_waits`, `captest/offstate_run.py` |
+| Fit through the electrical read map, held-out waits, residual-structure, free-target (zero-target) check, VD/control stability, bounded profile interval, `qualified` / `bounded_negligible` / `not_identified` / `rejected` with null parameters; explicit electrical-iteration loop with convergence check | `offstate.fit_tau_off`, `offstate.qualify` |
+| Electrical-fit integration: measured Toff composed with the read map; `OFFSTATE_UNQUALIFIED` for a long Toff without model or bound; negligible-leakage bound against per-transition and accumulated budgets | `capfit.analyze_alternate`, `offstate.negligible_bound`, `Settings.off_states` |
+| Force integration: per-visit `lam = exp(-Toff/tau_off)` from the capture's measured Toff, no silent fallback, no second pass of off time through `E`; per-channel all-or-nothing apply with replay/invalidation; refusal beside a fixed-lambda correction; rollback; polarity change clears application | `force_model.LeakageModel.from_tau_off`, `capture.py` (`toff`), `force_session.measure_off_state/apply_off_state/rollback_off_state` |
+| Versioned exports: full manifest schema 3 (per-channel record, link to hashed raw-evidence file), compact SensorParams schema 2 (`off_state` block, `unmeasured` default, `stale` after electrical re-measurement), calibration record schema 3 | `force_export`, `sensor_params`, `force_calibration` |
+| GUI: Automatic runs all valid channels of checked ADCs; Manual runs checked channels; selectable short/extended waits and repeats, existing Stop control; per-channel results table (tau, CI/bound, acquisition/qualification/application and reason/evidence); package Measure / Cancel / Apply / Roll back retained | `offstate_panel.py`, `gui.py`, `force_calibration_panel.py` |
+| Carry measured candidates into the first full/compact export or automatically update the loaded bundle; restore candidates on load for explicit force application; reject transfer to a changed electrical read map and retain prior qualified results after a failed repeat | `force_export.import_off_state_records`, `force_session`, `offstate_panel.py` |
+
+Decisions made where the plan left a choice:
+
+- **Scope is `parked`.** The firmware reads nothing and recharges nothing during the wait, so the other
+  channels do not scan. A production-representative background scan during the wait is **not**
+  implemented and is not claimed; the record and export say `parked`.
+- **Longer preparation and median aggregation (11 November 2026).** Automatic/Manual expose Extra
+  preparation (default 100 ms, range 0..10000 ms); the package workflow asks for the same value. Zero
+  preserves the legacy short sequence. Firmware 1.6.0 adds optional `prep_hold_us`, performs additional
+  sensor/Vmid cycles in short interrupt-masked batches with cancellation/yield between them, and returns
+  the actual 64-bit warm-up duration independently of Toff. It then captures the final preparation and
+  the normal single probe; no larger packet or long interrupt-masked phase is introduced. Estimate final
+  preparation frames using measured C_total, not the former fixed 100 pF guess. Use the median of the
+  last nine sensor readings for V_release and median VMID readings for VD, per condition. Exclude a
+  preparation whose first/last three medians differ by >4 LSB, or whose measured warm-up is shorter than
+  requested. Fit tau to the median voltage/time/reference of each repeated wait, weighted by replicate
+  count. Preserve raw repeats, scatter, control and held-out checks; do not replace RMS/variance with a
+  median statistic. Record `aggregation=median_per_wait` and the approximate interval's assumptions.
+  Keep legacy fit provenance on load. Default to Adaptive waits; short waits do not identify ~250 ms decay.
+  Hardware experiment: compare 0, 100, 500 and 1000 ms preparation on ADC1:9 with unchanged wiring and
+  no load. Check repeat spread at 100/300 ms waits, model residuals and start/reference stability. Also
+  verify cancellation during charging, actual preparation/Toff separation and equivalence across repeat
+  order. The 1.6.0 build is simulator-tested/built, not flashed or hardware-validated in this change.
+- **Diagnostic model comparison (11 November 2026).** Every channel retains a separate comparison
+  block with direct fits to the median compensated floating-sensor voltage at each requested wait.
+  Compare `V=A*exp(-Toff/tau)` against `V=a+b*Toff` (two parameters each), using identical points and
+  replicate weights. Report candidate tau even if the zero-target model is rejected, linear V/s and
+  primary measured slope `b` in V/s, optional sensor charge loss `-Cs*b` in C/s, both weighted RMS residuals in mV, full residual arrays,
+  included/excluded points and which model has smaller RMS (within 1% = similar). Cs is the sensor estimate
+  C_net = C_total minus an unflagged, matching-method measured board baseline. Save the capacitance and
+  its source; leave Cs and C/s unavailable when this input is absent/invalid, with no C_total fallback.
+  The sensor estimate is not independently measured total floating-node Coff. Positive C/s means sensor
+  charge loss; negative means net charging. C/s is a rate, with deltaQ = Cs*deltaV for constant Cs.
+  Rebuild legacy comparison-v1 loaded-C_total proxies under comparison-v2 before showing new charge results.
+  Automatic/Manual show a board-wide table and selected-channel compensated-voltage and residual plots.
+  Save a CSV per batch and retain diagnostic blocks in raw/full JSON; do not put rejected candidate
+  tau or linear current into the compact runtime parameters or automatically select a new force law.
+  Legacy full-file summaries can be used to rebuild the diagnostic block. The fixed Extended set
+  stops at 300 ms (no mandatory 1 s / 3 s); default Adaptive mode extends slow channels as described above.
+- **Small per-visit errors still need a force error budget.** Off loss is `1-exp(-Toff/tau_off)`;
+  at Toff=1 ms, tau=200/250/300 ms gives about 0.499/0.399/0.333 percent loss. At 1000 ns (1 us) the
+  corresponding losses are about 0.000500/0.000400/0.000333 percent. Approximate voltage error is
+  `V*Toff*(1/tau_est - 1/tau_true)` before the connected read map. Summing systematic errors over a
+  fixed duration can retain a bias even at short revisit times. Frozen unloaded correction removes a
+  rest bias; the loaded-voltage-dependent error must still be checked with hold/cross-lag validation.
+- **Raw packets live in a hashed evidence file** beside the full manifest (`offstate_<group>_<adc>_<ch>_*.json`);
+  the manifest keeps the per-condition numbers that reproduce the fit plus the file name and SHA-256.
+- **Read-map accuracy floor.** Decisions use the replicate noise plus a 2 LSB allowance for the electrical read
+  map (`READ_MAP_FLOOR_LSB`), so a systematic map error is not read as a small discharge or as structure. The
+  reported interval is statistical and conditional on the read map used (stated in the fit).
+- **"Long" off time** for an electrical fit is more than 1 ms (`LONG_TOFF_S`); budgets 0.5 LSB per transition and
+  1 LSB accumulated (`NEGLIGIBLE_*_LSB`). These are defaults to be confirmed against the measurement requirement.
+- Only TestBoard_7953 firmware has `capoff`; TestBoard_ADC124 has no off-state measurement yet, and its
+  electrical fit (`analyze_record`) does not record or use Toff.
+- The long-Toff electrical fit is exercised through a simulator-only hook (`alt_off_extra_ns`): the real
+  `capalt` cannot lengthen its Vmid run, so a large-Toff electrical burst on the board is not currently producible.
+
+Not done / not verified:
+
+- **Initial hardware acquisition exposed a timing bug.** Both A2_PZT7 runs on 10 November 2026 acquired
+  the packets, but all conditions were excluded because the reported gap was three CPU cycles (5 ns at
+  600 MHz) shorter than the frame timestamps. Version 1.5.1 uses one counter reading for each accumulation
+  increment/origin update. The host also recovers that exact old discrepancy from the packet timestamps;
+  other mismatches remain invalid. The corrected firmware is built but has not been flashed in this change.
+  Hardware acceptance must rerun a short and extended batch, check exact gap/timestamp agreement (including
+  a >7.16 s counter-wrap test), Stop/cancel and retained evidence, then apply a qualified package, remeasure
+  unloaded drift and compare identical known-weight events at multiple lags. The minimum achievable Toff,
+  true release/connection timing and parked-versus-scanning equivalence still need hardware validation.
+- **Second hardware run / host hardening (10 November 2026):** firmware 1.5.1 short waits (up to 30 ms)
+  acquired 49 channels but did not resolve their decay; ADC4:11 lacked usable electrical inputs. Extended
+  waits acquired ADC1:0..8; ADC1:2 qualified at about 0.309 s, while eight channels rejected the single
+  exponential toward zero. A negative free-target fit is evidence of model inadequacy, not a measured
+  negative discharge endpoint. ADC1:9 timed out/rejected commands after 26/37 conditions and stopped the
+  batch at 10/50 attempted channels. Keep model rejections; do not force these runs to qualify. Host fixes:
+  stop on the first transport/protocol failure rather than retry into delayed replies; abort a timed-out
+  wait; preserve partial evidence; label a stopped/cancelled batch explicitly with channel counts and cause;
+  expose acquisition failures in the results table and the fit/validation phase in progress messages.
+  Require a complete, successful condition plan without acquisition failures before any finite tau or bound
+  can qualify/apply/export, including older incorrectly qualified partial records. The initial timeout's
+  hardware/USB cause is not established from the recording.
+- Cross-rate transfer of a common d33_eff over several lags is checked on simulated data only, at the level of
+  the accumulated charge for an identical charge waveform (`test_offstate_integration.py`); the guided-wizard
+  replay of the same known weights at several lags and the independent known-weight validation are part of
+  the hardware acceptance below.
+- Dedicated experiments at other starting voltages (above/below the near-VD domain) are not implemented;
+  the domain of a model is the tested near-VD to 0 V range and is reported as such.
+
+### 6.5 Assumed constant-current off-time leakage (11 November 2026)
+
+Add **t_off leakage [pC/s]** to Guided weight calibration. Default **150 pC/s per channel**,
+editable and stored independently per PZT package; **0 disables** this correction. Positive values
+mean charge drains toward lower sensor voltage, regardless of the sensor's mechanical polarity.
+Negative values represent net charging. This default is a user assumption suggested by the observed
+linear decay rates, not a measured/qualified current or a universal property of the board.
+
+Apply it to each linked visit using the actual disconnected interval:
+
+```text
+I_off = off_leakage_pc_per_s * 1e-12
+Q_loss[k] = I_off * Toff[k]
+V_before[k] = V_previous[k-1] - Q_loss[k] / C_off_estimate
+d_prev = VD - V_before[k]
+V_pred[k] = VD - exp(-Tc[k]/(Rb*Ctotal)) * ((1-c0-c1*d_prev)*d_prev + qv)
+e[k] = V_measured[k] - V_pred[k]
+dQ_proxy[k] = Ctotal * e[k]
+```
+
+Use extracted **Cs = C_total minus a compatible measured board baseline** for the off-voltage
+conversion when available. This is a sensor-capacitance estimate, not an independent measurement
+of every floating-node parasitic. Where unavailable, use loaded C_total as an explicit approximation;
+save the chosen capacitance and its source per channel. C_total remains the connected residual-to-charge
+conversion. Do not simply add I_off times the sample period to accumulated group charge: the loss is
+off-time-only and passes through the connected nonlinear read map before ADC sampling.
+
+Use the same predictor for live force/residuals, unloaded-drift fitting, polarity testing, weight trials,
+offline analysis and evidence replay. Apply relative channel polarity and the group gain afterward.
+An unlinked first sample contributes no correction/charge; a linked visit missing Toff is an error.
+Do not multiply the residual charge by sample time again, clamp negative predictions or reset the force.
+
+The constant-current, measured tau_off and legacy fixed-lambda corrections are **alternatives**.
+Require current to be zero before applying tau_off/fixed lambda; require their rollback before enabling
+current. Independent tau_off measurement and exponential/linear comparisons remain unchanged.
+Unloaded drift measures the residual error remaining after the selected off-state correction.
+
+Changing the rate replays preserved trials, clears the old unloaded correction and invalidates the
+force fit/validation. Include it in the model identity and calibration signature. Persist the rate,
+assumed provenance and per-channel capacitance basis in full input schema 4, calibration records,
+trial sidecars and compact SensorParams schema 3. Compact channels expose `off_leakage`, including
+enabled/disabled/application status; never export the initial d33 as a calibrated gain. Older files
+remain readable. Switching package/load restores that package's configured value; a new value does
+not establish a valid physical leakage law near the discharge floor or outside the tested voltage range.
+
+Verification: independently generated constant-current data over varying Toff and scan lags recover
+zero unloaded charge and equal load/removal steps; zero removes the correction; negative rates charge;
+mixed models fail; live and replay use identical saved parameters; edits withhold old gain/drift exports.
+Hardware acceptance remains pending the adaptive-wait runs and repeat known-weight tests.
+
+### 6.6 Reduce capture traffic without changing the full scan (11 November 2026)
+
+The latest A2_PZT3 capture with firmware 1.6.0 and lag 1000 us recorded 28,926 sweeps over 33.49 s.
+Its continuous drift prefix passed at 23.38 s; afterward, sequence 28,759 followed 28,671 and
+97 sweeps were missing (about 112 ms). Retained chunks passed CRC and reported zero dropped sweeps.
+Two 500 us attempts also had gaps. This identifies missing transport data, not a force/current-model
+failure; the recording does not identify which layer lost the bytes. Keep these trials rejected.
+
+Implement an additive firmware 1.7.0 `route_filter=1` capability and `capcfg emit <scan_index>`.
+Force calibration must still visit all 50 routes in the same ADC order/reset sequence, but transmit
+only the selected five. Preserve physical scheduling/signature and actual per-visit Tc/Toff;
+transport filtering must not become a selected-package-only acquisition. Filter before serialization
+and calculate chunk capacity using emitted route count. Keep tag-error evidence per ring sweep
+for the entire scan, including unstreamed routes. Preserve sequence/sweep counters, CRC, overrun,
+tag, reset, missing-final and reboot rejection. Reset-voltage checks cover emitted routes only.
+
+Negotiate the capability and verify the committed wire-route count before starting. Legacy hosts
+send no emits and get all routes; new hosts on old firmware keep the existing full stream. Show
+scanned versus streamed counts and recommend the newer firmware for recurring full-stream gaps.
+Store full `routes` plus optional `record_routes` in recording headers/evidence; replay maps record
+columns using that subset. Physical calibration identity excludes the transport subset. Delay the
+recording header until negotiation has established the wire mapping. A one-sweep 50-route packet
+is 638 bytes versus 98 for five routes, reducing transfer and host array work substantially.
+
+Verify full/filtered simulated runs produce identical selected raw voltages, Tc/Toff and visit
+intervals, replay exactly, preserve faults and reject invalid filter indices/unsupported explicit
+requests. Run the guided flow with filtering. Build the actual test firmware. Hardware acceptance:
+restart the host, flash 1.7.0, reload inputs, measure fresh unloaded drift, then test A2_PZT3 for
+60+ seconds at 1000 us and 500 us with press/release. Verify the new count indicator, no stream
+faults, measured timing and recorded replay. Hardware validation remains pending; filtering is a
+load reduction, not proof that the underlying loss mechanism has been identified or eliminated.
+
+### 6.7 Live Force Display (12 November 2026)
+
+Add a separate **Force Display** tab for TestBoard_7953. Choose Array/PZT independently
+of the guided calibration selection. Show six graphs: total relative force and B/L/C/R/T
+contributions, sharing device time/pan/zoom and a dashed red zero reference. Provide
+Start/Stop, follow-live/history controls, Save display and Open recording. Start defines
+relative zero; it does not fit drift or infer an absolute unloaded force.
+
+Resolve the package's measured electrical coefficients, relative polarity, physical
+scan and latest applicable force gain from the calibration inputs/current controller.
+Use an unvalidated fitted gain with an explicit provisional label. If no current gain
+was fitted, display using the current initial d33, labelled initial. Channel values
+are contributions scaled by the common package sensitivity, not independent gains.
+Reuse only a qualified, matching unloaded correction and its exact off-leakage model
+as one snapshot. Without a valid unloaded measurement, turn off both empirical drift
+and off-time leakage compensation. Show gain source, correction status, lag and model
+warnings. Freeze parameters for each recording and never mutate calibration results.
+Persist scan configuration and initial d33 in phase snapshots; recover legacy scan
+settings from their capture signature. Refuse incompatible electrical timing/span.
+
+Use the existing continuous capture and shared force-model integration, incrementally
+processing new chunks with one predecessor per channel. Preserve actual Tc/Toff and
+the full 50-route physical schedule with negotiated five-route telemetry. Give capture
+exclusive ownership of the device; Stop/disconnect/close must finish and park it.
+Any stream-integrity failure stops at the last intact prefix, with no integration
+across lost data. Clipping/extrapolation stays visible as a quality warning.
+
+**High-rate responsiveness (13 November 2026):** filtered hardware can send one
+packet per sweep, roughly 4,800 packets/s with 50 us added lag. Do not sleep after
+a fixed 32-packet batch: Windows scheduling can make that consumer slower than
+the incoming stream. For Force Display, drain up to 512 chunks per poll with a
+20 ms processing budget and a short receive wait, then immediately continue/yield
+without a fixed hardware pause. Keep simulator pacing separate. Preserve every
+chunk/sample and the incremental predecessor; throttle only graph snapshots.
+If the GUI has queued plot notifications, draw the newest integrated frame once
+instead of displaying stale intermediate frames. Keep full-resolution saving and
+existing gap/CRC rejection. Verify bounded polling without discarded queue items,
+latest-frame painting after a GUI stall, and identical force results when replaying
+high-rate recorded chunks with different processing batches. Hardware acceptance
+includes low-lag press response and a clean Stop acknowledgement.
+
+**High-rate unloaded/calibration capture (13 November 2026):** use the same
+short, budgeted hardware polling and no fixed sleep in unloaded, polarity and
+weight-trial workers. Large full-manifest/SensorParams publishing must happen
+before streaming starts and after the board is stopped. During capture, continue
+writing the small trial sidecar with phase/button marks; keep the full bundle's
+pre-start `in_progress` status until the final outcome can be published. This also
+applies to continuous drift-to-weight runs: freeze and use the new drift in the
+controller immediately, then publish the bundle automatically after Stop/completion.
+Do not rebuild/hash Force Display models while another board/calibration operation
+is active, including when that tab is hidden. A multi-MB parameter export can stall
+Python much longer than the 128-sweep board buffer (~33 ms at the observed 3,891 Hz).
+Retain overrun/gap rejection and the previous qualified correction on failure.
+Tests must cover phase evidence during deferred exports, final full/compact update,
+absence of model rebuilding during calibration, and an intact 100 us filtered
+unloaded capture with automatic stop and offline replay. Hardware acceptance is
+to restart the host, retry unloaded drift at 100 us (then 50 us), and verify no
+OVERRUN/GAP and a qualified drift result; firmware protocol remains unchanged.
+
+Automatically save raw `.cap`, raw-sample `.npz`, full-resolution force `.csv` and a
+versioned `.force.json` in the board's `force_display` results directory. Include the
+exact electrical/gain/polarity/drift/leakage/scan snapshot, board/source provenance,
+quality, timestamps and file hashes. Save display adds a PNG and the visible plot
+ranges, and supports a portable copy. Open recording verifies hashes and reproduces
+the saved calculations without a connected board or current calibration settings.
+
+Verification: simulations cover matched/absent/stale drift, off-current and tau_off
+snapshots, initial/provisional/calibrated gain, signs, bounded live plotting, full-data
+replay, portable export, fault-prefix preservation, device ownership and all six Qt
+plots. Hardware acceptance: select a measured/calibrated package, record press/release
+with and without qualified drift, Stop/Save/Open and compare all channel contributions
+and their sum against the frozen recording. Hardware acceptance remains pending.
+
+### 6.8 Fresh electrical source selection and timestamps (12 November 2026)
+
+On completion of an Automatic, Manual or package capacitance job (including an
+interrupted job with completed channel results), automatically save the newly
+acquired channel results to the board/instance `force_inputs_*_latest.json` and
+its compact SensorParams companion. Promote this saved snapshot as the electrical
+source for both Force Calibration and Force Display. No manual export is needed.
+Retain revision/raw evidence history. A manual channel remeasurement replaces
+only that channel; retain other channels and their original acquisition times.
+A failed new fit replaces an old successful fit and blocks readiness as appropriate.
+Do not merge incompatible acquisition contexts; begin a new bundle instead.
+
+The most recent source-changing action wins: a new measurement supersedes an
+earlier loaded file; an explicit Load after acquisition overrides the snapshot.
+Provide Use latest measurements in both tabs to return without remeasuring.
+VMID reads, switching tabs and repainting do not change the source. Restore the
+default saved latest snapshot on connection when no source is already selected.
+Keep hardware and simulated latest files separate.
+
+These Load controls accept full force-input manifests, including electrical fit
+evidence; compact SensorParams exports remain consumer files. Detect a compact
+selection by its format and explain the required full source filename and any
+simulated origin. Show failed-load reasons directly in both force tabs. Preserve
+the previous source on rejection, state that it was kept, and clear the error on
+a successful load. Prefer full-input filenames in the picker, with an All JSON
+option for custom full-input filenames. GUI tests must isolate both results and
+settings directories so simulation exports never enter hardware Results folders.
+
+Show source selection/file, electrical acquisition time/range in UTC and revision
+in both tabs, and include it in Force Display's plot context and recording snapshot.
+Retain per-channel times from raw packet wall times; exporting does not make an
+old measurement new. Keep export/recording time separately. Label legacy acquisition
+times unverified and missing times unavailable. A partial remeasurement shows the
+range covering all channels used. Historical recordings retain their frozen source
+and times even after a new acquisition.
+
+Invalidate cached controllers and dependent drift/force-gain calibration when the
+electrical basis changes. Existing saved hashes must remain stale; never restamp
+an old correction as matching the new model. If automatic saving fails, show the
+error and block force calculation rather than silently keeping old inputs. The
+latest-measurements action retries the pending save. Preserve source files loaded
+by the user when automatically saving fresh measurements.
+
+Verification: exercise the real Qt measurement completion path with changed
+simulated capacitance, loaded-old-file precedence, actual force-model resolution,
+stale controller/drift invalidation, manual partial/failed remeasurement, Automatic
+coverage, acquisition timestamps across export, legacy labels, save-failure/retry,
+and frozen labels for historical recordings. Hardware retest remains required.
 
 ## 7. Save/load and future force-consumer contract
 
@@ -829,6 +1365,11 @@ and to reproduce the selected model without dividing by d33 twice.
 5. **Pure processing/replay:** harden `force_model.py` and trial analysis:
    residual/domain checks, charge proxies, uncertainty, consistent deployed
    force/error estimators and leakage application/replay/refit/validation.
+   The independent tau_off slice from section 6.4 (implemented 10 November 2026, simulator-verified)
+   spans CapTest
+   firmware/timing capture, `capfit.py`, force reconstruction and versioned
+   full/compact exports. Implement its electrical-fit and long-lag force uses
+   together; do not mark it complete after adding only a fitted number to the UI.
 6. **Wizard/tab:** extend `force_calibration_panel.py` and its session/worker
    helpers; keep `MainWindow` as composition/wiring. Show per-route model quality,
    estimated provenance, ADC/model/validation coverage and actionable failure
@@ -879,6 +1420,23 @@ Add focused tests under `CapTest/tests/` for:
   and failure of a common gain when channel responses differ by contact position.
 - Leakage correction on independently generated identifiable data, deliberately
   ambiguous leakage/bias cases, preservation of held force and no hidden resets.
+- Controlled near-VD prepare/disconnect/wait/read acquisition: no target visits
+  during Toff, identical probe timing, recorded condition order, true off-time
+  versus added lag, long-wait clock wraps, cancellation and preserved evidence.
+- Independently generated leakage-to-zero data with known tau_off and an invasive
+  read map: recover tau within stated uncertainty using held-out delays/repeats;
+  reject non-exponential decay, insufficient voltage/time contrast, unstable VD,
+  read-floor confusion and unidentifiable parameters. Tau recovery must not
+  require assumed Coff; Roff must remain unavailable without independent Coff.
+- Electrical fits with deliberately large Toff: recover the known connected
+  parameters only when off-state loss is included, flag the omitted-leakage fit,
+  and verify the independently bounded short-Toff limit. Prevent double-counting
+  tau_off, connected Rb decay, fixed lambda and legacy residual drift.
+- The same known force/charge waveform at multiple revisit lags, with actual
+  Toff and one input-response model: compare a common d33_eff, loading/removal
+  steps and unloaded closure. Preserve honest failure when rate transfer or the
+  supported voltage domain is not established. Full and compact exports must
+  retain per-channel tau_off status/context and null unavailable gains.
 - Leakage evaluation does not apply a model or mislabel its saved state;
   application replays all trials with consistent bias/model revision, invalidates
   old fits, refits and validates, supports rollback and keeps live/offline parity.
@@ -925,6 +1483,15 @@ Production-firmware capture is a later stage. Repeat at least one package on
 each physical array and verify calibrations remain separate. Set
 quantitative error/drift limits from the intended measurement requirement and
 measured noise; record them before declaring validation successful.
+
+For the tau_off extension (software done, hardware acceptance pending), perform the controlled off-time experiment
+on both arrays and different capacitance sizes, with the unchanged loaded wiring.
+Check that large-Toff electrical fits and large-gap force trials use the recorded
+model consistently. Independently compare known weights/charge at short and long
+lags with one proposed group sensitivity; also inspect each channel so opposing
+errors cannot qualify a group merely by cancellation. Failure to identify or
+transfer tau_off must remain visible and must not be repaired by automatic
+zeroing or rate-specific gain tuning.
 
 The feature is complete when a selected package exports a replayable, updatable
 electrical bundle; qualified measured or explicitly estimated models can drive

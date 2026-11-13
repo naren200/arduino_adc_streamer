@@ -7,7 +7,7 @@
 namespace captest {
 
 static constexpr const char kFirmwareName[] = "TestBoard_7953_CapTest";
-static constexpr const char kFirmwareVersion[] = "1.4.0";
+static constexpr const char kFirmwareVersion[] = "1.7.0";
 static constexpr uint8_t kProtocolVersion = 1;
 
 static constexpr uint8_t kPacketMagic1 = 'C';
@@ -32,6 +32,12 @@ static constexpr uint32_t kMaxFirstClockDelayNs = 1000;
 static constexpr uint8_t kReleaseFrames = 3;
 // capalt: longest run of sensor or Vmid commands in one cycle.
 static constexpr uint8_t kMaxRunFrames = 8;
+
+// Off-state characterization (firmware 1.5.0, capoff): prepare near VD, release, wait with
+// the target disconnected, probe. The wait runs with interrupts enabled and ends early when
+// a command byte arrives (capabort), so it is never a long masked burst.
+static constexpr uint32_t kMaxOffWaitUs = 60000000UL;
+static constexpr uint8_t kProbeParkFrames = 4;  // unrecorded Vmid frames after the wait
 
 // Continuous capture (firmware 1.4.0, capture protocol 1). Chunk layout: see ScanEngine.h.
 static constexpr uint8_t kCaptureProtocol = 1;
@@ -65,6 +71,7 @@ enum Flags : uint8_t {
   FLAG_TAG_ERRORS = 1u << 3,         // returned channel tag != commanded channel
   FLAG_CONTINUE_MODE = 1u << 4,      // sample frames used the "continue" command
   FLAG_ALTERNATE = 1u << 5,          // capalt: sensor and Vmid commands alternate
+  FLAG_OFFSTATE = 1u << 6,           // capoff: prepare / disconnected wait / probe in one packet
 };
 
 }  // namespace captest

@@ -24,6 +24,8 @@ import numpy as np
 from . import capture as capture_module
 from . import force_calibration as fc
 from . import force_export, force_model as fm, sensor_groups, force_zero, force_polarity
+from . import offstate as off
+from . import offstate_run
 from .capture import CaptureResult, CaptureSession, ScanConfig
 from .force_evidence import digest, write_json, read_json
 
@@ -63,6 +65,7 @@ class LiveView:
     headroom: Dict[Channel, dict]
     problems: List[str]
     sampling: Dict[str, dict] = field(default_factory=dict)   # measured rate per channel
+    channel_force_n: Dict[Channel, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
 class ForceCalibrationController:
@@ -74,7 +77,8 @@ class ForceCalibrationController:
                  results_dir=None, simulated: bool = False, g: float = fm.STANDARD_GRAVITY,
                  window_s: float = fc.DEFAULT_WINDOW_S, guard_s: float = fc.DEFAULT_GUARD_S,
                  contact_position: str = "", reference_kind: str = "known_mass",
-                 limits: Optional[dict] = None, excursion_guard_v: Optional[float] = None):
+                 limits: Optional[dict] = None, excursion_guard_v: Optional[float] = None,
+                 off_leakage_pc_per_s: Optional[float] = None):
         if not (math.isfinite(d33_initial) and d33_initial != 0.0):
             raise SessionError("the initial d33_eff must be finite and nonzero")
         self.forces, self.group_map, self.client = forces, group_map, client
@@ -82,6 +86,11 @@ class ForceCalibrationController:
         self.group = group_map.get(group_id)
         self.d33_initial = d33_initial
         self.models = forces.route_models(group_id)          # raises unless the package is ready
+        self.off_leakage_pc_per_s = (forces.off_leakage_pc_per_s(group_id)
+                                    if off_leakage_pc_per_s is None else float(off_leakage_pc_per_s))
+        if not math.isfinite(self.off_leakage_pc_per_s):
+            raise SessionError("off leakage must be finite")
+        forces.set_off_leakage_pc_per_s(group_id, self.off_leakage_pc_per_s)
         self.polarity = -1.0 if group_map.reverse_polarity else 1.0
         self.route_polarity = forces.route_polarity(group_id)
         self.scan = ScanConfig.for_routes(
@@ -104,7 +113,7 @@ class ForceCalibrationController:
         self.trials: List[fc.TrialResult] = []
         self.session: Optional[CaptureSession] = None
         self.leakage: Optional[fm.LeakageFit] = None
-        self.leakage_models: Dict[Channel, fm.LeakageModel] = {}
+        self.leakage_models: Dict[Channel, fm.LeakageModel] = self._current_leakage_models()
         self.fit: Optional[fm.D33Fit] = None
         self.validation: Optional[fm.Validation] = None
         self.last_result: Optional[CaptureResult] = None
@@ -120,6 +129,13 @@ class ForceCalibrationController:
         self._electrical_hash = forces.electrical_hash()
         self._model_provenance = forces.model_provenance(group_id)
         self._applied_leakage = None
+        self.off_states: Dict[Channel, off.OffStateRecord] = {}     # per channel, never auto-applied
+        self._off_evidence: Dict[Channel, dict] = {}                 # ref -> {"file", "sha256"}
+        for key, entry in forces.off_state(group_id).items():
+            ref = tuple(int(x) for x in key.split(":"))
+            if ref in self.models and forces.off_state_current(group_id, key):
+                self.off_states[ref] = off.record_from_manifest(entry)
+                self._off_evidence[ref] = entry.get("evidence")
         self._correction_revision = 0
         self._evidence = {}
         self._sidecar = None
@@ -146,12 +162,56 @@ class ForceCalibrationController:
                                 self.signature(), mounting)
         self.key = key
 
+    def _current_leakage_models(self):
+        if not self.off_leakage_pc_per_s:
+            return {}
+        from .offstate_compare import sensor_capacitance_from_route
+        rows = {tuple(r["ref"]): r for r in self.forces.latest(self.group.group_id)["routes"]}
+        out = {}
+        for ref, model in self.models.items():
+            measured = sensor_capacitance_from_route(rows[ref])
+            capacitance = measured.get("value_f", model.c_total)
+            source = measured.get("source", "loaded C_total approximation; sensor capacitance unavailable")
+            out[ref] = fm.LeakageModel(kind="constant_current", current_c_per_s=self.off_leakage_pc_per_s * 1e-12,
+                                      capacitance_f=capacitance, capacitance_source=source)
+        return out
+
+    @_locked
+    def set_off_leakage(self, value):
+        if self.session is not None or not math.isfinite(value):
+            raise SessionError("finish capture before changing the finite off leakage rate")
+        if value and self._applied_leakage is not None:
+            raise SessionError("roll back the applied tau_off/fixed-lambda correction before enabling off leakage current")
+        previous = (self.off_leakage_pc_per_s, self.leakage_models, self.unloaded_correction,
+                    copy.deepcopy(self.trials), self._correction_revision)
+        self.off_leakage_pc_per_s = float(value)
+        self.leakage_models = self._current_leakage_models() if self._applied_leakage is None else self.leakage_models
+        self.unloaded_correction = None
+        self._correction_revision += 1
+        try:
+            self.reanalyse_trials()
+        except Exception as exc:
+            (self.off_leakage_pc_per_s, self.leakage_models, self.unloaded_correction,
+             self.trials, self._correction_revision) = previous
+            self._analysis_error = str(exc)
+            self.invalidate("reanalysis failed; original off leakage model retained")
+            raise
+        self.forces.set_off_leakage_pc_per_s(self.group.group_id, value)
+        self._analysis_error = ""
+        self.key.capture_signature = self.signature()
+        self.invalidate("off leakage rate changed; trials replayed; remeasure unloaded drift, refit and validate")
+        self.log.append(self._stale_reason)
+        self._view = None
+        self.publish_sensor_params()
+
     # ------------------------------------------------------------------ identity
     def signature(self) -> str:
         """Capture signature of this calibration: coefficient timing plus the schedule."""
         value = self.forces.data["acquisition"]["signature"] + "|" + self.scan.signature()
         if any(v != 1 for v in self.route_polarity.values()):
             value += "|relative_polarity=" + digest(self.route_polarity_json())
+        if self.off_leakage_pc_per_s:
+            value += "|off_leakage_pc_per_s=%.9g" % self.off_leakage_pc_per_s
         return value
 
     def route_polarity_json(self):
@@ -166,6 +226,8 @@ class ForceCalibrationController:
             problems.append("ADC voltage span differs from the electrical record")
         if self.route_polarity != self.forces.route_polarity(self.group.group_id):
             problems.append("relative polarity differs from the force-input file; recreate or update the calibration")
+        if self.off_leakage_pc_per_s != self.forces.off_leakage_pc_per_s(self.group.group_id):
+            problems.append("off leakage rate differs from the force-input file; recreate or update the calibration")
         return problems
 
     # ------------------------------------------------------------------- capture
@@ -214,6 +276,11 @@ class ForceCalibrationController:
         """Publish outcomes at phase boundaries; never export the initial display gain."""
         if self.forces.source_path is None:
             return
+        if self.session is not None:
+            # Serial reception must not compete with hashing/serializing the
+            # multi-MB electrical manifest. The small trial sidecar still records
+            # marks/phases; every stop/completion path publishes the final state.
+            return
         gid = self.group.group_id
         previous = self.forces.data.get("sensor_params_state", {}).get(gid, {})
         now = fc._now()
@@ -239,7 +306,7 @@ class ForceCalibrationController:
             correction = copy.deepcopy(self.unloaded_correction)
             drift_at = (previous.get("drift_measured_at") if
                         previous.get("unloaded_correction") == correction else now) if correction else None
-            leak = self._applied_leakage.model if self._applied_leakage else None
+            leak = self._leakage_snapshot()
             tested_at = (now if phase and phase not in ("starting", "capturing")
                          else previous.get("tested_at"))
             calibrated_at = (previous.get("calibrated_at") if
@@ -248,12 +315,14 @@ class ForceCalibrationController:
                              else now) if status == "calibrated" else None
             snapshot = {"electrical_manifest_sha256": self._electrical_hash,
                 "route_polarity": self.route_polarity_json(), "capture_signature": self.signature(),
+                "scan_config": self.scan.to_json(), "initial_d33_c_per_n": self.d33_initial,
                 "phase": phase or self.wizard.phase, "tested_at": tested_at, "calibrated_at": calibrated_at,
                 "force_status": status, "reference_kind": self.reference_kind,
                 "d33_eff_c_per_n": self.fit.d33_eff if status == "calibrated" else None,
                 "unloaded_correction": correction, "drift_measured_at": drift_at,
                 "last_drift_status": (self.last_unloaded or {}).get("status"),
-                "leakage": {"lam": leak.lam, "v_leak_v": leak.v_leak, "kind": leak.kind} if leak else None,
+                "off_leakage_pc_per_s": self.off_leakage_pc_per_s,
+                "leakage": leak,
                 "validated_voltage_domain": (record or {}).get("validated_domain", {}),
                 "validated_force_range_n": (record or {}).get("validated_range", {}).get("force_n")}
             self.forces.update_sensor_params(gid, snapshot)
@@ -262,6 +331,22 @@ class ForceCalibrationController:
             # A consumer export problem must not discard the original measurement.
             self.sensor_params_error = "SensorParams export failed: %s" % exc
             self.log.append(self.sensor_params_error)
+
+    def _leakage_snapshot(self):
+        """Compact description of the applied off-state/leakage correction (None = none)."""
+        applied = self._applied_leakage
+        if applied is None:
+            return ({"kind": "constant_current_set", "source": "user_assumed",
+                     "channels": {"%d:%d" % ref: model.to_json() for ref, model in self.leakage_models.items()}}
+                    if self.off_leakage_pc_per_s else None)
+        if isinstance(applied, off.AppliedOffState):
+            return {"kind": "tau_off", "revision": applied.revision,
+                    "channels": {"%d:%d" % tuple(r): {"tau_off_s": m.tau_off_s, "target_v": m.target_v,
+                                                       "model_kind": m.kind, "status": m.status,
+                                                       "revision": m.revision}
+                                 for r, m in applied.models.items()}}
+        model = applied.model
+        return {"lam": model.lam, "v_leak_v": model.v_leak, "kind": model.kind}
 
     def _persist(self, state, trial=None, result=None):
         if self._sidecar is None:
@@ -278,7 +363,7 @@ class ForceCalibrationController:
                 "unloaded_correction": copy.deepcopy(self.unloaded_correction),
                 "route_polarity": self.route_polarity_json(),
                 "range_policy": fc.RANGE_POLICY,
-                "applied_correction": self._applied_leakage.to_json() if self._applied_leakage else None})
+                "applied_correction": self._applied_leakage.to_json() if self._applied_leakage else self._leakage_snapshot()})
         if result is not None:
             self._evidence.update(raw_sha256=result.raw_sha256, capture_problems=result.reasons(),
                                   sweeps=result.sweeps, duration_s=result.duration_s)
@@ -321,11 +406,17 @@ class ForceCalibrationController:
         if unloaded_duration_s is None and not polarity_test:
             self.invalidate("trial collection changed")
         self._checking_frozen_drift = (not polarity_test and unloaded_duration_s is None and
-            bool(self.unloaded_correction) and self.unloaded_correction.get("correction_kind") == "charge_rate")
+            bool(self.unloaded_correction) and self.unloaded_correction.get("correction_kind") == "charge_rate"
+            and self.unloaded_correction.get("training_mode") != "unloaded_only")
         if self._checking_frozen_drift:
             measured = self.unloaded_correction
-            unloaded_duration_s = measured["check_window_s"][1] - measured["fit_window_s"][0]
+            unloaded_duration_s = min(120., measured["check_window_s"][1] - measured["fit_window_s"][0]
+                                      + force_zero.UNLOADED_SETTLE_S)
             linear_pretest = True
+        if unloaded_duration_s is not None:
+            # Preserve callers using the old short duration while enforcing the
+            # new minimum: 10 s settling, then 10 s fit and 10 s held-out check.
+            unloaded_duration_s = max(unloaded_duration_s, force_zero.UNLOADED_MIN_DURATION_S)
         self._unloaded_duration_s = unloaded_duration_s
         self._linear_pretest = linear_pretest
         self._linear_last_check_s = 0.
@@ -359,7 +450,7 @@ class ForceCalibrationController:
                           "limits": self.limits.copy(), "schedule": self.scan.to_json(),
                           "initial_d33_c_per_n": self.d33_initial,
                           "unloaded_correction": copy.deepcopy(self.unloaded_correction),
-                          "applied_leakage": self._applied_leakage.to_json() if self._applied_leakage else None,
+                          "applied_leakage": self._applied_leakage.to_json() if self._applied_leakage else self._leakage_snapshot(),
                           "model_provenance": self._model_provenance,
                           "linear_pretest": linear_pretest,
                           "checking_frozen_drift": self._checking_frozen_drift,
@@ -367,7 +458,9 @@ class ForceCalibrationController:
         self._persist("starting")
         self.session = CaptureSession(self.client, self.scan, self.group.refs,
                                       record_path=path, span_volts=self.settings.vref,
-                                      meta=meta, background_read=not self.simulated)
+                                      meta=meta, background_read=not self.simulated, prefer_filtered=True,
+                                      poll_timeout=.01, max_chunks_per_poll=32 if self.simulated else 512,
+                                      poll_budget_s=.02)
         try:
             self.session.start()
         except Exception:
@@ -375,6 +468,11 @@ class ForceCalibrationController:
             self.session = None
             self._persist("start_failed", result=result)
             raise
+        self._evidence["stream_config"] = self.session.config.to_json()
+        scan_count, wire_count = len(self.scan.routes), len(self.session.config.wire_routes)
+        self.log.append("Capture scans %d routes and streams %d; %s" % (scan_count, wire_count,
+            "filtered telemetry (scan order and requested lag unchanged)" if wire_count < scan_count else
+            "full stream; CapTest firmware 1.7.0 can stream only this package to reduce USB traffic"))
         if unloaded_duration_s is None and not polarity_test:
             self.wizard.begin(0.0)
         self._persist("capturing")
@@ -410,10 +508,7 @@ class ForceCalibrationController:
                 self._check_automatic_polarity()
                 return "polarity_" + self._polarity_progress.get("phase", "listening")
             if self._unloaded_duration_s is not None:
-                if self._linear_pretest:
-                    self._check_linear_pretest()
-                elif self.now >= self._unloaded_duration_s:
-                    self._finish_unloaded()
+                self._check_linear_pretest()
                 return self.wizard.phase
             t, w = self.now, self.wizard
             if w.phase == fc.BASELINE and t - w.marks["baseline_start"] >= self.baseline_s:
@@ -510,21 +605,25 @@ class ForceCalibrationController:
         self.wizard.abort_trial(trial)
         return self.wizard.phase
 
-    def _finish_unloaded(self, rejected_record=None):
+    def _finish_unloaded(self, measured_record=None):
         duration = self._unloaded_duration_s
         result = self._need_session().stop()
         self.session = None
         self.last_result = result
         self.last_unloaded_result = result
-        record = rejected_record or {"status": "rejected", "reasons": result.reasons()}
+        record = measured_record or {"status": "rejected", "reasons": result.reasons()}
         try:
-            if result.valid and rejected_record is None:
-                record = force_zero.analyse(self.models, result.samples, duration_s=duration,
+            if not result.valid:
+                record = {"status": "rejected", "reasons": result.reasons()}
+            elif measured_record is None:
+                record = force_zero.analyse_linear(self.models, result.samples, end_s=result.duration_s,
+                    window_s=duration-force_zero.UNLOADED_SETTLE_S,
                     model_basis=self.base_model_revision(), signature=self.signature(),
+                    max_rate_error_c_per_s=self._linear_rate_budget,
                     leakage=self.leakage_models, polarity=self.polarity, span_volts=self.settings.vref,
-                    route_polarity=self.route_polarity)
-                # Residual bias is measured in the raw electrical coordinate;
-                # only charge/force contributions acquire relative channel signs.
+                    route_polarity=self.route_polarity, min_settle_s=force_zero.UNLOADED_SETTLE_S)
+                # VD/reference validation is separate from the signed per-channel
+                # charge-rate fit and must still pass before applying a correction.
                 vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
                 self._mark_vd(vd_trial, result)
                 if vd_trial.flags:
@@ -549,8 +648,9 @@ class ForceCalibrationController:
 
     def _check_linear_pretest(self):
         t = self.now
-        window = self._unloaded_duration_s
-        if t < window + 2 or t - self._linear_last_check_s < 1:
+        minimum = self._unloaded_duration_s
+        window = minimum - force_zero.UNLOADED_SETTLE_S
+        if t < minimum or t - self._linear_last_check_s < 1:
             return
         self._linear_last_check_s = t
         session = self._need_session()
@@ -558,7 +658,11 @@ class ForceCalibrationController:
         record = force_zero.analyse_linear(self.models, result.samples, end_s=t, window_s=window,
             model_basis=self.base_model_revision(), signature=self.signature(),
             max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
-            polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity)
+            polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
+            min_settle_s=force_zero.UNLOADED_SETTLE_S)
+        record.update(training_mode="continuous_to_weight" if self._linear_pretest else "unloaded_only",
+                      minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
+                      rate_error_budget_n_per_s=self._linear_rate_budget/abs(self.d33_initial))
         vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
         self._mark_vd(vd_trial, result)
         if vd_trial.flags:
@@ -578,8 +682,11 @@ class ForceCalibrationController:
         self.last_unloaded = record
         if record["status"] != "qualified":
             self._evidence["linear_pretest_last_check"] = record
-            if t >= max(LINEAR_SETTLE_TIMEOUT_S, window + 2):
-                self._finish_unloaded(rejected_record=record)
+            if t >= max(LINEAR_SETTLE_TIMEOUT_S, minimum):
+                self._finish_unloaded(measured_record=record)
+            return
+        if not self._linear_pretest:
+            self._finish_unloaded(measured_record=record)
             return
         if session.recorder and not self._checking_frozen_drift:
             size, sha = session.recorder.snapshot_hash()
@@ -698,7 +805,8 @@ class ForceCalibrationController:
                     self._applied_leakage, self.leakage, self._correction_revision, copy.deepcopy(self.trials))
         self.route_polarity = dict(values)
         self.unloaded_correction = self.leakage = self._applied_leakage = None
-        self.leakage_models = {}
+        self.leakage_models = self._current_leakage_models()
+        self._mark_off_state_unapplied()
         self._correction_revision += 1
         self.invalidate("relative channel polarity changed; remeasure drift, refit and validate")
         try:
@@ -790,7 +898,12 @@ class ForceCalibrationController:
     # -------------------------------------------------------------------- display
     def drift_precheck_message(self, record=None):
         if record is None and self._linear_last_check_s == 0:
-            return "Waiting for enough quiet samples to check drift."
+            minimum = self._unloaded_duration_s or force_zero.UNLOADED_MIN_DURATION_S
+            middle = (force_zero.UNLOADED_SETTLE_S + minimum) / 2
+            return ("Waiting for enough quiet samples to check drift. Exclude the first %g s; "
+                    "fit %g-%g s, then independently check %g-%g s. Earliest completion: %g s." %
+                    (force_zero.UNLOADED_SETTLE_S, force_zero.UNLOADED_SETTLE_S, middle,
+                     middle, minimum, minimum))
         record = self.last_unloaded if record is None else record
         if not record:
             return "Waiting for enough quiet samples to check drift."
@@ -812,12 +925,12 @@ class ForceCalibrationController:
             phase, prompt = self.wizard.phase, self.wizard.prompt()
             if self._unloaded_duration_s is not None:
                 phase = "unloaded_drift"
-                prompt = "Measuring unloaded drift for %g s: keep wiring/plate unchanged, no added weights, hands off." % self._unloaded_duration_s
+                prompt = "Adaptive unloaded drift: keep wiring/plate unchanged, no added weights, hands off. Minimum %g s; waiting for each channel to settle." % self._unloaded_duration_s
                 if self._linear_pretest:
                     prompt = "Drift test: waiting for a stable linear section, then checking its frozen slope. No weights or touching until placement is armed."
                     if self._checking_frozen_drift:
                         prompt = "Checking the same frozen drift after settling. No refitting; do not place weights until prompted."
-                    prompt += "\n" + self.drift_precheck_message()
+                prompt += "\n" + self.drift_precheck_message()
         if session is None:
             return None
         samples, _ = session.assembler.live_samples()
@@ -827,7 +940,7 @@ class ForceCalibrationController:
             resid, head = {}, {}
             for ref, d in samples.items():
                 resid[ref] = (d["t"], fm.residuals(self.models[ref], d["volts"], d["tc"], d.get("valid"),
-                    d.get("generation"), self.leakage_models.get(ref, fm.NO_LEAKAGE)))
+                    d.get("generation"), self.leakage_models.get(ref, fm.NO_LEAKAGE), d.get("toff")))
                 head[ref] = fm.range_report(self.models[ref], d["volts"], span_volts=self.settings.vref)
             t = np.asarray(next(iter(samples.values()))["t"])
             blank = np.full(len(t), np.nan)
@@ -835,7 +948,7 @@ class ForceCalibrationController:
                 t, blank, blank, resid, head, [str(p) for p in session.assembler.problems],
                 fc.sampling_rates(samples, last=2000))
         try:
-            measuring_linear = self._linear_pretest and self._unloaded_duration_s is not None
+            measuring_linear = self._unloaded_duration_s is not None
             charge = fm.accumulate(self.models, samples, {} if measuring_linear else self._live_bias(samples, marks),
                                    self.polarity, self.leakage_models or None,
                                    None if measuring_linear else force_zero.drift_values(self.unloaded_correction),
@@ -846,11 +959,11 @@ class ForceCalibrationController:
         head = {}
         range_start = marks.get("baseline_start", 0.) + BASELINE_SKIP_S
         if self._unloaded_duration_s is not None:
-            range_start = (max(2., session.device_time_s - self._unloaded_duration_s)
-                           if self._linear_pretest else 2.)
+            range_start = max(force_zero.UNLOADED_SETTLE_S,
+                              session.device_time_s - (self._unloaded_duration_s-force_zero.UNLOADED_SETTLE_S))
         for ref, d in samples.items():
             e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE))
+                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
             resid[ref] = (d["t"], e)
             _, inputs = fm.range_window(d["t"], range_start)
             head[ref] = fm.range_report(self.models[ref], np.asarray(d["volts"])[inputs], span_volts=self.settings.vref)
@@ -861,7 +974,8 @@ class ForceCalibrationController:
         keep = charge.t >= marks.get("capture_start", 0.) if self._linear_pretest and self._unloaded_duration_s is None else np.ones(len(charge.t), dtype=bool)
         return LiveView(phase, prompt, session.device_time_s, charge.t[keep], charge.q_proxy[keep],
                         force[keep], resid, head, [str(p) for p in list(session.assembler.problems)],
-                        fc.sampling_rates(samples, last=2000))
+                        fc.sampling_rates(samples, last=2000),
+                        charge.channel_forces(self.d33_initial, origin) if phase == "unloaded_drift" else {})
 
     def _live_bias(self, samples, marks) -> Dict[Channel, float]:
         """Live display bias: the mean residual of the baseline so far (display only; the
@@ -875,7 +989,7 @@ class ForceCalibrationController:
             return bias
         for ref, d in samples.items():
             e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE))
+                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
             sel = (d["t"] >= start) & (d["t"] <= end) & np.isfinite(e)
             if sel.sum() >= 8:
                 bias[ref] = float(e[sel].mean())
@@ -930,6 +1044,9 @@ class ForceCalibrationController:
         intact trial, including a rejected hold/model trial. The result is `not_identified`
         unless the data supports it; nothing
         is applied until :meth:`apply_leakage`."""
+        if isinstance(self._applied_leakage, off.AppliedOffState):
+            raise SessionError("a measured tau_off model is applied: roll it back before evaluating a "
+                               "fixed-lambda correction (the same leakage must not be corrected twice)")
         trial = next((t for t in self.trials if t.marks and t.capture_file
                       and not any(r.startswith(("CAPTURE", "CLIPPED", "ADC_HEADROOM_LIMIT", "INVALID")) for r in t.reasons)
                       and {"post_place", "pre_remove"}.issubset(t.windows)), None)
@@ -951,19 +1068,177 @@ class ForceCalibrationController:
         return self.leakage
 
     def apply_leakage(self) -> None:
+        if isinstance(self._applied_leakage, off.AppliedOffState):
+            raise SessionError("a measured tau_off model is applied: roll it back first")
         if self.leakage is None or self.leakage.status != "identified":
             raise SessionError("leakage is not identified: no correction can be applied")
         self._set_correction(self.leakage)
 
     def rollback_leakage(self):
+        if isinstance(self._applied_leakage, off.AppliedOffState):
+            return self.rollback_off_state()
         self._set_correction(None)
+
+    # ------------------------------------------------------------ off state (tau_off)
+    def measure_off_state(self, off_settings=None, *, should_cancel=None, progress=None,
+                          refit=None, channels=None) -> Dict[Channel, off.OffStateRecord]:
+        """Acquire and qualify tau_off of the package's channels (section 6.4). The unloaded,
+        hands-off, unchanged-wiring measurement runs on the already-open board link; nothing is
+        applied. Every record keeps its raw evidence, also when the run fails or is cancelled,
+        and a prior qualified record of a channel is kept unless the new run replaces it with a
+        qualified one."""
+        if self.session is not None:
+            raise SessionError("finish or cancel the continuous capture before the off-state measurement")
+        refs = list(channels or self.group.refs)
+        unknown = [r for r in refs if r not in self.models]
+        if unknown:
+            raise SessionError("channels %s are not in this package" % (unknown,))
+        from . import offstate_compare
+        capacitances = {tuple(route["ref"]): offstate_compare.sensor_capacitance_from_route(route)
+                        for route in self.forces.latest(self.group.group_id)["routes"]}
+        cfg = off_settings or offstate_run.OffStateSettings.from_settings(self.settings)
+        try:
+            firmware = offstate_run.check_firmware(self.client, cfg.prep_hold_us)
+        except off.OffStateError as exc:
+            raise SessionError(str(exc)) from exc
+        results: Dict[Channel, off.OffStateRecord] = {}
+        for index, ref in enumerate(refs):
+            def tick(done, total, text, _i=index, _n=len(refs), _ref=ref):
+                if progress is not None:
+                    progress(_i, _n, _ref, done, total, text)
+            record = offstate_run.characterize(self.client, ref, self.models[ref], cfg,
+                                               should_cancel=should_cancel, progress=tick,
+                                               firmware=firmware, refit=refit,
+                                               sensor_capacitance=capacitances.get(ref))
+            results[ref] = record
+            self._keep_off_state(ref, record)
+            if record.acquisition_status in (off.ACQ_CANCELLED, off.ACQ_FAILED):
+                self.log.append("tau_off measurement %s at %s; evidence kept: %s" % (
+                    record.acquisition_status, ref, record.acquisition_problem()))
+                break
+        if results and self.results_dir is not None:
+            comparison_file = self.results_dir / ("tau_off_comparison_%s_%s.csv" % (
+                time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), uuid.uuid4().hex[:6]))
+            try:
+                offstate_compare.export_csv(comparison_file, results, self.group_map, self._off_evidence)
+                self.log.append("tau_off comparison CSV: %s" % comparison_file)
+            except OSError as exc:
+                self.log.append("Comparison CSV could not be written: %s" % exc)
+        self.publish_sensor_params()
+        return results
+
+    def _keep_off_state(self, ref, record: off.OffStateRecord) -> None:
+        """Store a record. A prior qualified model survives a failed/rejected re-measurement
+        (it is only replaced by a newer qualified result), and applying always needs an explicit
+        call. The raw evidence of every run goes to its own hashed file."""
+        with self._lock:
+            previous = self.off_states.get(ref)
+            self._write_off_evidence(ref, record)
+            keep_previous = (previous is not None and previous.qualification_status in
+                             (off.QUAL_QUALIFIED, off.QUAL_BOUNDED) and
+                             record.qualification_status not in (off.QUAL_QUALIFIED, off.QUAL_BOUNDED))
+            if keep_previous:
+                self.log.append("%s: new tau_off run is %s (%s); the earlier qualified model is kept"
+                                % (ref, record.qualification_status, record.fit.reason if record.fit else ""))
+                self._store_manifest(ref, previous, extra={"last_run": record.runtime(),
+                                                           "last_run_evidence": self._off_evidence.get(ref)})
+                return
+            if (previous is not None and record.application_status == off.APPLY_NOT_APPLIED
+                    and self._applied_off_revision(ref) == (previous.model().revision if previous.model() else None)):
+                record.application_status = off.APPLY_NOT_APPLIED   # a new model starts unapplied
+            self.off_states[ref] = record
+            self._store_manifest(ref, record)
+
+    def _applied_off_revision(self, ref):
+        applied = self._applied_leakage
+        if isinstance(applied, off.AppliedOffState) and ref in applied.models:
+            return applied.models[ref].revision
+        return None
+
+    def _write_off_evidence(self, ref, record: off.OffStateRecord) -> None:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        name = "offstate_%s_%d_%d_%s_%s.json" % (self.group.group_id, ref[0], ref[1], stamp,
+                                                  uuid.uuid4().hex[:6])
+        path = write_json(self.results_dir / name, {**record.to_json(), "electrical_manifest_sha256":
+                                                    self._electrical_hash})
+        self._off_evidence[ref] = {"file": path.name, "sha256": digest_bytes(path)}
+
+    def _store_manifest(self, ref, record: off.OffStateRecord, extra=None) -> None:
+        """Compact full-file entry: statuses, runtime values, fit and per-condition numbers (no
+        raw packets; those are in the linked evidence file)."""
+        entry = off.manifest_entry(record, self._off_evidence.get(ref))
+        if extra:
+            entry.update(extra)
+        self.forces.set_off_state(self.group.group_id, ref, entry)
+
+    def off_state_summary(self) -> Dict[Channel, dict]:
+        return {ref: rec.runtime() for ref, rec in self.off_states.items()}
+
+    def apply_off_state(self) -> off.AppliedOffState:
+        """Explicitly apply the qualified per-channel tau_off models to this package.
+
+        All or nothing: every channel needs a qualified model, or a qualified bound that makes
+        its off-state loss negligible (a bound-only channel is applied unchanged). Trials are
+        replayed with the new predictor, the unloaded correction and the old fit/validation are
+        invalidated, and the fixed-lambda correction must not be active (no double counting)."""
+        if self.session is not None:
+            raise SessionError("finish or cancel capture before changing its model")
+        if self._applied_leakage is not None and not isinstance(self._applied_leakage, off.AppliedOffState):
+            raise SessionError("a fixed-lambda leakage correction is applied: roll it back first; a measured "
+                               "tau_off replaces it, and both must not correct the same leakage")
+        models, problems = {}, []
+        for ref in self.group.refs:
+            record = self.off_states.get(ref)
+            model = record.model() if record else None
+            if model is None:
+                problems.append("%s: %s" % (ref, record.qualification_status if record else "not measured"))
+            else:
+                models[ref] = model
+        if problems:
+            raise SessionError("tau_off cannot be applied: " + "; ".join(problems))
+        applied = off.AppliedOffState(models)
+        self._set_correction(applied)
+        for ref, record in self.off_states.items():
+            record.application_status = (off.APPLY_APPLIED if models[ref].corrects else off.APPLY_BOUNDED) \
+                if ref in models else off.APPLY_NOT_APPLIED
+            record.applied_revision = models[ref].revision if ref in models else ""
+            self._store_manifest(ref, record)
+        self.log.append("tau_off applied (%s); replay done, drift/gain invalidated: remeasure the unloaded "
+                        "drift, refit and validate d33_eff" % applied.revision)
+        self.publish_sensor_params()
+        return applied
+
+    def _mark_off_state_unapplied(self) -> None:
+        for ref, record in self.off_states.items():
+            if record.application_status != off.APPLY_NOT_APPLIED:
+                record.application_status = off.APPLY_NOT_APPLIED
+                record.applied_revision = ""
+                self._store_manifest(ref, record)
+
+    def rollback_off_state(self) -> None:
+        if not isinstance(self._applied_leakage, off.AppliedOffState):
+            raise SessionError("no tau_off model is applied")
+        self._set_correction(None)
+        for ref, record in self.off_states.items():
+            record.application_status = off.APPLY_NOT_APPLIED
+            record.applied_revision = ""
+            self._store_manifest(ref, record)
+        self.publish_sensor_params()
 
     def _set_correction(self, proposed):
         if self.session is not None:
             raise SessionError("finish or cancel capture before changing its model")
+        if proposed is not None and self.off_leakage_pc_per_s:
+            raise SessionError("set t_off leakage [pC/s] to zero before applying tau_off/fixed-lambda; these are alternative models")
         previous = (self.leakage_models, self._applied_leakage, self._correction_revision,
                     copy.deepcopy(self.trials), self.unloaded_correction)
-        self.leakage_models = ({ref: proposed.model for ref in self.group.refs} if proposed else {})
+        if proposed is None:
+            self.leakage_models = self._current_leakage_models()
+        elif isinstance(proposed, off.AppliedOffState):
+            self.leakage_models = {ref: m for ref, m in proposed.leakage_models().items()
+                                   if ref in self.group.refs}
+        else:
+            self.leakage_models = {ref: proposed.model for ref in self.group.refs}
         self._applied_leakage = proposed
         self._correction_revision += 1
         self.unloaded_correction = None  # a different predictor requires a new zero-drift measurement
@@ -1024,7 +1299,7 @@ class ForceCalibrationController:
                 body = read_json(trial.sidecar)
                 body.setdefault("analyses", []).append({"model_revision": self.model_revision(),
                     "trial": trial.to_json(), "applied_correction":
-                    self._applied_leakage.to_json() if self._applied_leakage else None,
+                    self._applied_leakage.to_json() if self._applied_leakage else self._leakage_snapshot(),
                     "limits": self.limits.copy(), "window_s": self.window_s, "guard_s": self.guard_s})
                 body["analyses"][-1]["unloaded_correction"] = copy.deepcopy(self.unloaded_correction)
                 body["analyses"][-1]["route_polarity"] = self.route_polarity_json()
@@ -1063,10 +1338,21 @@ class ForceCalibrationController:
         record.update(model_revision=self.model_revision(), model_provenance=self._model_provenance,
                       correction_revision=self._correction_revision,
                       proposed_leakage=self.leakage.to_json() if self.leakage else None,
-                      correction_applied=self._applied_leakage is not None,
+                      correction_applied=self._applied_leakage is not None or bool(self.off_leakage_pc_per_s),
                       analysis_history=self.analysis_history, reference_kind=self.reference_kind)
         record["trial_sidecars"] = list(self._trial_sidecars)
+        record["off_state"] = {"%d:%d" % tuple(ref): {**rec.runtime(), "evidence": self._off_evidence.get(ref)}
+                               for ref, rec in self.off_states.items()}
+        record["off_state_applied_revision"] = (self._applied_leakage.revision
+                                                if isinstance(self._applied_leakage, off.AppliedOffState) else None)
         record["route_polarity"] = self.route_polarity_json()
+        record["off_leakage_pc_per_s"] = self.off_leakage_pc_per_s
+        record["off_leakage_correction"] = self._leakage_snapshot()
+        if self.last_result is not None:
+            record["stream_config"] = self.last_result.config.to_json()
+        if self.off_leakage_pc_per_s:
+            record["leakage"] = self._leakage_snapshot()
+            record["leakage_status"] = "assumed_constant_current"
         record["unloaded_correction"] = copy.deepcopy(self.unloaded_correction)
         record["last_unloaded_measurement"] = copy.deepcopy(self.last_unloaded)
         record["contact_position_notes"] = self.contact_position

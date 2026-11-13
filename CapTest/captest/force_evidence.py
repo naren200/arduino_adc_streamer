@@ -80,12 +80,11 @@ def replay_trial(path, analysis_index=-1):
         return body, result, None, models
     marks = fc.Marks(**marks_data)
     applied = saved.get("applied_correction")
-    leak = (fm.LeakageModel(applied["lam"], applied.get("v_leak_v"), applied["kind"])
-            if applied else fm.NO_LEAKAGE)
+    leaks = fm.leakage_from_json(applied, models)
     limits = saved.get("limits", body["limits"])
     trial = fc.analyze_trial(fc.Capture(result.samples, body["span_volts"]), models, marks,
         trial_data["mass_g"], trial_data["repeat"], polarity=body["polarity"],
-        leakage={ref: leak for ref in models}, window_s=saved.get("window_s", body["window_s"]),
+        leakage=leaks, window_s=saved.get("window_s", body["window_s"]),
         guard_s=saved.get("guard_s", body["guard_s"]), g=body["g"],
         load_removal_tol=limits["load_removal_fraction"], hold_drift_tol=limits["hold_drift_fraction"],
         position=body.get("contact_position", ""),

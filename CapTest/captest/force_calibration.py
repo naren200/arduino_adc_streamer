@@ -91,6 +91,8 @@ class Capture:
             arrays["t_" + tag] = np.asarray(d["t"], dtype=np.float64)
             arrays["v_" + tag] = np.asarray(d["volts"], dtype=np.float64)
             arrays["tc_" + tag] = np.asarray(d["tc"], dtype=np.float64)
+            if d.get("toff") is not None:
+                arrays["toff_" + tag] = np.asarray(d["toff"], dtype=np.float64)
             valid = d.get("valid")
             arrays["ok_" + tag] = (np.ones(len(d["t"]), dtype=bool) if valid is None
                                    else np.asarray(valid, dtype=bool))
@@ -128,6 +130,8 @@ class Capture:
                 tag = "_".join(str(int(x)) for x in ref)
                 samples[tuple(ref)] = {"t": z["t_" + tag], "volts": z["v_" + tag],
                                        "tc": z["tc_" + tag], "valid": z["ok_" + tag]}
+                if "toff_" + tag in z:
+                    samples[tuple(ref)]["toff"] = z["toff_" + tag]
                 for name in ("generation", "vmid_volts"):
                     if name + "_" + tag in z:
                         samples[tuple(ref)][name] = z[name + "_" + tag]
@@ -361,7 +365,14 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
         fixed_bias = {ref: 0. for ref in models}
     for ref, data in capture.samples.items():
         active, _ = fm.range_window(data["t"], range_start)
-        before = leak.get(ref, fm.NO_LEAKAGE).apply(np.asarray(data["volts"])[:-1][active[1:]], models[ref].v_d)
+        lk = leak.get(ref, fm.NO_LEAKAGE)
+        toff_in = None
+        if lk.needs_toff:
+            if data.get("toff") is None:
+                raise fm.ModelError("route %s: the tau_off model needs per-visit off times" % (ref,))
+            toff_in = np.asarray(data["toff"])[1:][active[1:]]
+            toff_in = np.where(np.isfinite(toff_in), toff_in, 0.0)     # an unlinked first visit
+        before = lk.apply(np.asarray(data["volts"])[:-1][active[1:]], models[ref].v_d, toff_in)
         rep = ranges["%d:%d" % ref]
         if len(before):
             rep["predictor_input_v_min"] = float(np.min(before))
@@ -375,7 +386,7 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
     try:
         for ref, d in capture.samples.items():
             e = fm.residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                             leak.get(ref, fm.NO_LEAKAGE))
+                             leak.get(ref, fm.NO_LEAKAGE), d.get("toff"))
             est = fm.estimate_bias(ref, d["t"], e, marks.baseline)
             bias["%d:%d" % tuple(ref)] = est.to_json()
             bias_v[ref] = est.bias_v
@@ -749,7 +760,7 @@ def build_record(key: CalibrationKey, *, array: int, pzt: str, d33_initial: floa
     revision = (previous["revision"] + 1) if previous else 1
     masses = sorted({t.mass_g for t in accepted})
     record = {
-        "format": SCHEMA, "schema_version": 2, "charge_conversion_model": fm.CHARGE_MODEL,
+        "format": SCHEMA, "schema_version": 3, "charge_conversion_model": fm.CHARGE_MODEL,
         "key": key.to_json(), "group": {"array": array, "pzt": pzt, "group_id": key.group_id},
         "revision": revision, "created": previous["created"] if previous else _now(),
         "updated": _now(), "origin": "simulated" if simulated else "hardware",
@@ -873,7 +884,7 @@ def read_record(path) -> dict:
         raise CalibrationError("%s is not valid JSON: %s" % (path, exc)) from exc
     if not isinstance(data, dict) or data.get("format") != SCHEMA:
         raise CalibrationError("not a %s file" % SCHEMA)
-    if data.get("schema_version", 1) not in (1, 2):
+    if data.get("schema_version", 1) not in (1, 2, 3):
         raise CalibrationError("unsupported calibration schema version")
     stored = data.pop("content_sha256", None)
     text = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)

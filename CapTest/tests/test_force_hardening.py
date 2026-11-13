@@ -135,7 +135,7 @@ def test_old_manifests_are_quality_checked_without_destroying_the_original(tmp_p
     assert p.read_bytes() == before
     loaded.save(tmp_path / "new.json")
     saved = fx.ForceInputs.load(tmp_path / "new.json")
-    assert saved.data["schema_version"] == 2
+    assert saved.data["schema_version"] == fx.SCHEMA_VERSION == 4
     assert group.group_id not in saved.coverage()["ready_groups"]
 
 

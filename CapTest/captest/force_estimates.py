@@ -9,7 +9,7 @@ import numpy as np
 
 from . import capfit, protocol, runner
 from .force_evidence import digest
-from .force_export import ForceExportError, route_quality, route_record, _now
+from .force_export import ForceExportError, SCHEMA_VERSION, route_quality, route_record, _now
 from .settings import Settings
 
 
@@ -177,7 +177,7 @@ def apply_estimate(inputs, group_id, proposed):
     revision["status"] = package_status(revision["routes"], len(revision["routes"]))
     current["superseded"] = True
     inputs.data["packages"][group_id].append(revision)
-    inputs.data["schema_version"] = 2
+    inputs.data["schema_version"] = SCHEMA_VERSION
     inputs.data["force_inputs"]["d33_eff_c_per_n"].pop(group_id, None)
     inputs.data["merge_history"].append({"at": _now(), "group": group_id,
                                          "revision": revision["revision"], "status": "estimated"})

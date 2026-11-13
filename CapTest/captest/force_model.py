@@ -29,6 +29,7 @@ CHARGE_MODEL = "capacitance_proxy_v1"
 STANDARD_GRAVITY = 9.80665
 ADC_BITS_7953 = 12
 G_DEFAULT = STANDARD_GRAVITY
+DEFAULT_OFF_LEAKAGE_PC_PER_S = 150.0  # assumed per-channel charge loss while disconnected
 
 Channel = Tuple[int, ...]
 
@@ -110,17 +111,38 @@ class LeakageModel:
 
     ``lam = exp(-Toff / (Roff*Coff))`` for a verified linear leakage path (``from_physical``);
     otherwise it is a clearly labelled *effective observation correction* valid only over the
-    tested voltage/timing domain. ``lam == 1`` means no correction.
+    tested voltage/timing domain. Constant current instead uses
+    ``V_before = V_prev - current_c_per_s * Toff / capacitance_f``. These are
+    alternative models. Positive current is charge loss before route polarity.
     """
 
     lam: float = 1.0
     v_leak: Optional[float] = None     # None: the route's VD
-    kind: str = "none"                 # none | effective | physical
+    kind: str = "none"                 # none | effective | physical | tau_off | tau_off_effective
     note: str = ""
+    # Measured off-state model (captest.offstate): lambda is exp(-Toff/tau_off) per actual
+    # visit, never a fixed value taken at another lag. v_leak is then the discharge target.
+    tau_off_s: Optional[float] = None
+    revision: str = ""
+    current_c_per_s: float = 0.0      # positive drains sensor charge toward lower voltage
+    capacitance_f: Optional[float] = None
+    capacitance_source: str = ""
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.current_c_per_s):
+            raise ModelError("off leakage current must be finite")
+        if self.current_c_per_s:
+            if not (self.capacitance_f and math.isfinite(self.capacitance_f) and self.capacitance_f > 0):
+                raise ModelError("constant-current off leakage needs a positive capacitance")
+            if self.tau_off_s is not None or self.lam != 1.0:
+                raise ModelError("constant-current and tau_off/fixed-lambda leakage are alternatives")
         if not (math.isfinite(self.lam) and 0.0 < self.lam <= 1.0):
             raise ModelError("leakage lam must be in (0, 1]")
+        if self.tau_off_s is not None:
+            if not (math.isfinite(self.tau_off_s) and self.tau_off_s > 0):
+                raise ModelError("tau_off must be finite and positive")
+            if self.lam != 1.0 or self.v_leak is None:
+                raise ModelError("a tau_off model has no fixed lam and needs an explicit target")
 
     @classmethod
     def from_physical(cls, t_off: float, r_off: float, c_off: float,
@@ -130,32 +152,88 @@ class LeakageModel:
         return cls(math.exp(-t_off / (r_off * c_off)), v_leak, "physical",
                    "Coff must be independently known and the read map verified")
 
+    @classmethod
+    def from_tau_off(cls, tau_off_s: float, target_v: float = 0.0, revision: str = "",
+                     effective: bool = False) -> "LeakageModel":
+        """Per-visit off-state model: V_before = target + (V_prev - target) * exp(-Toff/tau_off)."""
+        return cls(1.0, float(target_v), "tau_off_effective" if effective else "tau_off",
+                   "measured off-state time constant (captest.offstate); the read map is applied next",
+                   float(tau_off_s), revision)
+
+    @property
+    def needs_toff(self) -> bool:
+        return self.tau_off_s is not None or self.current_c_per_s != 0
+
     @property
     def active(self) -> bool:
-        return self.lam < 1.0
+        return self.lam < 1.0 or self.needs_toff
 
-    def apply(self, v_prev, v_d: float):
-        """Voltage of the node just before the next read, given the previous reading."""
+    def apply(self, v_prev, v_d: float, toff=None):
+        """Voltage of the node just before the next read, given the previous reading.
+
+        ``toff`` (s, one value per previous reading) is required by a tau_off/current model; a fixed
+        lambda ignores it."""
         if not self.active:
             return np.asarray(v_prev, dtype=np.float64)
+        v_prev = np.asarray(v_prev, dtype=np.float64)
+        if self.needs_toff:
+            if toff is None:
+                raise ModelError("off leakage needs the actual off time of every visit")
+            toff = np.asarray(toff, dtype=np.float64)
+            if toff.shape != v_prev.shape:
+                raise ModelError("toff must match the readings it propagates")
+            if np.any(~np.isfinite(toff)) or np.any(toff < 0):
+                raise ModelError("off leakage needs finite non-negative off times on every linked visit")
+            if self.current_c_per_s:
+                return v_prev - self.current_c_per_s * toff / self.capacitance_f
+            return self.v_leak + (v_prev - self.v_leak) * np.exp(-toff / self.tau_off_s)
         v_leak = v_d if self.v_leak is None else self.v_leak
-        return v_leak + (np.asarray(v_prev, dtype=np.float64) - v_leak) * self.lam
+        return v_leak + (v_prev - v_leak) * self.lam
+
+    def to_json(self) -> dict:
+        return {"lam": self.lam, "v_leak_v": self.v_leak, "kind": self.kind,
+                "tau_off_s": self.tau_off_s, "revision": self.revision,
+                "current_c_per_s": self.current_c_per_s, "capacitance_f": self.capacitance_f,
+                "capacitance_source": self.capacitance_source}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "LeakageModel":
+        if data.get("current_c_per_s"):
+            return cls(lam=data.get("lam", 1.0), v_leak=data.get("v_leak_v"),
+                       tau_off_s=data.get("tau_off_s"), kind="constant_current", current_c_per_s=data["current_c_per_s"],
+                       capacitance_f=data["capacitance_f"], capacitance_source=data.get("capacitance_source", ""))
+        tau = data.get("tau_off_s")
+        if tau:
+            return cls.from_tau_off(tau, data.get("v_leak_v") or 0.0, data.get("revision", ""),
+                                    effective=data.get("kind") == "tau_off_effective")
+        return cls(data.get("lam", 1.0), data.get("v_leak_v"), data.get("kind", "none"))
 
 
 NO_LEAKAGE = LeakageModel()
 
 
+def leakage_from_json(data, refs):
+    """Saved correction, including per-channel current/tau models and legacy lambda."""
+    if data and "channels" in data:
+        return {tuple(map(int, key.split(":"))): LeakageModel.from_json(value)
+                for key, value in data["channels"].items()}
+    model = LeakageModel.from_json(data) if data else NO_LEAKAGE
+    return {ref: model for ref in refs}
+
+
 # ------------------------------------------------------------------------ residuals
-def predict(model: RouteModel, v_prev, tc, leakage: LeakageModel = NO_LEAKAGE):
+def predict(model: RouteModel, v_prev, tc, leakage: LeakageModel = NO_LEAKAGE, toff=None):
     """Predicted voltage of the next visit given the previous reading ``v_prev``
-    (vectorised); ``tc`` is the connected time of that next visit (s)."""
-    d_prev = model.v_d - leakage.apply(v_prev, model.v_d)
+    (vectorised); ``tc`` is the connected time of that next visit (s) and ``toff`` the actual
+    disconnected time since the previous visit (needed by a tau_off model, applied once, here;
+    ``tc`` alone enters E)."""
+    d_prev = model.v_d - leakage.apply(v_prev, model.v_d, toff)
     decay = np.exp(-np.asarray(tc, dtype=np.float64) / model.tau)
     return model.v_d - decay * ((1.0 - model.c0 - model.c1 * d_prev) * d_prev + model.qv)
 
 
 def residuals(model: RouteModel, volts, tc, valid=None, generation=None,
-              leakage: LeakageModel = NO_LEAKAGE) -> np.ndarray:
+              leakage: LeakageModel = NO_LEAKAGE, toff=None) -> np.ndarray:
     """Raw residual e = V_measured - V_pred per visit of one route (volts).
 
     The first valid sample of each route and generation has no predecessor: its residual is
@@ -175,7 +253,19 @@ def residuals(model: RouteModel, volts, tc, valid=None, generation=None,
     if generation is not None:
         gen = np.asarray(generation)
         linked &= gen[1:] == gen[:-1]
-    pred = predict(model, v[:-1], tc[1:], leakage)
+    if leakage.needs_toff:
+        if toff is None:
+            raise ModelError("route %s: the off leakage model needs per-visit off times" % (model.ref,))
+        toff = np.asarray(toff, dtype=np.float64)
+        if toff.shape != v.shape:
+            raise ModelError("toff and volts must have the same length")
+        # Only linked transitions need a valid Toff; an unlinked one never uses it.
+        if np.any(linked & (~np.isfinite(toff[1:]) | (toff[1:] < 0))):
+            raise ModelError("route %s: missing or negative off time on a valid transition" % (model.ref,))
+        toff_next = np.where(linked, toff[1:], 0.0)
+    else:
+        toff_next = None
+    pred = predict(model, v[:-1], tc[1:], leakage, toff_next)
     if np.any(linked & ~np.isfinite(pred)):
         raise ModelError("non-finite circuit prediction on a valid sample transition")
     e[1:] = np.where(linked, v[1:] - pred, np.nan)
@@ -237,6 +327,20 @@ class GroupCharge:
         i = int(np.searchsorted(self.t, t0, side="right")) - 1
         return float(self.q_proxy[max(i, 0)])
 
+    def channel_forces(self, d33_eff: float, origin_t: Optional[float] = None):
+        """Per-channel contributions in N, using each channel's own relative zero.
+
+        Charge already includes the configured board/channel polarity, leakage
+        predictor and frozen drift. The same package sensitivity applies to all.
+        """
+        if not (math.isfinite(d33_eff) and d33_eff != 0.0):
+            raise ModelError("d33_eff must be finite and nonzero")
+        traces = {}
+        for ref, (t, q) in self.per_route_q.items():
+            i = max(int(np.searchsorted(t, origin_t, side="right")) - 1, 0) if origin_t is not None else 0
+            traces[ref] = (t, (q - q[i]) / d33_eff if len(q) else q.copy())
+        return traces
+
 
 def accumulate(models: Dict[Channel, RouteModel], samples: Dict[Channel, dict],
                bias: Optional[Dict[Channel, float]] = None, polarity: float = 1.0,
@@ -266,7 +370,7 @@ def accumulate(models: Dict[Channel, RouteModel], samples: Dict[Channel, dict],
         if len(t) != len(data["volts"]) or not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0):
             raise ModelError("route %s timestamps must be finite, ordered and match samples" % (ref,))
         e = residuals(model, data["volts"], data["tc"], data.get("valid"), data.get("generation"),
-                      leakage.get(ref, NO_LEAKAGE))
+                      leakage.get(ref, NO_LEAKAGE), data.get("toff"))
         corrected = apply_bias(e, bias.get(ref, 0.0))
         if np.any(np.isinf(corrected)):
             raise ModelError("non-finite circuit prediction")
@@ -517,6 +621,7 @@ class LeakageFit:
     def to_json(self) -> dict:
         return {"status": self.status, "lam": self.model.lam, "kind": self.model.kind,
                 "v_leak_v": self.model.v_leak, "model_note": self.model.note,
+                "tau_off_s": self.model.tau_off_s, "revision": self.model.revision,
                 "reason": self.reason, "chi2_none": self.chi2_none, "chi2_best": self.chi2_best,
                 "window_slopes_none": self.window_slopes_none,
                 "window_slopes_best": self.window_slopes_best}
@@ -569,7 +674,8 @@ def fit_leakage(models: Dict[Channel, RouteModel], samples: Dict[Channel, dict],
         leaks = {ref: leak for ref in samples}
         bias = {}
         for ref, d in samples.items():
-            e = residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"), leak)
+            e = residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"), leak,
+                          d.get("toff"))
             bias[ref] = estimate_bias(ref, d["t"], e, (base[0].t0, base[0].t1)).bias_v
         charge = accumulate(models, samples, bias, polarity, leaks, route_polarity=route_polarity)
         slopes, chi2 = {}, 0.0

@@ -18,6 +18,14 @@ def app():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def isolated_files(tmp_path, monkeypatch):
+    # Measurements now autosave force inputs; tests must never write the user's
+    # latest measurements or inherit a previous test's saved source/settings.
+    monkeypatch.setenv("CAPTEST_RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("CAPTEST_SETTINGS_DIR", str(tmp_path / "settings"))
+
+
 @pytest.fixture
 def window(app):
     win = gui.MainWindow()

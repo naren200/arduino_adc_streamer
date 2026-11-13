@@ -28,7 +28,8 @@ def gm():
 def make_rig(gm, noise=0.3, tmp_path=None, measure=True, **sim):
     clock = VirtualClock()
     settings = Settings()
-    device = SimulatedDevice(SimConfig(firmware_version="1.4.0", leak_tau_s=1e6, noise_lsb=noise,
+    sim.setdefault("firmware_version", "1.4.0")
+    device = SimulatedDevice(SimConfig(leak_tau_s=1e6, noise_lsb=noise,
                                        **sim), clock=clock, r_bias_table=settings.bias)
     client = CapTestClient(SimLink(device))
     session = runner.MeasurementSession(client, settings, clock, simulated=True)
@@ -92,7 +93,7 @@ def make_controller(gm, rig, tmp_path, **kw):
     client, device, settings, forces = rig
     args = dict(d33_initial=10e-9, scan_lag_us=1500, repeats=2, masses=(50, 100), hold_s=HOLD,
                 baseline_s=2.5, unloaded_s=3.0, board_instance="b1", results_dir=tmp_path,
-                simulated=True)
+                simulated=True, off_leakage_pc_per_s=0)
     args.update(kw)
     return fs.ForceCalibrationController(forces, gm, GID, client, settings, **args)
 
@@ -119,7 +120,7 @@ def test_schedule_mismatch_blocks_start_unless_accepted(gm, tmp_path):
     other = Settings.from_dict(json.loads(settings.to_json()))
     other.gap_ns = 300
     ctl = fs.ForceCalibrationController(forces, gm, GID, client, other, d33_initial=10e-9,
-                                        scan_lag_us=1500, repeats=1, masses=(50,))
+                                        scan_lag_us=1500, repeats=1, masses=(50,), off_leakage_pc_per_s=0)
     assert any("gap_ns" in p for p in ctl.readiness())
     with pytest.raises(fs.SessionError, match="gap_ns"):
         ctl.start_trial()
@@ -157,6 +158,51 @@ def test_full_guided_trial_gives_events_and_files(gm, tmp_path):
     assert trial.marks.baseline[0] == pytest.approx(fs.BASELINE_SKIP_S)
 
 
+def test_guided_flow_uses_filtered_telemetry_with_full_scan_and_saved_replay(gm, tmp_path):
+    from captest.force_evidence import replay_trial
+    rig = make_rig(gm, firmware_version="1.7.0")
+    ctl = make_controller(gm, rig, tmp_path)
+    drive_trial(ctl, rig[1])
+    trial = ctl.trials[-1]
+    assert trial.accepted, trial.reasons
+    assert len(ctl.scan.routes) == 50 and len(ctl.last_result.config.routes) == 50
+    assert ctl.last_result.config.wire_routes == tuple(ctl.group.refs)
+    assert len(ctl.last_result.vd_by_adc) == 1  # only the package ADC is transmitted
+    assert ctl.scan.signature() == ctl.last_result.config.signature()
+    body, result, replayed, _ = replay_trial(trial.sidecar)
+    assert len(body["stream_config"]["record_routes"]) == 5
+    assert replayed.accepted and replayed.events[0].delta_q == pytest.approx(trial.events[0].delta_q)
+    assert result.config.record_routes == ctl.last_result.config.record_routes
+
+
+def test_current_change_replays_trials_exports_models_and_clears_old_drift(gm, tmp_path):
+    from captest.force_evidence import replay_trial
+    rig = make_rig(gm)
+    ctl = make_controller(gm, rig, tmp_path)
+    drive_trial(ctl, rig[1])
+    original = ctl.model_revision()
+    ctl.unloaded_correction = {"status": "qualified"}
+    ctl.set_off_leakage(150)
+    assert ctl.unloaded_correction is None and ctl.model_revision() != original
+    assert len(ctl.leakage_models) == 5
+    assert all(m.current_c_per_s == pytest.approx(150e-12) for m in ctl.leakage_models.values())
+    assert all("loaded C_total approximation" in m.capacitance_source for m in ctl.leakage_models.values())
+    trial = ctl.trials[-1]
+    body, result, replayed, _ = replay_trial(trial.sidecar)
+    assert body["analyses"][-1]["applied_correction"]["kind"] == "constant_current_set"
+    assert replayed.to_json()["events"] == trial.to_json()["events"]
+    record = ctl.build_record()
+    assert record["off_leakage_pc_per_s"] == 150
+    assert record["off_leakage_correction"]["kind"] == "constant_current_set"
+    with pytest.raises(fs.SessionError, match="zero"):
+        ctl._set_correction(object())
+    ctl.set_off_leakage(0)
+    assert not ctl.leakage_models and ctl.forces.off_leakage_pc_per_s(GID) == 0
+    ctl._applied_leakage = object()
+    with pytest.raises(fs.SessionError, match="roll back"):
+        ctl.set_off_leakage(150)
+
+
 def test_live_view_is_available_while_capturing_and_does_not_change_the_capture(gm, tmp_path):
     rig = make_rig(gm)
     ctl = make_controller(gm, rig, tmp_path)
@@ -172,6 +218,76 @@ def test_live_view_is_available_while_capturing_and_does_not_change_the_capture(
         ctl.live_view()                          # plotting only reads: sampling is unaffected
     assert ctl.session.assembler.sweeps == n_before
     ctl.cancel_trial()
+
+
+@pytest.mark.parametrize("linear_pretest", [False, True])
+def test_unloaded_live_view_has_finite_individual_forces_before_baseline(gm, tmp_path, linear_pretest):
+    rig = make_rig(gm)
+    ctl = make_controller(gm, rig, tmp_path)
+    ctl.start_trial(unloaded_duration_s=6, linear_pretest=linear_pretest)
+    try:
+        advance_to(ctl, 1.)
+        view = ctl.live_view()
+        assert view.phase == "unloaded_drift"
+        assert set(view.channel_force_n) == set(ctl.group.refs)
+        samples, _ = ctl.session.assembler.live_samples()
+        q = fm.accumulate(ctl.models, samples, polarity=ctl.polarity,
+                          leakage=ctl.leakage_models, route_polarity=ctl.route_polarity)
+        for ref, (t, force) in view.channel_force_n.items():
+            np.testing.assert_array_equal(t, q.per_route_q[ref][0])
+            expected = q.per_route_q[ref][1] / ctl.d33_initial
+            np.testing.assert_allclose(force, expected - expected[0])
+            assert np.all(np.isfinite(force)) and len(force) > 100
+    finally:
+        ctl.cancel_trial()
+
+
+def test_hardware_unloaded_capture_at_100us_uses_filtered_packets_and_publishes_after_stop(gm, tmp_path, monkeypatch):
+    from test_capture_receiver import StreamingClient
+    rig = make_rig(gm, firmware_version="1.7.0", noise=0)
+    rig[3].save(tmp_path / "full.json")
+    class FilteredClient(StreamingClient):
+        def capture_require(self):
+            return {"route_filter": 1}
+        def capture_configure(self, config):
+            self.config = config
+            return {"record_routes": len(config.wire_routes)}
+        def chunk(self, seq, final=False):
+            n = 0 if final else 1
+            refs = self.config.wire_routes
+            conn = np.array([[(seq * 154200 + i * 1800) & 0xFFFFFFFF for i in range(len(refs))]], dtype=np.uint32)[:n]
+            words = np.array([[(ch << 12) | 2048 for _, ch in refs]], dtype=np.uint16)[:n]
+            return cap.encode_chunk(cap.Chunk(1, 2, seq, seq, len(refs),
+                cap.FLAG_FINAL | cap.FLAG_STOPPED if final else 0, 0, 600_000_000,
+                conn, conn + 840, words, np.full(words.shape, (15 << 12) | 2048, dtype=np.uint16)))
+    client = FilteredClient(count=120000)  # >30 s at the recorded 3,891 Hz per channel
+    ctl = make_controller(gm, (client, *rig[1:]), tmp_path, simulated=False, scan_lag_us=100)
+    update = ctl.forces.update_sensor_params
+    def guarded_update(gid, state):
+        assert ctl.session is None or not ctl.session.running
+        update(gid, state)
+    monkeypatch.setattr(ctl.forces, "update_sensor_params", guarded_update)
+    ctl.start_trial(unloaded_duration_s=6)
+    try:
+        for _ in range(10000):
+            ctl.tick()
+            ctl.refresh_view()
+            if ctl.session is None:
+                break
+        assert ctl.session is None
+    finally:
+        if ctl.session is not None:
+            ctl.cancel_trial()
+    result = ctl.last_unloaded_result
+    assert result.valid, result.reasons()
+    assert result.sweeps == client.count and len(result.config.wire_routes) == 5
+    assert result.config.lag_us == 100
+    assert client.producer_error is None and not client.readers
+    assert ctl.last_unloaded["status"] == "qualified", ctl.last_unloaded
+    assert cap.replay_file(result.raw_file, keep_routes=ctl.group.refs).valid
+    from captest import sensor_params
+    small = sensor_params.build(ctl.forces)["groups"][GID]
+    assert all(row["drift_status"] == "included" for row in small["channels"])
 
 
 def test_capture_problem_rejects_the_trial_and_allows_retry(gm, tmp_path):

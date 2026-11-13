@@ -51,7 +51,14 @@ class SimConfig:
     fast_tau_ratio: float = 0.4        # tau_fast / tau_slow
     v_s_overrides: Dict[str, float] = field(default_factory=dict)     # "adc:ch" -> sensor start voltage
     max_samples: int = protocol.MAX_SAMPLES
-    firmware_version: str = "1.4.0"
+    firmware_version: str = "1.7.0"
+    off_gap_overhead_s: float = 30e-6     # capoff: end/begin of the SPI session around the wait
+    off_wait_jitter_s: float = 4e-6       # capoff: spread of the actual wait
+    off_target_v: float = 0.0             # voltage a floating sensor discharges toward
+    off_leak_tau_overrides: Dict[str, float] = field(default_factory=dict)   # "adc:ch" -> tau_off (s)
+    off_stretch: float = 1.0              # 1: exponential; <1: stretched (non-single-exponential) discharge
+    alt_off_extra_ns: int = 0             # TEST HOOK: capalt keeps the sensor disconnected this much longer
+                                          # per cycle (the real firmware cannot; used to test long-Toff fits)
 
     def create_device(self, clock=None, r_bias_table=None) -> "SimulatedDevice":
         return SimulatedDevice(self, clock=clock, r_bias_table=r_bias_table)
@@ -142,6 +149,8 @@ class SimulatedDevice(SimBase):
             self._cmd_burst(arguments)
         elif command == "capalt" and self._version() >= (1, 2, 0):
             self._cmd_alternate(arguments)
+        elif command == "capoff" and self._version() >= protocol.OFFSTATE_MIN_FIRMWARE:
+            self._cmd_offstate(arguments)
         elif self.scan.handle(command, arguments):
             pass
         elif command in ("capabort", "stop"):
@@ -258,7 +267,162 @@ class SimulatedDevice(SimBase):
         self._ack(True, arguments)
         self._send_packet(protocol.encode_burst_packet(burst))
 
+    def _cmd_offstate(self, arguments: str) -> None:
+        """capoff <adc> <ch> <prep> <wait_us> <probe> <park_us> <gap_ns> <S> <V> [<fcd_ns>]"""
+        cfg = self.config
+        tokens = arguments.split()
+        try:
+            if not 9 <= len(tokens) <= (11 if self._version() >= (1, 6, 0) else 10):
+                raise ValueError
+            adc, channel, prep, wait_us, probe, park_us, gap_ns, sensor_run, vmid_run = (
+                int(t) for t in tokens[:9])
+            fcd_ns = int(tokens[9]) if len(tokens) >= 10 else 25
+            prep_hold_us = int(tokens[10]) if len(tokens) == 11 else 0
+        except ValueError:
+            return self._ack(False, arguments)
+        runs_ok = all(1 <= run <= protocol.MAX_RUN_FRAMES for run in (sensor_run, vmid_run))
+        length = sensor_run + vmid_run
+        clock_t = 1e9 / self.spi_clock_hz
+        nominal_ns = 16 * clock_t + gap_ns
+        if (adc not in ADC_NUMBERS or channel not in routed_channels(adc) or not runs_ok
+                or self.fail_next_burst or prep % length or probe % length
+                or prep < 2 * length or probe < length or prep + probe + 4 > cfg.max_samples
+                or not 0 <= wait_us <= protocol.MAX_OFF_WAIT_US or nominal_ns < 1000
+                or not 0 <= prep_hold_us <= 10_000_000
+                or nominal_ns < fcd_ns + 13 * clock_t + 325 or park_us > 10000
+                or gap_ns > 100000 or fcd_ns > 1000
+                or park_us + (prep + 12) * nominal_ns / 1000.0 > 20000
+                or (probe + 12) * nominal_ns / 1000.0 > 20000):
+            self.fail_next_burst = False
+            return self._ack(False, arguments)
+        burst, gap_cycles = self._generate_offstate(adc, channel, prep, wait_us, probe, park_us,
+                                                    gap_ns, fcd_ns, sensor_run, vmid_run, prep_hold_us)
+        self._say("# capoff prep=%d probe=%d sensor_run=%d vmid_run=%d wait_us=%d gap_hi=%d gap_lo=%d "
+                  "probe_park=4 prep_hold_hi=%d prep_hold_lo=%d prep_hold_us=%d" % (
+                      prep, probe, sensor_run, vmid_run, wait_us, gap_cycles >> 32, gap_cycles & 0xFFFFFFFF,
+                      int(prep_hold_us * cfg.cpu_hz // 1_000_000) >> 32,
+                      int(prep_hold_us * cfg.cpu_hz // 1_000_000) & 0xFFFFFFFF, prep_hold_us))
+        self._ack(True, arguments)
+        self._send_packet(protocol.encode_burst_packet(burst))
+
     # ----------------------------------------------------------------- physics
+    def off_tau(self, adc: int, channel: int) -> float:
+        """Ground truth: the off-state time constant of one channel (tests compare to it)."""
+        return self.config.off_leak_tau_overrides.get(key(adc, channel), self.config.leak_tau_s)
+
+    def _float_decay(self, v: float, dt: float, tau: float) -> float:
+        """Voltage of a floating sensor after dt: discharge toward off_target_v."""
+        cfg = self.config
+        factor = math.exp(-((max(dt, 0.0) / tau) ** cfg.off_stretch))
+        return cfg.off_target_v + (v - cfg.off_target_v) * factor
+
+    def _alt_phase(self, k, adc, channel, n, gap_ns, sensor_run, vmid_run, v_s, tau_off):
+        """One capalt-style phase of n commands (+2 frames): (volts, tags, t_frames, period_s,
+        v_s at the end). Same electrical model as _generate_alternate, with the floating
+        sensor discharging toward off_target_v with its own off-state law."""
+        cfg = self.config
+        clock_t = 1.0 / self.spi_clock_hz
+        frames = n + protocol.LEAD_FRAMES
+        period_s, t_frames, _, _ = self._frame_times(frames, gap_ns)
+        sensor_cmd = np.zeros(frames, dtype=bool)
+        sensor_cmd[:n] = protocol.alternate_commands_sensor(n, sensor_run, vmid_run)
+        t_select = cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t
+        v_d = self._v_d()
+        c_s, c_d = self.c_sensor[k], self.c_d(adc)
+        c_tot = c_s + c_d
+        tau = self.r_actual[k] * c_tot
+        v_node, connected = v_d, False
+        state = {"v_s": v_s, "v_node": v_node}
+
+        def evolve(dt, connected):
+            if connected:
+                state["v_node"] = cfg.vmid - (cfg.vmid - state["v_node"]) * math.exp(-dt / tau)
+                state["v_s"] = state["v_node"]
+            else:
+                state["v_s"] = self._float_decay(state["v_s"], dt, tau_off)
+
+        volts = np.empty(frames)
+        tags = np.empty(frames, dtype=np.int64)
+        for j in range(frames):
+            volts[j] = state["v_node"]
+            tags[j] = channel if connected else protocol.VMID_CHANNEL
+            evolve(t_select, connected)
+            want = j >= 1 and sensor_cmd[j - 1]
+            if want and not connected:
+                state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
+            elif connected and not want:
+                state["v_node"] = v_d
+            connected = want
+            evolve((t_frames[j + 1] - t_frames[j] if j + 1 < frames else period_s) - t_select, connected)
+        return volts, tags, t_frames, period_s, state["v_s"], sensor_cmd
+
+    def _generate_offstate(self, adc, channel, prep, wait_us, probe, park_us, gap_ns, fcd_ns,
+                           sensor_run, vmid_run, prep_hold_us=0):
+        cfg = self.config
+        k = key(adc, channel)
+        tau_off = self.off_tau(adc, channel)
+        v_s = self._sensor_voltage_now(k)
+        if prep_hold_us:
+            # A linear one-state simulator has no slow dielectric state. Run to
+            # its preparation equilibrium, then advance the requested extra time.
+            for _ in range(3):
+                _, _, _, _, v_s, _ = self._alt_phase(
+                    k, adc, channel, prep, gap_ns, sensor_run, vmid_run, v_s, tau_off)
+            self.clock.sleep(prep_hold_us * 1e-6)
+        vol_a, tag_a, tf_a, period_s, v_s, cmd_a = self._alt_phase(
+            k, adc, channel, prep, gap_ns, sensor_run, vmid_run, v_s, tau_off)
+        # After the last recorded frame: its own period, one more Vmid frame, the end of the
+        # SPI session, the wait, the start of the next session and four Vmid park frames.
+        wait_s = wait_us * 1e-6 + abs(self._rng.normal(0.0, cfg.off_wait_jitter_s))
+        gap_s = 2 * period_s + 2 * cfg.off_gap_overhead_s + wait_s + 4 * period_s
+        v_s = self._float_decay(v_s, gap_s, tau_off)
+        vol_b, tag_b, tf_b, _, v_s_end, cmd_b = self._alt_phase(
+            k, adc, channel, probe, gap_ns, sensor_run, vmid_run, v_s, tau_off)
+
+        # One continuous cycle counter over both phases (64-bit truth, 32-bit stamps).
+        t_a_last = tf_a[-1]
+        t_b = tf_b + t_a_last + gap_s
+        times = np.concatenate([tf_a, t_b])
+        cycles64 = np.rint(times * cfg.cpu_hz).astype(np.int64)
+        start = int(self._rng.integers(0, 1 << 32))
+        stamps = ((cycles64 + start) & 0xFFFFFFFF).astype(np.uint32)
+        n_a = len(tf_a)
+        gap_cycles = int(cycles64[n_a] - cycles64[n_a - 1])
+
+        volts = np.concatenate([vol_a, vol_b])
+        tags = np.concatenate([tag_a, tag_b])
+        words = ((tags << 12) | self._adc_noise_code(volts)).astype(np.uint16)
+        expected = np.concatenate([np.where(cmd_a[:prep], channel, protocol.VMID_CHANNEL),
+                                   np.where(cmd_b[:probe], channel, protocol.VMID_CHANNEL)])
+        got = np.concatenate([tags[2:2 + prep], tags[n_a + 2:n_a + 2 + probe]])
+        tag_errors = int(np.sum(got != expected))
+        self._sensor_state[k] = (v_s_end, self.clock.now() + float(times[-1]) + 3 * period_s)
+
+        deltas = np.concatenate([np.diff(cycles64[:n_a]), np.diff(cycles64[n_a:])])
+        clock_t = 1.0 / self.spi_clock_hz
+        min_ns = deltas.min() * 1e9 / cfg.cpu_hz
+        flags = protocol.FLAG_ALTERNATE | protocol.FLAG_OFFSTATE
+        if min_ns < 1000:
+            flags |= protocol.FLAG_PERIOD_TOO_SHORT
+        if min_ns < fcd_ns + 13 * clock_t * 1e9 + 325:
+            flags |= protocol.FLAG_ACQUISITION_SHORT
+        n_vmid = min(max(int(park_us / (period_s * 1e6)) + 4, 4), protocol.MAX_VMID_WORDS)
+        v_d = self._v_d()
+        vmid_words = ((protocol.VMID_CHANNEL << 12)
+                      | self._adc_noise_code(np.full(n_vmid, v_d))).astype(np.uint16)
+        self.parked = True
+        self.last_adc = adc
+        self.bursts_served += 1
+        burst = protocol.BurstData(
+            adc=adc, channel=channel, n_samples=prep, words=words, timestamps=stamps,
+            vmid_words=vmid_words, cpu_hz=cfg.cpu_hz, spi_clock_hz=self.spi_clock_hz,
+            gap_ns=gap_ns, first_clock_delay_ns=fcd_ns, boot_id=self.boot_id, park_us=park_us,
+            park_frames=int(park_us / (period_s * 1e6)) + 4,
+            period_min_cycles=int(deltas.min()), period_sum_cycles=int(deltas.sum()),
+            period_max_cycles=int(deltas.max()), timeout_errors=0, tag_errors=tag_errors,
+            flags=flags)
+        return burst, gap_cycles
+
     def _decay(self, dt: float, tau: float) -> float:
         """Normalised remaining step: one exponential, or fast + slow components."""
         f = self.config.fast_fraction
@@ -340,12 +504,17 @@ class SimulatedDevice(SimBase):
         clock_t = 1.0 / self.spi_clock_hz
         frames = n + protocol.LEAD_FRAMES
         extra = None
+        index = np.arange(frames)
+        cycle, phase = index // (sensor_run + vmid_run), index % (sensor_run + vmid_run)
         if gap_long_ns:
             # Odd cycles: the frames of phases 1..S (sensor connected) use the long gap.
-            index = np.arange(frames)
-            cycle, phase = index // (sensor_run + vmid_run), index % (sensor_run + vmid_run)
             stretched = (cycle % 2 == 1) & (phase >= 1) & (phase <= sensor_run) & (index < n)
             extra = np.where(stretched, (gap_long_ns - gap_ns) * 1e-9, 0.0)
+        if cfg.alt_off_extra_ns:
+            # The sensor floats during the frames of phases S+1..L-1 and phase 0 of the next cycle.
+            floating = (phase > sensor_run) | ((phase == 0) & (index >= sensor_run + vmid_run))
+            more = np.where(floating, cfg.alt_off_extra_ns * 1e-9, 0.0)
+            extra = more if extra is None else extra + more
         period_s, t_frames, cycles, timestamps = self._frame_times(frames, gap_ns, extra)
         sensor_cmd = np.zeros(frames, dtype=bool)
         sensor_cmd[:n] = protocol.alternate_commands_sensor(n, sensor_run, vmid_run)

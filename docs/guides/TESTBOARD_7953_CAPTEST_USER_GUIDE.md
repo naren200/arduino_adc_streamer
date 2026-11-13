@@ -194,14 +194,15 @@ Force Calibration, steps 2-3 (a guided capture of the selected package; the boar
 2. For a curved startup followed by approximately linear drift, use
    **Drift test → first weight trial**, before collecting any weight trials. Keep the same
    wiring/plate, with no added mass, hands off. The app searches recent raw-charge windows
-   after at least 2 s, fits a straight-line slope on the first half and checks it on the later
-   half. It also compares earlier/later training slopes to reject startup curvature. The
+   after at least 10 s, fits a straight-line slope on the first half and checks it on the later
+   half. It compares earlier/later slopes within both fit and check windows to reject curvature. The
    summed absolute changes in channel slopes must meet the charge-drift budget. This budget
    comes from Max. validation error, or the hold-drift fraction of the smallest planned mass
    force, divided by hold duration and scaled by the initial d33_eff. It is a planning check;
    independent known-weight force validation is still required.
-   The unloaded-duration field selects the fit/check window (default 10 s), rather than a
-   promise to finish that soon. It waits for a suitable section, up to 120 s or window + 2 s.
+   **Minimum unloaded time** defaults to 30 s: exclude 0-10 s, fit 10-20 s and independently
+   check 20-30 s. Longer minimum times split the post-startup portion into equal fit/check
+   windows. If unstable, both windows slide later; the app waits for a suitable section up to 120 s.
    A failed search rejects the test and keeps prior correction/evidence; it does not fit the
    early transient as a fallback. On success, the same acquisition continues into the first
    trial baseline and placement prompt. Do not add weight until the prompt is armed.
@@ -218,14 +219,16 @@ Force Calibration, steps 2-3 (a guided capture of the selected package; the boar
    changes, reset trials and run **Drift test → first weight trial** again.
    Reset trials begins a new
    combined drift-to-first-weight run.
-   The separate **Measure unloaded drift** operation remains available (default 10 s, adjustable
-   6-120 s). Keep the same wiring, support and load-spreading plate, with no added mass and
-   hands off. The first 2 s are discarded for settling. A per-channel constant residual bias
-   is fitted on the first half of the remaining samples and checked on the later half using
-   block-mean uncertainty. An unstable residual, capture fault, ADC headroom or below-fit
-   voltage rejects this measurement and retains any previous correction. Qualification here
+   The separate **Measure unloaded drift** operation uses the same adaptive 30-120 s minimum
+   time, 10 s startup exclusion and independent fit/check windows. Keep the same wiring,
+   support and load-spreading plate, with no added mass and hands off. Acceptance uses
+   each channel's charge/force-equivalent drift and the sum of absolute channel changes,
+   so opposite signs cannot cancel; the old fixed voltage-tolerance floor is not used for
+   new training. An unstable slope keeps the capture running until it qualifies or reaches
+   the timeout. Capture faults, ADC headroom or below-fit voltage reject the measurement
+   and retain the previous correction. Qualification here
    checks unloaded stability; it does not establish known-force accuracy or physical Roff.
-   A qualified correction is applied as `dQ = polarity * Ctotal * (e - bias_unloaded)` to both
+   A qualified correction is applied as `dQ_corrected = dQ_raw - drift_rate * actual_intervisit_time` to both
    the live plot and trial analysis. It is frozen throughout placements, holds and removals;
    the plot reports held-out drift before/after correction using the initial display sensitivity.
    Earlier weight trials are replayed and their gain/validation invalidated if the correction

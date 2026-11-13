@@ -44,10 +44,35 @@ Needs Python 3.10+, `PyQt6`, `pyqtgraph`, `numpy`, `pyserial` (project dependenc
 
 TestBoard_7953 only (`supports_force_calibration` in its driver; other boards do not show the tab):
 
+Completed Automatic/Manual/package measurements are saved automatically to
+`Results/TestBoard_7953/force_inputs_<board-instance-or-board>_latest.json` (simulation
+uses a separate `_simulated_latest.json`). The compact SensorParams companion updates
+with it. Both force tabs immediately use this fresh electrical snapshot; Export is no
+longer required to make a measurement active. Manual remeasurement replaces only the
+measured channels and retains the acquisition times of the others. Failed new fits
+replace old successes and remain visibly unusable. Changed acquisition settings start
+a new snapshot rather than mixing incompatible measurements.
+
+**Load file** explicitly chooses another source. That choice remains active until the
+next electrical acquisition or **Use latest measurements**. Both tabs show the selected
+source, electrical acquisition time/range in UTC and revision; channel times are in
+the tooltip. Export/save time does not replace acquisition time, and legacy records
+without packet times are labelled unverified. New electrical inputs invalidate old
+drift/gain fits; repeat those calibrations before using corrections. If automatic
+saving fails, force calculation is blocked with an error; Use latest measurements
+retries the save. Saved recordings retain their original parameters and time labels.
+
+The Load controls require the **full `force_inputs_*.json`**, not the compact
+`*_SensorParams_*.json` export. The compact file is for downstream force consumers;
+CapTest's calibration/electrical qualification path still needs the full fit evidence.
+Selecting a compact file now shows the reason and its source filename directly in
+both force tabs. Simulated exports are identified in that message. A rejected load
+keeps any previously selected source and says so; loading a valid file clears the error.
+
 - `captest/sensor_groups.py` resolves the PZT packages from the sensor library.
 - `captest/force_export.py` writes/updates `captest-force-inputs-1` files (partial files allowed).
 - `captest/capture.py` + `client.py` + `simscan.py` implement the continuous-capture protocol
-  (firmware 1.4.0, documented in `docs/architecture/firmware/TESTBOARD_7953_CAPTEST.md`).
+  (firmware 1.4.0, off-state `capoff` in 1.5.0; documented in `docs/architecture/firmware/TESTBOARD_7953_CAPTEST.md`).
 - `captest/force_model.py` (residuals, charge proxy, bias, event step, d33_eff fit, leakage),
   `captest/force_calibration.py` (trial analysis, wizard, per-group records) and
   `captest/force_session.py` (controller) are widget-independent; `force_calibration_panel.py` is
@@ -66,6 +91,159 @@ TestBoard_7953 only (`supports_force_calibration` in its driver; other boards do
   or histories. Unvalidated/stale gains remain JSON null. See the
   [consumer format](../docs/guides/CAPTEST_SENSOR_PARAMS_FORMAT.md) for fields,
   correction scope and conversion of existing full files. ADC_Gui loading is separate work.
+
+### Force Display
+
+On TestBoard_7953, use **Force Display** to watch the package sum and the five
+individual B/L/C/R/T force contributions in real time. It uses the latest measured
+electrical inputs automatically, or an explicitly loaded full force-input JSON.
+Choose Array/PZT, check the measurement date/source, then press **Start** and **Stop**.
+All six plots share device time, pan/zoom together and have a dashed red zero line.
+**Follow live** and **Visible history** control the view; they do not discard samples.
+
+The display uses the selected package's electrical coefficients, relative polarity,
+scan settings and fitted d33_eff. A fit awaiting validation is labelled provisional.
+Without a current fit it uses the current initial d33 from Force Calibration (or the
+package's saved initial value), labelled **initial**. Each channel shows its contribution
+using this common package gain; these are not independently calibrated sensor gains.
+Start defines relative zero and does not perform an unloaded measurement.
+
+A qualified unloaded correction is reused with the exact off-leakage predictor that
+was used to measure it. With no valid unloaded correction, **both drift correction
+and off-time leakage compensation are off**. The tab shows the chosen gain, lag and
+correction status before recording. Parameters stay frozen for that run; displaying
+force does not change calibration inputs, gains or trial results. Record a new run
+after changing the calibration. An incompatible electrical acquisition schedule blocks
+Start rather than silently changing the model.
+
+Stop automatically saves a recording in `Results/TestBoard_7953/force_display/`:
+raw `.cap`, raw-sample `.npz`, full-resolution force `.csv` and a `.force.json` containing
+the exact parameter snapshot, provenance, hashes and capture quality. **Save display...**
+also saves the graph view as a PNG and can copy the complete bundle to another location.
+Keep the companion files together. **Open recording...** reproduces the graphs offline
+with their recorded parameters. A stream gap/CRC/overrun stops integration at the last
+intact prefix and retains the faulty raw recording; clipping/model extrapolation is
+shown as a force-quality warning. Firmware 1.7.0 reduces traffic to the selected five
+channels while retaining the physical 50-route scan; older firmware keeps the full stream.
+
+For low added lags (such as 50 us), hardware acquisition drains short batches with
+a 20 ms processing budget and no fixed pause between batches. The graphs refresh
+about four times per second and show the newest available snapshot after a UI
+stall. Every sample remains in the recording and force integration; only older
+plot notifications are superseded. This avoids accumulating seconds of display
+delay when the board sends a packet for every sweep.
+
+Unloaded drift, polarity and weight calibration use the same budgeted hardware
+polling. Large parameter-bundle exports run before acquisition and after Stop or
+completion, rather than competing with serial reception. Small trial sidecars
+still record phase changes and marks during capture; the full JSON and compact
+SensorParams companion update automatically once it stops. Force Display also
+defers model rebuilding while calibration is active. Overrun/gap captures remain
+invalid and retain the previous qualified drift correction.
+
+`captest/force_display.py` handles snapshots, incremental shared-model integration and
+recordings; `captest/force_display_panel.py` handles the separate Qt display tab and plots.
+
+### Off-state leakage (tau_off)
+
+**Force capture traffic (test firmware 1.7.0).** Force Calibration automatically streams only the
+selected five channels when the firmware advertises `route_filter=1`, while still scanning all
+50 routes with the same ADC frame/reset sequence and requested lag. Measured Tc/Toff drive the
+calculation. The rate label shows scanned/streamed counts; raw recordings save both mappings and
+replay correctly. A one-sweep packet is 98 bytes instead of 638. Older firmware keeps full-stream
+capture; recurring gaps recommend **Flash test firmware**. Restart CapTest before flashing the
+new build, then remeasure unloaded drift and retry the workflow. Gap/CRC/overrun checks remain
+strict. This reduces transport load; the reported 1.6.0 hardware failures still need a 1.7.0 retest.
+
+**Force Calibration: t_off leakage [pC/s].** The editable default is **150 pC/s per channel**,
+saved per PZT package. Set it to **0** to disable it. Positive current means sensor charge loss while
+disconnected. The predictor subtracts `I_off * actual_Toff / capacitance` before the connected read
+map, using extracted Cs where available or an explicitly labelled loaded C_total approximation.
+This is an assumed constant-current model, separate from the measured tau_off test below.
+It is an alternative to tau_off/fixed-lambda compensation; zero it before applying those corrections.
+Changing it replays existing trials and clears the old unloaded correction and force fit: remeasure
+drift, refit and validate. Live force, residual plots, evidence replay, full manifests and compact
+SensorParams carry the same rate and capacitance basis. No initial d33 is exported as calibrated.
+
+Use **Measure tau_off — selected ADCs** in **Automatic** for all valid inputs on the checked ADCs,
+or **Measure tau_off — selected channels** in **Manual** for the checked inputs. First measure electrical
+parameters with **Vmid between samples**, or load a full force-input JSON. **Adaptive** is the default:
+start with 0.1–300 ms, then choose each longer wait from compensated median voltage decay, increasing
+by at most 2x. Stop at 40% decay, insufficient valid repeats/electrical coverage, or 10 s. Each repeat
+recharges the sensor first. The initial short waits remain randomized with interleaved controls;
+added wait stages also include short controls. Fixed short (0.1–30 ms) and extended (0.1–300 ms)
+sets remain available. Keep sensors unloaded and hands away. **Stop** cancels the batch
+and preserves completed measurements. A package-only measurement remains available in Force Calibration.
+The **tau_off results** tab shows each channel's time constant in ms, 95% interval or lower bound,
+acquisition/qualification/application status, failure reason and evidence filename. A channel without
+usable electrical inputs is explicitly reported as failed; missing tau_off never means zero leakage.
+`Acquired` and `rejected` can appear together: packets arrived, but the model did not pass its checks.
+Short waits may be too brief to identify slow decay; `not_identified` with “extend the wait range”
+means use Extended waits. A timeout or malformed reply stops the batch immediately, aborts an outstanding
+wait on timeout, and leaves a **Stopped** progress label with the attempted/requested channel count and
+the actual error. A stopped 10/50-channel batch is not still measuring at 20%. Partial/failed/cancelled
+acquisitions cannot qualify, be applied or export a usable tau, including when loading older files.
+
+**Longer preparation / median fit (11 November 2026):** **Extra preparation** defaults to **100 ms**
+before every repeat; try **500 ms** or **1000 ms** on one channel to check history dependence. It needs
+test firmware **1.6.0** (use **Flash test firmware**); **0 ms** keeps the legacy short sequence on 1.5.x.
+The extra charging runs sensor/Vmid cycles in short cancellable batches, followed by a recorded final
+preparation. Its automatic frame count now uses the measured C_total. Actual extra preparation time is
+saved separately from Toff. The starting voltage is the median of the final nine preparation readings;
+VD is also a median, both remeasured every condition. A change above 4 LSB between the first/last three
+medians excludes the condition as `PREP_NOT_SETTLED`. The fit uses **median readings/times/references per
+requested wait**, weighted by replicate count. Every raw repeat remains saved and used for noise,
+stability and model validation; RMS/variance diagnostics retain their mathematical definitions. The
+profile interval is approximate and conditional on that read model; 95% refers to parameter uncertainty,
+not the time for 95% decay. Extended waits are selected by default.
+
+**Compare linear and exponential decay across sensors (11 November 2026):** Extended mode adds only
+100 and 300 ms to the short waits; 1 s and 3 s are no longer mandatory conditions. Adaptive mode adds
+longer waits only where the preceding measurement shows insufficient decay. Its stop reason and largest
+measured wait appear in results/CSV; the JSON retains each decision and complete extended plan.
+Longer waits do not bypass model qualification or apply a correction automatically. Every attempted channel gets
+two diagnostic fits directly to median **compensated sensor voltages before reconnection**: exponential
+`V=A*exp(-Toff/tau_off)` and linear `V=a+b*Toff`. Both fit two parameters to the same valid points with
+the same replicate weights. The results table shows exponential tau even when qualification rejects the
+model, both RMS residuals in mV, the lower-RMS model (within 1% is "similar"), and the directly fitted
+linear **V/s** slope. When a sensor-capacitance estimate is available, also show Cs and derived sensor
+charge loss in **C/s**, `-Cs*b` (positive loss, negative charging). Cs is the extracted
+`C_net = C_total - C_board` from an unflagged, matching-method measured board baseline; its provenance
+is saved. Otherwise Cs and C/s stay blank, with no fallback to loaded C_total. C/s is a rate, not
+charge: for approximately constant capacitance, `dQ/dt=Cs*dV/dt`, and `deltaQ=Cs*deltaV`. This sensor
+capacitance estimate need not equal every parasitic remaining on the disconnected node. The selected
+row also shows pC/s when available. Click a row for both fitted curves and residual plots.
+Out-of-domain/invalid estimates are preserved in evidence and excluded from both fits equally.
+
+Automatic measures all valid channels on the checked ADCs; Manual uses checked channels. A per-channel
+comparison CSV (`tau_off_comparison_<UTC>_<id>.csv`) is saved in the force_calibration results folder after
+each batch, including a stopped batch's completed/partial records. Raw JSON and full input files retain
+the candidate parameters, residual vectors, points and qualification separately. Loading older full files
+can rebuild the comparison from their saved condition summaries/read map. Comparison candidates are not
+automatically used for force; rejected fits do not become usable runtime parameters, and compact exports
+retain only the qualified runtime model. No new firmware beyond 1.6.0 is needed for this comparison view.
+Older comparison blocks using the loaded-C_total proxy are rebuilt for display from the saved conditions
+and read map; a usable matching sensor-capacitance context is required for the new C/s value.
+
+The measurement (TestBoard_7953 firmware 1.5.0 or later; **1.6.0 for longer preparation**) charges each channel
+near VD, disconnects it for several measured times (`capoff`, no reads or recharge during the
+wait), then probes once with the same read sequence; every repeat re-prepares. Conditions are interleaved in a
+seeded random order with short-wait controls. `captest/offstate.py` fits `V_off(T) = V0 * exp(-T/tau_off)`
+through the electrical read map, so a read floor above 0 V is not mistaken for a leakage target, and
+qualifies it with held-out waits, residual structure, a free-target check, VD/control stability and a bounded
+interval. The result is `qualified`, `bounded_negligible` (only a lower bound), `not_identified` or `rejected`;
+a failed measurement keeps its raw evidence and any earlier qualified model. Nothing is applied by the
+measurement: **Apply tau_off** replays the trials with the per-visit `lam = exp(-Toff/tau_off)`, clears the
+unloaded correction and invalidates the gain and validation (it refuses while a fixed-lambda correction is
+applied). tau_off is a combined off-state time constant of the tested wiring, it needs no Coff and no Roff is
+reported. Scope is `parked` (the other channels do not scan during the wait). The electrical capalt fit applies
+an applied model to its measured off times (`Settings.off_states`), and marks a long-off-time fit without a
+model or bound `OFFSTATE_UNQUALIFIED`. Results are included on first full/compact export and update a
+loaded bundle automatically; loading restores candidates for review and explicit application.
+Firmware 1.5.1 fixes a three-cycle gap-count error seen in the first hardware run. The host recognizes
+only that exact legacy discrepancy, records `GAP_COUNTER_ADJUSTED`, and derives corrected timing from
+the frame timestamps without changing raw packets. Other timing discrepancies remain invalid. The corrected
+build needs hardware validation (see the Force Calibration plan, section 6.4).
 
 Electrical coverage and electrical quality are separate: a completed pass with
 `HIGH_RESIDUAL` is not force-ready. Above-VD signals are recorded as provisional
@@ -118,9 +296,14 @@ and freezes a newly estimated unloaded bias. Apply, rollback, window edits and c
 acceptance limits invalidate the previous gain/validation. Refit and validate afterwards.
 
 Before the weights, **Measure unloaded drift** records the same full scan with no added
-load. It discards 2 seconds of settling, fits constant per-channel residual bias, and checks
-it on a separate later window. A qualified correction is frozen and used before charge
-integration in both live and offline calculations. It never adapts during a weight hold.
+load. **Minimum unloaded time** defaults to 30 s: exclude the first 10 s, fit each
+channel's charge drift over 10-20 s and independently check 20-30 s. If any slope
+changes, both windows slide later, up to a 120 s timeout. Longer minimum times split
+the post-startup data equally between fit and check. Acceptance compares subhalves
+of both windows and the sum of absolute channel changes against a force-equivalent
+budget, so opposite signs cannot cancel. A qualified correction is frozen and used
+before charge integration in both live and offline calculations. It never adapts
+during a weight hold. Older saved residual-bias corrections remain replayable.
 **Clear unloaded correction** returns to each trial's own baseline bias and replays earlier
 trials. Changing the leakage predictor clears the separate unloaded correction. Raw
 recordings and correction provenance are retained; this is not a measurement of Roff.
@@ -147,8 +330,9 @@ before collecting weights. It searches recent windows for a stable nonzero raw-c
 fits and checks separate halves, then proceeds to the first weight prompt without stopping
 acquisition. The correction is `dQ_corrected = dQ_raw - drift_rate * actual_visit_interval`.
 It is frozen during the weight test. Subsequent Start trial runs recheck the same frozen
-rate after settling before arming placement; they never refit it automatically. The selected unloaded duration is the search window;
-settling may take longer, with a 120 s timeout (or window plus 2 s). Failed settling never
+rate after settling before arming placement; they never refit it automatically. The
+selected minimum time includes the 10 s startup exclusion and separate fit/check
+windows; default 30 s. Settling may take longer, with a 120 s timeout. Failed settling never
 falls back to fitting the startup transient. Reset trials to start a new combined run.
 The [7953 user guide](../docs/guides/TESTBOARD_7953_CAPTEST_USER_GUIDE.md#force-export-and-force-calibration-testboard_7953)
 describes the workflow and its physical limits.
@@ -158,6 +342,10 @@ Tests: `tests/test_sensor_groups.py`, `test_force_model.py`, `test_force_export.
 `test_force_hardening.py`, `test_force_zero.py`.
 
 ## Folders
+
+Measurement-specific analysis reports belong beside their recordings in the
+appropriate `Results/<board>/.../analysis/<run>/` folder. Project-wide reports
+belong in `docs/reports/`; do not create a separate root `output/` folder for them.
 
 ```text
 boards.json         the board registry (see below)

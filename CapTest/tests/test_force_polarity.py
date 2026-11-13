@@ -25,7 +25,7 @@ def mixed_samples(relative_signs=None):
     return models, samples, signs, force
 
 
-def quick_samples(pattern=(1, 1, -1, 1, 1), *, release=.72, force_scale=1., noise=0.):
+def quick_samples(pattern=(1, 1, -1, 1, 1), *, release=.72, force_scale=1., noise=0., off_current=0.):
     rng = np.random.default_rng(89)
     refs = [(2, k) for k in range(5)]
     models = {r: fm.RouteModel(r, 470e3, 100e-12, 1.25, .08, .01, .001) for r in refs}
@@ -38,11 +38,25 @@ def quick_samples(pattern=(1, 1, -1, 1, 1), *, release=.72, force_scale=1., nois
         v = np.full(len(t), .15)  # include ordinary RC startup/relaxation
         tc = np.full(len(t), 1.5e-6)
         for k in range(1, len(t)):
-            v[k] = (fm.predict(model, v[k-1], tc[k]) + .0003 + .00005 * ref[1]
+            before = v[k-1] - off_current * (.002 - tc[k]) / 80e-12
+            v[k] = (fm.predict(model, before, tc[k]) + .0003 + .00005 * ref[1]
                 + pattern[ref[1]] * .2 * 300e-12 * (force[k] - force[k-1]) / model.c_total
                 + rng.normal(0, noise))
-        samples[ref] = {"t": t, "tc": tc, "volts": v}
+        samples[ref] = {"t": t, "tc": tc, "volts": v, "toff": .002 - tc}
     return models, samples
+
+
+def test_polarity_listening_uses_actual_off_time_with_current_compensation():
+    models, samples = quick_samples(off_current=150e-12)
+    leaks = {ref: fm.LeakageModel(kind="constant_current", current_c_per_s=150e-12, capacitance_f=80e-12)
+             for ref in models}
+    report = force_polarity.detect_press(models, samples, leakage=leaks)
+    assert report["complete"] and report["status"] == "ready_for_review", report
+    assert [report["routes"]["2:%d" % k]["suggested_sign"] for k in range(5)] == [1, 1, -1, 1, 1]
+    models, samples = quick_samples(off_current=150e-12, release=1.5)
+    marks = fc.Marks((.3, .5), .6, .68, 1.5, 1.58)
+    marked = force_polarity.check_press(models, samples, marks, window_s=.1, guard_s=.02, leakage=leaks)
+    assert marked["status"] == "ready_for_review", marked
 
 
 @pytest.mark.parametrize("pattern", [(1, 1, -1, 1, 1), (1, 1, 1, 1, 1), (1, -1, 1, -1, 1), (-1, -1, 1, -1, -1)])

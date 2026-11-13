@@ -114,6 +114,9 @@ class Settings:
     gap_long_ns: int = 0                   # 0 = automatic, see long_gap_ns
     # Report C_net = C_total - the board baseline (a run with no sensors, see baseline.py).
     subtract_baseline: bool = False
+    # Qualified off-state (tau_off) models by "adc:ch" key (offstate.OffStateModel.to_json()),
+    # composed with the read map by the alternate fit. Set only by an explicit apply.
+    off_states: Dict[str, dict] = field(default_factory=dict)
     # Used by boards whose mux is switched by GPIO (TestBoard_ADC124).
     board_id: str = DEFAULT_BOARD_ID
     pre_samples: int = 8                   # frames taken before the connection (the V_D baseline)
@@ -179,10 +182,14 @@ class Settings:
         return max(8, min(cap, frames))
 
     def analysis(self) -> capfit.AnalysisSettings:
+        from .offstate import OffStateModel
+
         return capfit.AnalysisSettings(
             vref=self.vref, discard_k=self.discard_k, v_s0=self.v_s0,
             c_parasitic_pf=self.c_parasitic_pf, r_bias_tolerance=self.bias_tolerance,
-            fit_model=self.fit_model if self.fit_model in capfit.FIT_MODELS else capfit.FIT_TWO)
+            fit_model=self.fit_model if self.fit_model in capfit.FIT_MODELS else capfit.FIT_TWO,
+            off_states={tuple(int(x) for x in name.split(":")): OffStateModel.from_json(model)
+                        for name, model in self.off_states.items()})
 
     def to_json(self) -> str:
         data = asdict(self)
@@ -191,6 +198,8 @@ class Settings:
                 data.pop(name)
         if not self.subtract_baseline:
             data.pop("subtract_baseline")      # saved files keep their earlier layout unless it is used
+        if not self.off_states:
+            data.pop("off_states")
         return json.dumps(data, indent=2, sort_keys=True)
 
     @classmethod

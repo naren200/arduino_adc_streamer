@@ -20,12 +20,69 @@ def gain_true(models):
     return D33_TRUE * sum(m.c_total for m in models.values()) / len(models) / (COFF_PF * 1e-12)
 
 
+def test_channel_force_contributions_keep_signs_and_use_each_channels_relative_zero():
+    t = np.array([0., 1., 2.])
+    routes = {(2, 0): (t, np.array([0., 4., 10.]) * 1e-12),
+              (2, 1): (t + .1, np.array([0., -2., -6.]) * 1e-12)}
+    charge = fm.GroupCharge(np.array([]), np.array([]), np.array([]), np.array([]), routes)
+    traces = charge.channel_forces(-2e-12)
+    np.testing.assert_allclose(traces[(2, 0)][1], [0., -2., -5.])
+    np.testing.assert_allclose(traces[(2, 1)][1], [0., 1., 3.])
+    shifted = charge.channel_forces(-2e-12, origin_t=1.05)
+    np.testing.assert_allclose(shifted[(2, 0)][1], [2., 0., -3.])
+    np.testing.assert_allclose(shifted[(2, 1)][1], [0., 1., 3.])
+    for invalid in (0., float("nan")):
+        with pytest.raises(fm.ModelError):
+            charge.channel_forces(invalid)
+
+
 # ------------------------------------------------------------------- basics
 def test_code_to_volts_uses_span_over_4096():
     assert fm.code_to_volts(4095, 2.5) == pytest.approx(2.5 * 4095 / 4096)
     assert fm.code_to_volts(2048, 2.5) == pytest.approx(1.25)
     # Data already in volts must not be converted again: the function is explicit about codes.
     assert fm.code_to_volts(np.array([0, 4096]), 2.5)[1] == pytest.approx(2.5)
+
+
+@pytest.mark.parametrize("lag", [.0005, .0015, .004])
+def test_off_current_uses_actual_off_time_before_the_connected_map_and_preserves_force_steps(lag):
+    model = fm.RouteModel((2, 0), 1e6, 80e-12, 1.25, .08, .03, .002)
+    current, capacitance = 150e-12, 60e-12
+    leak = fm.LeakageModel(kind="constant_current", current_c_per_s=current,
+                           capacitance_f=capacitance, capacitance_source="independent test Cs")
+    toff = lag * np.tile([.8, 1, 1.2], 100)
+    tc = np.full(300, 1.4e-6)
+    dq = np.zeros(300); dq[100] = 2e-12; dq[200] = -2e-12
+    v = np.empty(300); v[0] = 1.2
+    # Independent charge loss -> floating voltage -> nonlinear connected map.
+    for k in range(1, 300):
+        before = v[k-1] - current * toff[k] / capacitance
+        d = 1.25 - before
+        v[k] = 1.25 - math.exp(-tc[k] / 80e-6) * ((1-.08-.03*d)*d+.002) + dq[k]/80e-12
+    samples = {(2, 0): {"t": np.cumsum(toff + tc), "volts": v, "tc": tc, "toff": toff}}
+    result = fm.accumulate({(2, 0): model}, samples, leakage={(2, 0): leak})
+    assert result.q_proxy[150] == pytest.approx(2e-12, abs=1e-22)
+    assert result.q_proxy[-1] == pytest.approx(0, abs=1e-22)
+    wrong = fm.accumulate({(2, 0): model}, samples)
+    assert abs(wrong.q_proxy[-1]) > 1e-12
+    restored = fm.leakage_from_json({"kind": "constant_current_set", "channels": {"2:0": leak.to_json()}}, [model.ref])
+    np.testing.assert_array_equal(fm.accumulate({model.ref: model}, samples, leakage=restored).q_proxy, result.q_proxy)
+    with pytest.raises(fm.ModelError, match="off time"):
+        fm.residuals(model, v, tc, leakage=leak)
+
+
+def test_off_current_zero_disables_and_mixed_models_are_rejected():
+    zero = fm.LeakageModel(kind="constant_current", current_c_per_s=0)
+    assert not zero.active and not zero.needs_toff
+    assert zero.apply(1.2, 1.25) == 1.2
+    with pytest.raises(fm.ModelError, match="alternatives"):
+        fm.LeakageModel(current_c_per_s=150e-12, capacitance_f=60e-12, tau_off_s=.3, v_leak=0)
+    with pytest.raises(fm.ModelError, match="alternatives"):
+        fm.LeakageModel.from_json({"current_c_per_s": 150e-12, "capacitance_f": 60e-12, "lam": .9})
+    with pytest.raises(fm.ModelError, match="capacitance"):
+        fm.LeakageModel(current_c_per_s=150e-12)
+    leak = fm.LeakageModel(kind="constant_current", current_c_per_s=-150e-12, capacitance_f=60e-12)
+    assert leak.apply(np.array([1.2]), 1.25, np.array([.001]))[0] == pytest.approx(1.2025)
 
 
 def test_route_model_validation_and_summary_recovery():

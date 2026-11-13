@@ -81,6 +81,12 @@ FLAG_HELP = {
     capfit.FRAME_DEPENDENT: "TestBoard_7953, one connection per burst: tau depends on the frame period, so tau / R_bias reads low (1.7 to 4 times on the sweeps of 2026-10-30) and V0 does not follow the charge-sharing model. V0, C_D/C_total, C_D, C sensor and C_PZT are left empty. Use Vmid between samples for a capacitance.",
     capfit.VINF_NOT_SETTLED: f"Vinf mode: the median of the last quarter of the held burst differs by more than {capfit.VINF_SETTLE_LSB:g} LSB from the quarter before it, so the sensor was still charging when the burst ended. The measured Vinf is not a settling level; use a sensor with less capacitance or a longer frame period, or check the connection.",
     capfit.VINF_ALT_NOT_SETTLED: f"Vinf mode: the median of the sensor samples in the last quarter of the alternating burst differs by more than {capfit.VINF_SETTLE_LSB:g} LSB from the quarter before it, so the sensor was still approaching its settling level. The alternating Vinf is not a settled baseline; the burst was sized from the fitted capacitance, so check that fit and the connection.",
+    capfit.OFFSTATE_UNQUALIFIED: "The sensor stayed disconnected for long between connections (the measured off time exceeds "
+        "1 ms) but there is neither a qualified tau_off nor an independent bound showing the leakage negligible. The "
+        "loss during the off time is absorbed into C_share and the offset q, so this fit is provisional and not "
+        "interchangeable with a short-off-time fit. Measure tau_off (Automatic: checked ADCs; Manual: checked channels; "
+        "firmware 1.5.1 recommended), review the tau_off results tab, apply it in Force Calibration, "
+        "and re-analyse.",
     capfit.UNSTABLE_TAU: f"Across usable repeated bursts of this channel, the sample standard deviation of tau / mean tau exceeds {capfit.UNSTABLE_TAU_FRACTION:.0%}. The channel changes between bursts (history, contact, connection); do not trust its mean until the cause is found.",
     capfit.MIXED_METHODS: "This channel has usable bursts from more than one method (for example Vmid between samples and one connection per burst). They measure different things, so only the preferred method (most bursts, then Vmid between samples) is averaged; the others are listed in the row's message and left out. Re-analyse from the CLI with all methods to get one row per method.",
     capfit.VMID_RESET_FAILED: f"Vmid between samples: the Vmid reading that closes a cycle was not within {capfit.ALT_RESET_TOLERANCE_V * 1000:g} mV of V_D (or not tagged Vmid), so the node did not return to V_D. The model assumes it does; the cycle pair that follows is left out of the fit. Check the Vmid frames setting and the node.",
@@ -216,9 +222,29 @@ def build_help_html(driver, columns, field_specs):
     if getattr(driver, "supports_force_calibration", False):
         parts.append('<h2><a name="force"></a>Force export and Force Calibration</h2>')
         parts.append(_entry(
-            "Force-input file", "Choose Array and PZT, measure the package, then add it to a "
-            "captest-force-inputs-1 file. Partial files are allowed and are updated by later "
-            "measurements; a re-measured package adds a revision. Failed channels are marked, "
+            "Force Display", "Use the latest measured inputs automatically, or load a full force-input JSON. Check "
+            "the electrical measurement date/source, choose Array/PZT, "
+            "then Start/Stop to view the package sum and B/L/C/R/T contributions on six synchronized plots. "
+            "The gain, polarity, scan and correction parameters are frozen for each recording. A fitted gain "
+            "awaiting validation is labelled provisional; without a current fit, the initial d33 from Force "
+            "Calibration is used and labelled initial. Each channel uses the common package gain. "
+            "A qualified unloaded correction includes its off-leakage predictor; without it, both empirical "
+            "drift and off-leakage compensation are off. Start sets relative zero without measuring drift. "
+            "Stop automatically saves raw cap/npz, a force CSV and parameter/quality JSON in the board's "
+            "force_display results folder. Save display also writes a graph PNG and optionally copies the bundle. "
+            "Keep companion files together; Open recording reproduces all six graphs offline. Follow live and "
+            "Visible history change only the view. Stream faults stop integration at the last intact prefix; "
+            "clipping/extrapolation warnings remain visible. The display does not modify calibration results."))
+        parts.append(_entry(
+            "Force-input file", "Automatic, Manual and package measurements are saved and selected automatically "
+            "in a force_inputs_*_latest.json file, with a compact SensorParams companion. Export can save another copy. "
+            "Load requires the full force_inputs JSON, not the compact SensorParams export for downstream apps. "
+            "A rejected load shows its reason in both force tabs and leaves any current source unchanged. "
+            "Load file explicitly overrides the source until a new electrical acquisition or Use latest measurements. "
+            "Both force tabs show actual acquisition time/range in UTC and revision, with channel times in the tooltip. "
+            "Legacy times are unverified. A new electrical model invalidates dependent drift/gain; measure those again. "
+            "A save failure disables force calculation; Use latest measurements retries the save. "
+            "Partial files are allowed; remeasuring replaces only acquired channels and adds a revision. Failed channels are marked, "
             "never replaced by zero. Complete coverage does not imply qualified electrical fits; "
             "HIGH_RESIDUAL blocks ordinary force readiness."))
         parts.append(_entry(
@@ -281,21 +307,36 @@ def build_help_html(driver, columns, field_specs):
             "must fit the configured drift budget. The budget uses Max. validation error, or Hold drift / "
             "step limit times the smallest planned mass force, over the hold duration, scaled by the "
             "initial sensitivity. This is a planning check, not known-force validation. "
-            "Settling may take up to 120 s (or the selected window plus 2 s). On success acquisition "
+            "Default minimum is 30 s: exclude 10 s startup, fit 10-20 s, check 20-30 s. "
+            "Both halves must be stable for every channel; opposite signs cannot cancel in the combined budget. "
+            "Unstable windows move later, up to 120 s. On success acquisition "
             "continues directly into the first weight trial. The correction subtracts charge drift rate "
             "times actual elapsed time; it is never refitted during placement, hold or removal. "
             "Raw training and weight samples share the same recording, with verified prefix/full hashes. "
             "Reset trials before beginning another continuous drift-to-weight run."))
         parts.append(_entry(
             "Measure unloaded drift", "Before the weight trials, keep the same wiring and plate with no added mass, "
-            "hands off, and measure the unloaded drift (default 10 seconds). The first 2 seconds settle; "
-            "the first remaining half fits a per-channel residual bias, and the last half checks it. "
-            "A changing signal, ADC headroom or capture problem rejects the measurement while retaining "
+            "hands off. The force graph shows separate B/L/C/R/T traces with a legend, using the initial package d33. "
+            "This also applies during the linear drift pretest and in completed/offline unloaded results. "
+            "Weight trials return to the group sum. Minimum unloaded time defaults to 30 seconds: "
+            "exclude 10 s startup, fit each channel's charge drift over 10-20 s, then independently check 20-30 s. "
+            "For longer minimum times, split the post-startup data equally into fit and check windows. "
+            "If any slope changes, slide both windows later and keep waiting up to 120 s. "
+            "Acceptance uses force-equivalent drift, including absolute channel changes so signs cannot cancel. "
+            "Timeout, ADC headroom or a capture problem rejects the measurement while retaining "
             "any previous correction. A qualified correction is subtracted before charge integration "
             "in both live plots and trial analysis, and stays frozen through loading and holding. "
             "It measures constant drift/bias, not voltage-dependent leakage or physical Roff. "
             "Clear unloaded correction replays trials using their own unloaded baseline. "
             "Changing the leakage predictor clears this correction and requires a new unloaded measurement."))
+        parts.append(_entry(
+            "Off-time charge loss", "t_off leakage defaults to an assumed 150 pC/s PER CHANNEL; "
+            "set it to 0 to disable. Positive current drains charge only during the actual disconnected time. "
+            "The predictor uses V_before = V_previous - I_off*Toff/C, then the connected read map. "
+            "C is extracted sensor Cs when available, otherwise a labelled loaded-C_total approximation. "
+            "This current and tau_off/fixed lambda are alternatives: zero the current before applying those "
+            "models, or roll them back before enabling current. Editing the rate replays trials, clears "
+            "unloaded drift and invalidates the force fit. Values are saved per package in full/compact exports."))
         parts.append(_entry(
             "Leakage and validation", "Evaluate leakage proposes a correction; Apply correction and "
             "Rollback replay the original recordings and re-estimate then freeze unloaded bias. "

@@ -103,7 +103,7 @@ bool setSpiClock(uint32_t hz) {
 
 // Whitespace tokenizer for the argument string (no allocation beyond String).
 struct Tokens {
-  String item[10];
+  String item[12];
   uint8_t count = 0;
 };
 
@@ -111,7 +111,7 @@ Tokens tokenize(const String &arguments) {
   Tokens tokens;
   int start = 0;
   const int length = arguments.length();
-  while (start < length && tokens.count < 10) {
+  while (start < length && tokens.count < 12) {
     while (start < length && arguments.charAt(start) == ' ') ++start;
     if (start >= length) break;
     int end = start;
@@ -165,6 +165,7 @@ void printHelp() {
   Serial.println(F("# capstatus, capvmid <adc> [n], capabort, spiclock <hz <= 20000000>"));
   Serial.println(F("# capburst <adc 1-4> <channel> <samples|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode 0|1>]]"));
   Serial.println(F("# capalt <adc 1-4> <channel> <frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<gap_long_ns>]]"));
+  Serial.println(F("# capoff <adc 1-4> <channel> <prep_frames> <wait_us <= 60000000> <probe_frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<prep_hold_us <= 10000000>]] (frame counts are whole cycles)"));
   Serial.println(F("# capcaps, capcfg begin <gap_ns> <fcd_ns> <lag_us> 1 | route <adc> <ch> | commit, capstart [max_sweeps], capstop, capstat (continuous capture)"));
   Serial.println(F("# Binary burst reply follows '#OK' as documented in TESTBOARD_7953_CAPTEST.md"));
 }
@@ -263,6 +264,106 @@ void sendPacket(const BurstRequest &request, const BurstResult &result) {
 }
 
 bool runBurst(Ads7953Adc &adc, const BurstRequest &request, const String &arguments);
+
+// capoff <adc> <channel> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run>
+//        <vmid_run> [<fcd_ns>]
+// Prepare near VD with capalt-style cycles, release, wait with the sensor disconnected (no
+// reads, no recharge), probe with the same cycles. One packet carries both phases; the text
+// line before the acknowledgement carries the split and the 64-bit gap in cycles.
+bool cancelWaitRequested() { return Serial.available() > 0; }
+
+bool handleOffState(const String &arguments) {
+  const Tokens tokens = tokenize(arguments);
+  if (tokens.count < 9 || tokens.count > 11) return false;
+  uint32_t adc_number = 0, channel = 0, prep = 0, wait_us = 0, probe = 0, park_us = 0;
+  uint32_t gap_ns = 0, sensor_run = 0, vmid_run = 0, fcd_ns = 25;
+  uint32_t prep_hold_us = 0;
+  if (!parseUnsigned(tokens.item[0], adc_number) || !parseUnsigned(tokens.item[1], channel) ||
+      !parseUnsigned(tokens.item[2], prep) || !parseUnsigned(tokens.item[3], wait_us) ||
+      !parseUnsigned(tokens.item[4], probe) || !parseUnsigned(tokens.item[5], park_us) ||
+      !parseUnsigned(tokens.item[6], gap_ns) || !parseUnsigned(tokens.item[7], sensor_run) ||
+      !parseUnsigned(tokens.item[8], vmid_run)) {
+    return false;
+  }
+  if (tokens.count >= 10 && !parseUnsigned(tokens.item[9], fcd_ns)) return false;
+  if (tokens.count == 11 && !parseUnsigned(tokens.item[10], prep_hold_us)) return false;
+  if (prep_hold_us > 10000000UL) return false;
+  if (sensor_run < 1 || sensor_run > kMaxRunFrames || vmid_run < 1 || vmid_run > kMaxRunFrames) {
+    return false;
+  }
+  const uint32_t cycle = sensor_run + vmid_run;
+  if (prep < 2 * cycle || probe < cycle || prep % cycle != 0 || probe % cycle != 0) return false;
+  if (prep + probe + 2u * kLeadFrames > kMaxFrames) return false;
+  if (wait_us > kMaxOffWaitUs || park_us > kMaxParkUs || gap_ns > kMaxGapNs ||
+      fcd_ns > kMaxFirstClockDelayNs) {
+    return false;
+  }
+  if (channel > 15 || !channelRouted(adc_number, channel)) return false;
+  Ads7953Adc *adc = adcFor(adc_number);
+  if (adc == nullptr) return false;
+
+  const uint32_t clock_hz = adc->spiController().clockHz();
+  const uint32_t period_ns = nominalFramePeriodNs(clock_hz, gap_ns);
+  if (period_ns < kMinFramePeriodNs) return false;
+  const uint32_t clock_period_ns = 1000000000UL / clock_hz;
+  if (period_ns < fcd_ns + 13u * clock_period_ns + kMinAcquisitionNs) return false;
+  // Each phase masks interrupts on its own; the wait does not.
+  const uint64_t prep_us = static_cast<uint64_t>(park_us) +
+                           static_cast<uint64_t>(prep + 12u) * period_ns / 1000u;
+  const uint64_t probe_us = static_cast<uint64_t>(probe + kProbeParkFrames + 12u) * period_ns / 1000u;
+  if (prep_us > kMaxCriticalUs || probe_us > kMaxCriticalUs) return false;
+
+  OffStateRequest request;
+  request.adc_number = static_cast<uint8_t>(adc_number);
+  request.channel = static_cast<uint8_t>(channel);
+  request.prep_frames = static_cast<uint16_t>(prep);
+  request.probe_frames = static_cast<uint16_t>(probe);
+  request.wait_us = wait_us;
+  request.park_us = park_us;
+  request.gap_ns = gap_ns;
+  request.first_clock_delay_ns = fcd_ns;
+  request.sensor_run = static_cast<uint8_t>(sensor_run);
+  request.vmid_run = static_cast<uint8_t>(vmid_run);
+  request.prep_hold_us = prep_hold_us;
+
+  OffStateResult result;
+  g_last_adc = request.adc_number;
+  const bool complete = g_engine.runOffState(*adc, request, result, cancelWaitRequested);
+  Serial.print(F("# capoff prep="));
+  Serial.print(prep);
+  Serial.print(F(" probe="));
+  Serial.print(probe);
+  Serial.print(F(" sensor_run="));
+  Serial.print(sensor_run);
+  Serial.print(F(" vmid_run="));
+  Serial.print(vmid_run);
+  Serial.print(F(" wait_us="));
+  Serial.print(wait_us);
+  Serial.print(F(" gap_hi="));
+  Serial.print(static_cast<uint32_t>(result.gap_cycles >> 32));
+  Serial.print(F(" gap_lo="));
+  Serial.print(static_cast<uint32_t>(result.gap_cycles & 0xFFFFFFFFu));
+  Serial.print(F(" probe_park="));
+  Serial.print(kProbeParkFrames);
+  Serial.print(F(" prep_hold_us="));
+  Serial.print(prep_hold_us);
+  Serial.print(F(" prep_hold_hi="));
+  Serial.print(static_cast<uint32_t>(result.prep_hold_cycles >> 32));
+  Serial.print(F(" prep_hold_lo="));
+  Serial.print(static_cast<uint32_t>(result.prep_hold_cycles & 0xFFFFFFFFu));
+  Serial.println(result.cancelled ? F(" cancelled=1") : F(""));
+  g_usb.writeAck(complete, arguments);
+  if (result.cancelled) return true;  // no packet: the host asked to stop
+  BurstRequest packet_request;
+  packet_request.adc_number = request.adc_number;
+  packet_request.channel = request.channel;
+  packet_request.n_samples = request.prep_frames;
+  packet_request.park_us = park_us;
+  packet_request.gap_ns = gap_ns;
+  packet_request.first_clock_delay_ns = fcd_ns;
+  sendPacket(packet_request, result.burst);
+  return true;  // ack already written
+}
 
 bool handleBurst(const String &arguments) {
   const Tokens tokens = tokenize(arguments);
@@ -395,7 +496,8 @@ void handleCapCaps() {
   Serial.print(F(" ring_sweeps="));
   Serial.print(kRingSweeps);
   Serial.print(F(" max_chunk_bytes="));
-  Serial.println(kMaxChunkBytes);
+  Serial.print(kMaxChunkBytes);
+  Serial.println(F(" route_filter=1"));
 }
 
 bool handleCapCfg(const String &arguments) {
@@ -437,6 +539,15 @@ bool handleCapCfg(const String &arguments) {
     g_scan_ready = false;
     return true;
   }
+  if (tokens.item[0] == "emit") {
+    uint32_t index = 0;
+    if (!g_scan_staged || tokens.count != 2 || !parseUnsigned(tokens.item[1], index) ||
+        index >= g_scan_staging.n_routes || g_scan_staging.n_emit >= kMaxScanRoutes ||
+        (g_scan_staging.n_emit && index <= g_scan_staging.emit[g_scan_staging.n_emit - 1])) return false;
+    g_scan_staging.emit[g_scan_staging.n_emit++] = static_cast<uint8_t>(index);
+    g_scan_ready = false;
+    return true;
+  }
   if (tokens.item[0] == "commit") {
     if (!g_scan_staged || tokens.count != 1 ||
         !ScanEngine::valid(g_scan_staging, g_spi1.clockHz())) {
@@ -447,6 +558,8 @@ bool handleCapCfg(const String &arguments) {
     const uint32_t frames = ScanEngine::framesPerSweep(g_scan_setup);
     Serial.print(F("# capcfg routes="));
     Serial.print(g_scan_setup.n_routes);
+    Serial.print(F(" record_routes="));
+    Serial.print(g_scan_setup.n_emit ? g_scan_setup.n_emit : g_scan_setup.n_routes);
     Serial.print(F(" blocks="));
     Serial.print(ScanEngine::blockCount(g_scan_setup));
     Serial.print(F(" frames_per_sweep="));
@@ -572,6 +685,8 @@ void handleLine(const String &raw_line) {
     if (!handleBurst(arguments)) g_usb.writeAck(false, arguments);
   } else if (command == "capalt") {
     if (!handleAlternate(arguments)) g_usb.writeAck(false, arguments);
+  } else if (command == "capoff") {
+    if (!handleOffState(arguments)) g_usb.writeAck(false, arguments);
   } else if (command == "capcaps") {
     handleCapCaps();
     g_usb.writeAck(true, arguments);

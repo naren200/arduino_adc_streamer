@@ -250,6 +250,8 @@ class MeasurementSession:
             else None if simulated else settings_dir() / ("%s_session.json" % settings.board_id))
         self.results: Dict[Channel, ChannelResult] = {}
         self.raw: List[RawBurst] = []
+        self.off_state_records = {}       # Automatic/Manual tau_off results, never auto-applied
+        self.off_state_evidence = {}
         self.latest: Optional[capfit.Measurement] = None
         # Callbacks (set by the CLI/GUI).
         self.on_log: Callable[[str], None] = lambda text: None

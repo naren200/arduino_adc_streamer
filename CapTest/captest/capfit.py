@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - exercised only without scipy
     _least_squares = None
 
 from . import protocol
+from . import offstate as _off
 
 # Quality flag names (strings keep the exported tables readable).
 LOW_AMPLITUDE = "LOW_AMPLITUDE"
@@ -64,6 +65,7 @@ MIXED_METHODS = "MIXED_METHODS"            # bursts taken by different methods: 
 VMID_RESET_FAILED = "VMID_RESET_FAILED"    # Vmid between samples: the node did not return to V_D after a cycle
 VINF_NOT_SETTLED = "VINF_NOT_SETTLED"      # Vinf mode: the held sensor was still moving at the end of the burst
 VINF_ALT_NOT_SETTLED = "VINF_ALT_NOT_SETTLED"  # Vinf mode: the sensor alternating with Vmid was still moving at the end
+OFFSTATE_UNQUALIFIED = "OFFSTATE_UNQUALIFIED"  # long off times but no qualified tau_off and no negligible bound
 UNSTABLE_TAU = "UNSTABLE_TAU"              # tau differs between the repeated bursts of one channel
 
 LOW_AMPLITUDE_LSB = 50.0
@@ -110,6 +112,9 @@ class AnalysisSettings:
     r_bias_tolerance: float = 0.01
     first_clock_delay_ns: Optional[float] = None   # None: use the value reported by the device
     fit_model: str = FIT_TWO                        # "1exp" or "2exp" (2exp falls back to 1exp when not needed)
+    # Qualified off-state models per channel (offstate.OffStateModel): composed with the read
+    # map in the alternate fit. Never filled automatically from a proposed model.
+    off_states: Dict[tuple, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -404,6 +409,9 @@ class Measurement:
     pre_t: np.ndarray = field(default_factory=lambda: np.zeros(0))   # pre-connect baseline samples (s, V)
     pre_v: np.ndarray = field(default_factory=lambda: np.zeros(0))
     connect_info: Dict[str, float] = field(default_factory=dict)      # board-specific timing facts
+    # Alternate method: how the disconnected time between cycles was treated (offstate model
+    # revision and status, measured Toff statistics, negligible-leakage bound). Empty = n/a.
+    off_state: Dict[str, object] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -479,7 +487,8 @@ def _header_checks(m: Measurement, burst: protocol.BurstData, settings: Analysis
         m.flags.append(NO_VMID)
 
 
-def _alternate_equilibrium(keep: float, curve: float, q: float, tc: np.ndarray, tau: float):
+def _alternate_equilibrium(keep: float, curve: float, q: float, tc: np.ndarray, tau: float,
+                           off_lam: float = 1.0, v_d: float = 0.0, target: float = 0.0):
     """Distances below V_D (d_short, d_long) at which the sensor settles after a short and after
     a long cycle, from iterating the fitted model d' = exp(-Tc / tau) * (keep d + curve d^2 + q)
     through the alternating sequence (Tc: mean of the shorter and of the longer half of the
@@ -491,9 +500,18 @@ def _alternate_equilibrium(keep: float, curve: float, q: float, tc: np.ndarray, 
     t_short, t_long = float(tc[tc <= middle].mean()), float(tc[tc > middle].mean())
     decay_short, decay_long = math.exp(-t_short / tau), math.exp(-t_long / tau)
     d_short = d_long = 0.0
+
+    def stored(d):
+        # The distance of the voltage left on the disconnected sensor (off-state factor applied).
+        if off_lam >= 1.0:
+            return d
+        return v_d - (target + ((v_d - d) - target) * off_lam)
+
     for _ in range(500):
-        d_short_new = decay_short * (keep * d_long + curve * d_long * d_long + q)
-        d_long_new = decay_long * (keep * d_short_new + curve * d_short_new * d_short_new + q)
+        d_in = stored(d_long)
+        d_short_new = decay_short * (keep * d_in + curve * d_in * d_in + q)
+        d_in = stored(d_short_new)
+        d_long_new = decay_long * (keep * d_in + curve * d_in * d_in + q)
         if not (abs(d_short_new) < 100.0 and abs(d_long_new) < 100.0):
             return float("nan"), float("nan")
         done = abs(d_short_new - d_short) + abs(d_long_new - d_long) < 1e-9
@@ -509,7 +527,8 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
                       settings: Optional[AnalysisSettings] = None,
                       since_last_ms: Optional[float] = None,
                       discharge_ms: float = 0.0,
-                      fixed_c_total_f: Optional[float] = None) -> Measurement:
+                      fixed_c_total_f: Optional[float] = None,
+                      off_state=None) -> Measurement:
     """Analysis of a capalt burst: S sensor frames, then V Vmid frames, repeated.
 
     Each Vmid frame resets the shared node to V_D, so per cycle the sensor's distance
@@ -525,7 +544,15 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     minimises the squared error. C_total = tau / R_bias; c_share reports C_share at V_D (not the
     node capacitance C_D).
     The sensor start voltage does not enter, but it must leave a range: a sensor that
-    starts within ALT_MIN_START_V of V_D (not rested) leaves tau undetermined."""
+    starts within ALT_MIN_START_V of V_D (not rested) leaves tau undetermined.
+
+    Off time: the sensor floats between a release and its next connection (the Vmid run, and
+    anything longer a caller inserted). With a qualified ``off_state`` model (or one in
+    ``settings.off_states``) the stored voltage is propagated through each measured Toff
+    before the read map is applied (the map's own E keeps only the connected time); the
+    model is linear in the same three coefficients. Without one, the off time is recorded
+    and a long Toff marks the fit OFFSTATE_UNQUALIFIED unless an independent bound shows the
+    neglected loss negligible. The result must not be treated as a short-Toff fit then."""
     settings = settings or AnalysisSettings()
     m = Measurement(burst.adc, burst.channel, float(r_bias))
     m.fit_model_requested = m.fit_model_used = FIT_ALT
@@ -556,6 +583,10 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     u = volts[last]
     t_u = t_all[last + protocol.LEAD_FRAMES]
     connected = t_all[starts + sensor_run + 1] - t_all[starts + 1]
+    # Disconnected time before cycle j: its connection minus the previous cycle's release.
+    toff = np.full(cycles, np.nan)
+    if cycles > 1:
+        toff[1:] = t_all[starts[1:] + 1] - t_all[starts[:-1] + sensor_run + 1]
     valid = tags[last] == burst.channel
     m.t, m.v = t_u[valid], u[valid]
     # The model starts every cycle from V_D, so the reading that closes a cycle (its last Vmid
@@ -575,7 +606,29 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
         m.flags.append(VMID_RESET_FAILED)
         m.connect_info["resets_failed"] = float((~reset_ok).sum())
     d = m.v_d - u
-    k = np.flatnonzero(valid[:-1] & valid[1:] & reset_ok[:-1] & (d[:-1] > ALT_MIN_DISTANCE_V))
+    off_state = off_state if off_state is not None else settings.off_states.get(tuple(m.ref))
+    toff_next = toff[1:]
+    finite_toff = toff_next[np.isfinite(toff_next)]
+    toff_max = float(finite_toff.max()) if len(finite_toff) else 0.0
+    m.off_state = {"toff_median_s": float(np.median(finite_toff)) if len(finite_toff) else None,
+                   "toff_max_s": toff_max if len(finite_toff) else None, "status": "short_toff",
+                   "revision": None, "tau_off_s": None, "kind": None, "bound": None}
+    m.connect_info["toff_max_us"] = toff_max * 1e6
+    if off_state is not None and off_state.corrects:
+        stored_d = m.v_d - off_state.propagate(u[:-1], np.nan_to_num(toff_next, nan=0.0))
+        m.off_state.update(status="applied", revision=off_state.revision,
+                           tau_off_s=off_state.tau_off_s, kind=off_state.kind)
+        off_lam = float(np.median(off_state.lam(finite_toff))) if len(finite_toff) else 1.0
+    else:
+        stored_d = d[:-1]
+        off_lam = 1.0
+        if off_state is not None:      # bound only: no correction, check the error budget below
+            m.off_state.update(status="bounded_negligible", revision=off_state.revision, kind=off_state.kind)
+        elif toff_max > _off.LONG_TOFF_S:
+            m.off_state["status"] = "unqualified"
+            m.flags.append(OFFSTATE_UNQUALIFIED)
+    k = np.flatnonzero(valid[:-1] & valid[1:] & reset_ok[:-1] & (d[:-1] > ALT_MIN_DISTANCE_V)
+                       & np.isfinite(stored_d))
     m.n_used = int(len(k))
     m.amplitude_lsb = float(d[0] / lsb)
     if d[0] < ALT_MIN_START_V:
@@ -587,7 +640,7 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     if tc.max() < ALT_MIN_CONTRAST * tc.min():
         m.flags.append(FIT_FAILED)       # one connected time: tau and c are not separable
         return m
-    d_now, d_next = d[k], d[k + 1]
+    d_now, d_next = stored_d[k], d[k + 1]
 
     def solve(tau):
         decay = np.exp(-tc / tau)
@@ -619,6 +672,14 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
         tau = float(np.exp(0.5 * (low + high)))
     _, (keep, curve, q) = solve(tau)
     c = 1.0 - float(keep)                # at V_D; c1 = -curve
+    if m.off_state["status"] == "bounded_negligible":
+        gain = float(keep) * math.exp(-float(tc.min()) / tau)
+        bound = _off.negligible_bound(off_state.tau_lower_bound_s, toff_max, float(np.max(u[valid])),
+                                      lsb, transitions=int(len(k)), gain=min(max(gain, 0.0), 0.999))
+        m.off_state["bound"] = bound
+        if not bound["negligible"]:
+            m.off_state["status"] = "unqualified"
+            m.flags.append(OFFSTATE_UNQUALIFIED)
 
     m.tau = m.tau_slow = tau
     m.c_total = tau / r_bias
@@ -628,9 +689,10 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     # sensor-side parasitics are measured (report step 5).
     m.c_share_ratio = c
     m.c_share = c * m.c_total
-    d_short, d_long = _alternate_equilibrium(keep, curve, q, tc, tau)
+    d_short, d_long = _alternate_equilibrium(keep, curve, q, tc, tau, off_lam, m.v_d,
+                                             off_state.target_v if off_lam < 1.0 else 0.0)
     m.vinf = float(m.v_d - d_short)      # where the sensor settles after a short cycle
-    predicted = m.v_d - np.exp(-connected[1:] / tau) * (keep * d[:-1] + curve * d[:-1] ** 2 + q)
+    predicted = m.v_d - np.exp(-connected[1:] / tau) * (keep * stored_d + curve * stored_d ** 2 + q)
     m.fitted = np.concatenate([[u[0]], predicted])[valid]
     # For the ln(d) view: d against the connected time only, and the model run from cycle 0
     # with the measured connected times (errors accumulate instead of restarting at each dot).
@@ -638,7 +700,10 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     free[0] = d[0]
     with np.errstate(all="ignore"):
         for j in range(1, len(d)):
-            free[j] = np.exp(-connected[j] / tau) * (keep * free[j - 1] + curve * free[j - 1] ** 2 + q)
+            before = free[j - 1]
+            if m.off_state["status"] == "applied" and np.isfinite(toff[j]):
+                before = m.v_d - off_state.propagate(m.v_d - before, toff[j])
+            free[j] = np.exp(-connected[j] / tau) * (keep * before + curve * before ** 2 + q)
     m.alt_connected_s = np.cumsum(connected)
     m.alt_d_v = np.where(valid & (d > 0), d, np.nan)
     m.alt_d_model_v = np.where(np.isfinite(free) & (free > 0) & (free < 100.0), free, np.nan)

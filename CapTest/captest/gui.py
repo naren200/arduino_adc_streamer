@@ -278,6 +278,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.columns: List[Tuple[str, str, str]] = []
         self.warnings: List[str] = []
         self.force_panel = None
+        self.force_display = None
         self._build_ui()
         self.populate_board()
         self.refresh_ports()
@@ -299,17 +300,22 @@ class MainWindow(QtWidgets.QMainWindow):
         split.addWidget(self.tabs)
 
         right = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        right.addWidget(self._build_plots())
+        self.electrical_plots = self._build_plots()
+        right.addWidget(self.electrical_plots)
         bottom = self.bottom_tabs = QtWidgets.QTabWidget()
         self.table = self._build_table()
         bottom.addTab(self._build_results_page(), "Results")
         bottom.addTab(self._build_bar_chart(), "Bar chart")
         bottom.addTab(self._build_ln_plot(), "ln(d)")
         bottom.addTab(self._build_vinf_page(), "Vinf")
+        from .offstate_panel import OffStatePanel
+        self.tau_results = OffStatePanel(self)
+        bottom.addTab(self.tau_results, "tau_off results")
         self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
         bottom.addTab(self.log_view, "Log")
+        bottom.currentChanged.connect(self._bottom_tab_changed)
         right.addWidget(bottom)
         right.setSizes([420, 480])
         # The right side is a stack: the burst plots and tables, or (Force Calibration tab) the
@@ -444,10 +450,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table_rows.clear()
         self.channel_boxes = {}
         self.auto_adc_checks = {}
+        self.tau_results.table.setRowCount(0)
+        self.tau_results.summary.setText("tau_off: not measured. Measurements are not applied automatically.")
         self.tabs.clear()
         self.tabs.addTab(self._build_auto_tab(), "Automatic")
         self.tabs.addTab(self._build_manual_tab(), "Manual")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
+        if self.force_display is not None:
+            self.force_display.shutdown()
+            self.right_stack.removeWidget(self.force_display.workspace)
+            self.force_display.workspace.deleteLater()
+            self.force_display.deleteLater()
+            self.force_display = None
         if self.force_panel is not None:
             self.force_panel.shutdown()
             self.right_stack.removeWidget(self.force_panel.workspace)
@@ -461,6 +475,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.force_panel = ForceCalibrationPanel(self)
             self.tabs.addTab(self.force_panel, "Force Calibration")
             self.right_stack.addWidget(self.force_panel.workspace)
+            from .force_display_panel import ForceDisplayPanel
+            self.force_display = ForceDisplayPanel(self)
+            self.tabs.addTab(self.force_display, "Force Display")
+            self.right_stack.addWidget(self.force_display.workspace)
         self.tabs.addTab(self._build_help_tab(), "Help")
         targets = driver.descriptor["vmid_read"]
         self.vmid_adc.clear()
@@ -477,10 +495,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clear_plots()
 
     def _tab_changed(self, _index: int) -> None:
-        """The Force Calibration tab takes the whole right-hand area for its workspace."""
-        panel = getattr(self, "force_panel", None)
-        if panel is not None and self.tabs.currentWidget() is panel:
+        """Force tabs use the right-hand area for their own plot workspace."""
+        panel = next((p for p in (getattr(self, "force_panel", None), getattr(self, "force_display", None))
+                      if p is not None and self.tabs.currentWidget() is p), None)
+        if panel is not None:
             self.right_stack.setCurrentWidget(panel.workspace)
+            panel.refresh_state()
             total = sum(self.main_split.sizes())
             if total > 0 and self.main_split.sizes()[0] > 0.4 * total:
                 self.main_split.setSizes([int(0.3 * total), total - int(0.3 * total)])
@@ -498,6 +518,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bar_total.clear()
         self.bar_ratio.clear()
         self.compare_label.setText("")
+
+    def _bottom_tab_changed(self, index) -> None:
+        # The tau_off page has its own voltage/residual plots. Give it the full
+        # right-hand workspace instead of leaving the unrelated burst plots above.
+        self.electrical_plots.setVisible(self.bottom_tabs.currentWidget() is not self.tau_results)
 
     def _build_auto_tab(self) -> QtWidgets.QWidget:
         driver = self.driver
@@ -543,6 +568,7 @@ class MainWindow(QtWidgets.QMainWindow):
         check_form.addRow("Channel (%s):" % driver.syntax, self.discharge_edit)
         check_form.addRow(self.discharge_button)
         layout.addWidget(check_box)
+        layout.addWidget(self.tau_results.build_controls(automatic=True))
         layout.addStretch(1)
         exports = QtWidgets.QGroupBox("Data")
         grid = QtWidgets.QGridLayout(exports)
@@ -626,6 +652,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "to the Vinf tab, not to the capacitance table.")
         self.vinf_button.clicked.connect(self.measure_vinf_selected)
         layout.addWidget(self.vinf_button)
+        layout.addWidget(self.tau_results.build_controls(automatic=False))
         hint = QtWidgets.QLabel(
             "Right-click a channel for 'Measure this channel now'. Tooltips show the time since it "
             "was last connected%s; * marks channels still fresh since power-up."
@@ -1126,7 +1153,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         if entry.id == self.entry.id:
             return True
-        if self.force_panel is not None and self.force_panel.is_busy():
+        if self.is_force_busy():
             self.append_log("Finish the force capture or saved-data analysis before changing the board.")
             return False
         if self.worker is not None and self.worker.isRunning():
@@ -1261,6 +1288,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return bool(fw is not None and fw.kind == "captest" and fw.board_id in ("", self.driver.id))
 
     def disconnect_device(self) -> None:
+        if self.force_display is not None and not self.force_display.stop_capture():
+            self.append_log("Wait for Force Display to finish saving before disconnecting.")
+            return
         if self.force_panel is not None:
             self.force_panel.stop_capture()          # nothing keeps streaming after a disconnect
         if self.worker is not None:
@@ -1275,10 +1305,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.firmware_label.setText("not connected")
         self.set_connected(False)
 
+    def is_force_busy(self):
+        return any(p is not None and p.is_busy() for p in (self.force_panel, self.force_display))
+
     def set_connected(self, connected: bool) -> None:
         captest = connected and self.firmware_is_ready()
         busy = self.worker is not None and self.worker.isRunning()
-        force_busy = self.force_panel is not None and self.force_panel.is_busy()
+        force_busy = self.is_force_busy()
         script_busy = self.script_worker is not None and self.script_worker.isRunning()
         self.connect_button.setText("Disconnect" if connected else "Connect")
         self.sim_check.setEnabled(not connected)
@@ -1290,6 +1323,7 @@ class MainWindow(QtWidgets.QMainWindow):
             button.setEnabled(captest and not busy and not force_busy)
         self.vinf_button.setEnabled(captest and not busy and not force_busy and self.driver.supports_vinf)
         self.stop_button.setEnabled(busy)
+        self.tau_results.refresh(captest and not busy and not force_busy and not script_busy)
         has_results = self.session is not None and bool(self.session.results)
         self.fit_combo.setEnabled(not busy)
         self.reanalyze_button.setEnabled(has_results and not busy)
@@ -1300,7 +1334,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.flash_test_button.setToolTip("Disabled in simulation mode." if simulated else "")
         self.restore_button.setToolTip("Disabled in simulation mode." if simulated else "")
         if self.force_panel is not None:
+            if captest and not busy and not force_busy:
+                self.force_panel.restore_latest_if_available()
             self.force_panel.refresh_state()
+        if self.force_display is not None:
+            self.force_display.refresh_state()
         self.update_reason(connected, captest, busy, script_busy)
 
     def update_reason(self, connected: bool, captest: bool, busy: bool, script_busy: bool) -> None:
@@ -1330,6 +1368,8 @@ class MainWindow(QtWidgets.QMainWindow):
             style = warn
         elif busy:
             text, style = "A measurement is running. Press Stop to end it.", ok
+        elif self.force_display is not None and self.force_display.is_busy():
+            text, style = "Force Display is recording or saving. Use Stop in the Force Display tab.", ok
         else:
             text, style = "Ready: use 'Run automatic' (Automatic tab) or 'Measure selected' (Manual tab).", ok
         self.reason_label.setText(text)
@@ -1342,7 +1382,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def start_job(self, job: Callable) -> bool:
         if self.session is None or (self.worker is not None and self.worker.isRunning()):
             return False
-        if self.force_panel is not None and self.force_panel.controller is not None and self.force_panel.controller.session is not None:
+        if self.is_force_busy():
             self.append_log("Finish or cancel the force trial before running another board measurement.")
             return False
         if not self.firmware_is_ready():
@@ -1350,6 +1390,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         self.collect_settings()
         self.session.settings = self.settings
+        self._electrical_raw_before = len(self.session.raw)
+        self._electrical_results_before = dict(self.session.results)
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setValue(0)
         self.warnings.clear()
         self.warning_label.setText("")
         worker = Worker(self.session, job, self)
@@ -1413,17 +1457,39 @@ class MainWindow(QtWidgets.QMainWindow):
             self.append_log("Stopping after the current burst; the board will be parked on Vmid.")
 
     def on_job_finished(self, value, error: str) -> None:
+        from .offstate_run import BatchResult
+        if self.force_panel is not None and self.session is not None:
+            # Only new acquisitions count: a VMID read, a repaint or offline
+            # reanalysis must not supersede an explicitly loaded force file.
+            acquired = {id(raw) for raw in self.session.raw[getattr(self, "_electrical_raw_before", len(self.session.raw)):]}
+            changed = {ref: result for ref, result in self.session.results.items()
+                       if (getattr(self, "_electrical_results_before", {}).get(ref) is not result
+                           and (result.failed or any(id(raw) in acquired for raw in result.raw_bursts)))}
+            self.force_panel.measurements_completed(changed)
+        self.tau_results.running = False
+        completion_message = None
         if error:
             self.append_log("ERROR: " + error)
+            if self.bottom_tabs.currentWidget() is self.tau_results:
+                self.tau_results.summary.setText("tau_off did not complete: " + error)
         elif isinstance(value, dict) and "points" in value:
             self.show_discharge_check(value)
         elif isinstance(value, dict) and "mean_code" in value:
             self.append_log(self.driver.vmid_text(value, self.settings.vref))
+        elif isinstance(value, BatchResult):
+            completion_message = value.status_text()
+            if value.state in ("stopped", "cancelled"):
+                self.progress_bar.setFormat(value.state.capitalize() + " (%p%)")
+            try:
+                self.tau_results.completed(value)
+            except Exception as exc:
+                self.append_log("tau_off evidence is saved, but updating the parameter bundle failed: %s" % exc)
+                self.tau_results.summary.setText("Results acquired; parameter update failed: %s" % exc)
         if self.worker is not None:
             self.worker.wait()
             self.worker.deleteLater()
         self.worker = None
-        self.progress_label.setText("idle" if not error else "error")
+        self.progress_label.setText(completion_message or ("idle" if not error else "error"))
         self.set_connected(self.session is not None)
         self.update_channel_status()
 
@@ -1888,6 +1954,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.set_connected(False)
 
     def closeEvent(self, event) -> None:
+        if self.force_display is not None and not self.force_display.shutdown():
+            event.ignore()
+            return
         if self.force_panel is not None:
             self.force_panel.shutdown()
         self.save_board_state()
