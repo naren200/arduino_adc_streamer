@@ -59,7 +59,7 @@ The **Scope Test** tab compares the MUX output on a scope with the ADC samples o
 
 - **ADC** and **Channel**.
 - **SPI clock**: 100 kHz to 20 MHz. The Settings value is restored after every scenario.
-- **Lag between samples**: 0 to 100 us, the extra time between frames. The frame period is 16 / SPI clock + lag, plus about 100 ns.
+- **Lag between samples**: 0 to 100 us, the extra time between frames. The frame period is 16 / SPI clock + lag, plus about 0.58 us (1380 ns measured at 20 MHz with a 0.2 us lag).
 - **Burst length**: in ms, or in samples of the measured input.
 - **V_inf time**: default 5 s.
 - **Park on Vmid before**: default 1000 us.
@@ -89,6 +89,7 @@ Under the scenarios the tab shows the frames, samples, duration and channel samp
 The metadata below the plots holds:
 
 - The scenario, ADC and channel, SPI clock and lag.
+- The bias resistor `R_bias` on that ADC's MUX output node, from the Settings `R_bias` table.
 - The channel sample rate, nominal and measured, and the frame period.
 - The test length in ms and the number of samples and frames.
 - `V_inf`, the actual hold time and the tail values.

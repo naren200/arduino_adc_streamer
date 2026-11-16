@@ -180,7 +180,7 @@ def build_help_html(driver, columns, field_specs):
                "a 3 s countdown before each scenario, to arm the scope (SINGLE); the Scope instructions box gives the probe "
                "point and the recommended timebase, vertical scale, trigger and memory depth per scenario. Plots: samples in "
                "volts with V_inf, and the difference between adjacent samples of the measured input; the metadata includes "
-               "the channel sample rate, test length, number of samples and the recommended scope settings. Every run is "
+               "the bias resistor R_bias (Settings table), the channel sample rate, test length, number of samples and the recommended scope settings. Every run is "
                "saved in Results/<board>/GUI_Scope_Tests/<date>/ (JSON and CSV, named with time, scenario, channel, SPI clock "
                "and lag); Save image writes the plots. Import scope CSV draws a Rigol CSV export over the samples, aligned in "
                "time automatically (scope time = ADC time + shift; the scope offset is reported, not used for the match); "

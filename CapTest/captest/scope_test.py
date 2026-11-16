@@ -38,7 +38,7 @@ MAX_LAG_US = 100.0                    # firmware gap_ns limit
 MAX_VINF_S = protocol.MAX_HOLD_US / 1e6
 MAX_PARK_US = 10_000
 MAX_CRITICAL_US = 20_000              # interrupts masked for the park and the burst
-FRAME_OVERHEAD_NS = 100               # software overhead per frame beyond 16 clocks + lag
+FRAME_OVERHEAD_NS = 580               # per-frame overhead beyond 16 clocks + lag (board: 1380 ns at 20 MHz, lag 0.2 us)
 DEFAULT_TAIL_FRAMES = 8
 COUNTDOWN_S = 3
 SUBFOLDER = "GUI_Scope_Tests"
@@ -275,6 +275,7 @@ class ScopeRun:
     vref: float
     firmware_version: str = ""
     paths: Dict[str, str] = field(default_factory=dict)
+    r_bias_ohm: Optional[float] = None   # bias resistor on the ADC's MUX output node (settings table)
 
     # -- derived arrays (burst frames only unless named tail)
     @property
@@ -393,6 +394,9 @@ class ScopeRun:
             "tail_v": [float(v) for v in self.tail_volts],
             "vmid_park_v": [float(v) for v in self._volts((b.vmid_words & 0x0FFF).astype(np.int64))],
             "vref_v": self.vref,
+            "r_bias_ohm": self.r_bias_ohm,
+            "r_bias_source": "CapTest settings R_bias table (ADC %d, channel %d)" % (
+                self.setup.adc, self.setup.channel) if self.r_bias_ohm else "not recorded",
             "flags": flags,
             "tag_errors": b.tag_errors,
             "firmware_version": self.firmware_version,
@@ -404,9 +408,10 @@ class ScopeRun:
     def summary(self) -> str:
         md = self.metadata()
         diffs = self.diffs_v
-        return ("%s  ADC%d:%d  SPI %g MHz  lag %g us  %d samples in %.3f ms  (%.1f kSa/s)  "
+        bias = ("  R_bias %g kOhm" % (self.r_bias_ohm / 1e3)) if self.r_bias_ohm else ""
+        return ("%s  ADC%d:%d%s  SPI %g MHz  lag %g us  %d samples in %.3f ms  (%.1f kSa/s)  "
                 "first %.4f V  last %.4f V  max |step| %.1f mV  V_inf %.4f V after %.3f s"
-                % (self.scenario.title, md["adc"], md["channel"], md["spi_clock_hz"] / 1e6, md["lag_us"],
+                % (self.scenario.title, md["adc"], md["channel"], bias, md["spi_clock_hz"] / 1e6, md["lag_us"],
                    md["num_samples"], md["test_length_ms"], md["channel_sample_rate_measured_hz"] / 1e3,
                    self.channel_volts[0] if len(self.channel_volts) else float("nan"),
                    self.channel_volts[-1] if len(self.channel_volts) else float("nan"),
@@ -422,7 +427,7 @@ def firmware_version_tuple(text: str) -> Tuple[int, ...]:
 
 
 def run_scenario(client, setup: ScopeTestSetup, mode: int, *, board_id: str, vref: float,
-                 restore_spi_hz: Optional[int] = None, should_stop: Callable[[], bool] = lambda: False,
+                 r_bias_ohm: Optional[float] = None, restore_spi_hz: Optional[int] = None, should_stop: Callable[[], bool] = lambda: False,
                  log: Callable[[str], None] = lambda text: None) -> ScopeRun:
     """Run one scenario on the board: SPI clock, capscope, and the SPI clock restored."""
     plan = plan_scenario(setup, mode)
@@ -449,7 +454,8 @@ def run_scenario(client, setup: ScopeTestSetup, mode: int, *, board_id: str, vre
                 client.set_spi_clock(int(restore_spi_hz))
             except Exception as exc:  # the scope result (or its error) matters more
                 log("Could not restore SPI clock %d Hz: %s" % (restore_spi_hz, exc))
-    run = ScopeRun(setup, plan, scope, packet, info, started, board_id, vref, status.version)
+    run = ScopeRun(setup, plan, scope, packet, info, started, board_id, vref, status.version,
+                   r_bias_ohm=r_bias_ohm)
     log(run.summary())
     return run
 
@@ -535,7 +541,8 @@ def load_run(path) -> ScopeRun:
     plan.notes = list(document.get("plan", {}).get("notes", plan.notes))
     run = ScopeRun(setup, plan, scope, bytes.fromhex(document["packet_hex"]), document["info_line"],
                    datetime.fromisoformat(md["date_time"]), md.get("board", "TestBoard_7953"),
-                   float(md.get("vref_v", 2.5)), md.get("firmware_version", ""))
+                   float(md.get("vref_v", 2.5)), md.get("firmware_version", ""),
+                   r_bias_ohm=md.get("r_bias_ohm"))
     stem = path.with_suffix("")
     run.paths = {"json": str(path), "csv": str(stem.with_suffix(".csv")), "folder": str(path.parent),
                  "stem": str(stem)}

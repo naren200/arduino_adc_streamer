@@ -172,7 +172,8 @@ output), timebase, trigger, vertical scale and offset, memory depth, and how to 
 - The samples in volts with their time, input tag and channel/Vmid marking.
 - The difference between adjacent samples of the measured input.
 - `V_inf` with the tail and the actual hold time.
-- Metadata: channel sample rate (nominal and measured), SPI clock, lag, ADC/channel, test length in
+- Metadata: channel sample rate (nominal and measured), SPI clock, lag, ADC/channel, the bias
+  resistor `R_bias` of that ADC (from the Settings table), test length in
   ms, number of samples and frames, date-time, recommended scope parameters, flags and tag errors,
   firmware version and boot id.
 

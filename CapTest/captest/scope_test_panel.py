@@ -92,7 +92,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
         tips = {
             self.spi_spin: "SPI clock for the test (100 kHz - 20 MHz). The Settings value is restored afterwards.",
             self.lag_spin: "Extra time between frames (firmware gap_ns, 0-100 us). Frame period = 16 / SPI clock "
-                           "+ lag (+ about 100 ns of software overhead).",
+                           "+ lag (+ about 0.58 us of overhead, measured).",
             self.length_spin: "Burst length in ms, or in samples of the measured input. Scenario 3 needs two "
                               "frames per channel sample.",
             self.vinf_spin: "After the burst the input stays selected with no frames for this time; the first "
@@ -394,10 +394,14 @@ class ScopeTestPanel(QtWidgets.QWidget):
         board_id = w.driver.id
         vref = float(w.settings.vref)
         restore = int(w.settings.spi_clock_hz)
+        try:
+            r_bias = float(w.settings.r_bias(setup.adc, setup.channel))
+        except (KeyError, ValueError, TypeError):
+            r_bias = None
 
         def job(session):
             run = st.run_scenario(session.client, setup, mode, board_id=board_id, vref=vref,
-                                  restore_spi_hz=restore, should_stop=session.should_stop,
+                                  r_bias_ohm=r_bias, restore_spi_hz=restore, should_stop=session.should_stop,
                                   log=session.on_log)
             st.save_run(run)
             return run

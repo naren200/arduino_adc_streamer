@@ -115,7 +115,8 @@ def test_recommendations_and_instructions():
 def test_run_save_and_reload(tmp_path):
     client, device = rig()
     setup = st.ScopeTestSetup(adc=2, channel=5, length=0.2, vinf_s=1.0, spi_hz=10_000_000, lag_us=0.5)
-    run = st.run_scenario(client, setup, 2, board_id="TestBoard_7953", vref=2.5, restore_spi_hz=20_000_000)
+    run = st.run_scenario(client, setup, 2, board_id="TestBoard_7953", vref=2.5, r_bias_ohm=470e3,
+                          restore_spi_hz=20_000_000)
     assert device.spi_clock_hz == 20_000_000                       # restored
     md = run.metadata()
     assert md["spi_clock_hz"] == 10_000_000 and md["lag_us"] == 0.5 and md["vmid_between_samples"]
@@ -134,6 +135,7 @@ def test_run_save_and_reload(tmp_path):
     assert len(rows) == 1 + run.n_burst_frames + setup.tail_frames
     again = st.load_run(paths["json"])
     assert np.allclose(again.volts, run.volts) and again.vinf_v == run.vinf_v and again.mode == 2
+    assert md["r_bias_ohm"] == 470e3 and again.r_bias_ohm == 470e3 and "R_bias 470 kOhm" in run.summary()
 
 
 # ---------------------------------------------------------------------------- scope CSV
@@ -206,6 +208,8 @@ def test_gui_scope_tab_runs_three_scenarios(tmp_path):
         assert win.sim_device.spi_clock_hz == win.settings.spi_clock_hz
         run = panel.current_run()
         assert run.mode == 2 and "V_inf" in panel.metadata_view.toPlainText()
+        assert run.r_bias_ohm == win.settings.r_bias(run.setup.adc, run.setup.channel)
+        assert "r_bias_ohm: " in panel.metadata_view.toPlainText()
 
         # Scope CSV import of a synthetic trace of the channel-held run (the first connection, so
         # the charge-up gives the alignment a shape), DHO form, then image and comparison.
