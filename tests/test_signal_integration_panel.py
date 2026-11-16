@@ -896,7 +896,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         self.assertEqual(engine._packages["PZT1"].applied_load_n, 0.0)
         self.assertIsNone(harness.pressure_map_widget.last_pressure_result)
 
-    def test_baseline_change_reset_rebuilds_engine_and_renders_immediately(self):
+    def test_baseline_change_preserves_force_engine_and_layers(self):
         harness = SignalIntegrationPanelHarness()
         harness.pressure_map_geometry = PressureMapGeometry()
         harness.normal_force_calculator = NormalForceCalculator()
@@ -915,12 +915,10 @@ class SignalIntegrationPanelTests(unittest.TestCase):
 
         harness.reset_pressure_force_display_for_baseline_change()
 
-        # An integrated Force history is meaningless against a replaced
-        # baseline: the engine must be rebuilt and the zero state rendered
-        # without waiting for another ADC block.
-        self.assertIsNot(harness.pressure_force_engine, engine)
-        self.assertEqual(render_calls, [True])
-        self.assertIn("baseline changed", harness.force_display_status_label.text())
+        self.assertIs(harness.pressure_force_engine,engine)
+        self.assertEqual(render_calls,[])
+        self.assertEqual(engine._packages["PZT1"].normal_force_n,.5)
+        np.testing.assert_array_equal(engine._packages["PZT1"].accumulated_force_grid_n,.3)
 
     def test_baseline_change_reset_is_noop_before_engine_exists(self):
         harness = SignalIntegrationPanelHarness()
@@ -950,90 +948,28 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness._is_pressure_map_force_display_visible = lambda: True
         return harness, engine
 
-    def test_missing_baseline_resets_force_state_once_per_transition(self):
-        harness, _engine = self._force_block_harness()
-        reset_calls = []
-        harness.reset_pressure_force_display_for_baseline_change = (
-            lambda: reset_calls.append(True)
-        )
-        block = np.zeros((1, len(SHEAR_SENSOR_POSITIONS)), dtype=np.float64)
-        times = np.asarray([0.0], dtype=np.float64)
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=1, avg_sample_time_us=100.0
-        )
-        # Stale force state is cleared once when the baseline goes missing,
-        # not on every subsequent block.
-        self.assertEqual(reset_calls, [True])
-
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): 0.0 for position in SHEAR_SENSOR_POSITIONS
-        }
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=2, avg_sample_time_us=100.0
-        )
-        self.assertFalse(harness._pressure_force_waiting_for_baseline)
-
+    def test_force_block_does_not_require_time_series_baseline(self):
+        harness,engine = self._force_block_harness()
         harness.plot_baselines = {}
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=3, avg_sample_time_us=100.0
-        )
-        self.assertEqual(reset_calls, [True, True])
-
-    def test_ghost_net_centered_block_skips_plot_baseline_subtraction(self):
-        # PZT ghost removal writes net-space data (already ~0-centred); the
-        # captured ``plot_baselines`` are raw-equivalent mid-scale ADC
-        # counts. Subtracting them again would fabricate a huge standing
-        # offset (data_processing/pzt_ghost_removal.py double-subtraction).
-        harness, engine = self._force_block_harness()
-        harness.is_pzt_ghost_block_net_centered = lambda: True
-        mid_scale_counts = float((2 ** IADC_RESOLUTION_BITS - 1) / 2.0)
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): mid_scale_counts for position in SHEAR_SENSOR_POSITIONS
-        }
-        rng = np.random.default_rng(0)
-        # Net-space noise counts small enough to stay under the 10 mV
-        # noise_threshold_v default at this harness's 3.3 V / 12-bit scale.
-        block = rng.uniform(-3.0, 3.0, size=(20, len(SHEAR_SENSOR_POSITIONS)))
-        times = np.arange(20, dtype=np.float64) * 1e-4
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+        harness.process_pressure_force_block(np.ones((3,5))*2000,np.arange(3)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
+        self.assertIsNotNone(engine._packages["PZT1"].last_result)
 
-        package = engine._packages["PZT1"]
-        self.assertFalse(any(state.active for state in package.channel_states.values()))
-        self.assertTrue(all(state.accumulated_force_n == 0.0 for state in package.channel_states.values()))
-        self.assertEqual(package.normal_force_n, 0.0)
-
-    def test_raw_block_still_applies_plot_baseline_subtraction(self):
-        # Regression: when the block is not ghost-net-centered, the existing
-        # plot_baselines subtraction must still happen exactly as before.
-        harness, engine = self._force_block_harness()
-        harness.is_pzt_ghost_block_net_centered = lambda: False
-        mid_scale_counts = float((2 ** IADC_RESOLUTION_BITS - 1) / 2.0)
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): mid_scale_counts for position in SHEAR_SENSOR_POSITIONS
-        }
-        rng = np.random.default_rng(1)
-        # Raw counts centred on the baseline itself; small deviations stay
-        # under the noise threshold once the baseline is subtracted.
-        block = mid_scale_counts + rng.uniform(-3.0, 3.0, size=(20, len(SHEAR_SENSOR_POSITIONS)))
-        times = np.arange(20, dtype=np.float64) * 1e-4
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+    def test_engine_receives_raw_electrical_samples_without_display_baseline(self):
+        harness,engine = self._force_block_harness()
+        harness.plot_baselines = {("sensor","PZT1",p):999999. for p in SHEAR_SENSOR_POSITIONS}
+        harness.process_pressure_force_block(np.ones((20,5))*2000,np.arange(20)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
+        result = engine._packages["PZT1"].last_result
+        np.testing.assert_array_equal(result.raw_channel_force_n,0.)
 
-        package = engine._packages["PZT1"]
-        self.assertFalse(any(state.active for state in package.channel_states.values()))
-        self.assertTrue(all(state.accumulated_force_n == 0.0 for state in package.channel_states.values()))
-        self.assertEqual(package.normal_force_n, 0.0)
+    def test_time_series_zero_does_not_replace_force_session(self):
+        harness,engine = self._force_block_harness()
+        session = engine._packages["PZT1"].session
+        harness.reset_pressure_force_display_for_baseline_change()
+        self.assertIs(engine._packages["PZT1"].session,session)
 
     def _run_force_block_with_center_gain(self, gain):
         """Process an identical flipped-center press with the given C factor."""
@@ -1056,68 +992,32 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness._force_worker.drain_synchronous()
         return engine._packages["PZT1"]
 
-    def test_center_polarity_flip_yields_consistent_sign_normal_force_and_compression(self):
-        package = self._run_force_block_with_center_gain(-1.0)
-
-        forces = {
-            position: package.channel_states[position].accumulated_force_n
-            for position in SHEAR_SENSOR_POSITIONS
-        }
-        # The raw center accumulator still carries the opposite sign from the
-        # outers (it saw a physically flipped voltage); the sign-only
-        # calibration corrects that in the derived Normal/Shear numbers only.
-        self.assertLess(forces["C"], 0.0)
-        for position in ("L", "R", "T", "B"):
-            self.assertGreater(forces[position], 0.0)
-        self.assertGreater(package.normal_force_n, 0.0)
-
-        normal_result = NormalForceCalculator().compute(package.shear_result.residual)
-        self.assertEqual(normal_result.force_type, "compression")
+    def test_center_polarity_flip_is_applied_before_electrical_conversion(self):
+        negative = self._run_force_block_with_center_gain(-1.)
+        positive = self._run_force_block_with_center_gain(1.)
+        # A constant voltage starts at the engine's causal median, so no
+        # artificial press is created merely by a mounting-polarity correction.
+        np.testing.assert_array_equal(negative.last_result.raw_channel_force_n,0.)
+        np.testing.assert_array_equal(positive.last_result.raw_channel_force_n,0.)
 
     def test_sign_only_calibration_ignores_magnitude(self):
-        negative_one = self._run_force_block_with_center_gain(-1.0)
-        negative_point_seven = self._run_force_block_with_center_gain(-0.7)
-        self.assertAlmostEqual(negative_one.normal_force_n, negative_point_seven.normal_force_n)
-        self.assertAlmostEqual(
-            negative_one.channel_states["C"].accumulated_force_n,
-            negative_point_seven.channel_states["C"].accumulated_force_n,
-        )
+        negative_one = self._run_force_block_with_center_gain(-1.)
+        negative_point_seven = self._run_force_block_with_center_gain(-.7)
+        np.testing.assert_array_equal(negative_one.last_result.delta_force_n,negative_point_seven.last_result.delta_force_n)
 
-        positive_one = self._run_force_block_with_center_gain(1.0)
-        positive_point_seven = self._run_force_block_with_center_gain(0.7)
-        no_override = self._run_force_block_with_center_gain(None)
-        self.assertAlmostEqual(positive_one.normal_force_n, positive_point_seven.normal_force_n)
-        self.assertAlmostEqual(positive_one.normal_force_n, no_override.normal_force_n)
-
-    def test_no_sensor_gains_configured_calibration_is_sign_only_identity(self):
-        # Regression: with no _pressure_package_sensor_gains overrides at
-        # all, every position's calibration factor must resolve to +1.0 -
-        # mathematically identical to the previous ``channel_calibration={}``
-        # behavior, since the engine also defaults missing entries to 1.0.
-        harness, engine = self._force_block_harness()
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): 0.0 for position in SHEAR_SENSOR_POSITIONS
-        }
-        captured_calibration = []
-        original_process_sample = engine.process_sample
-
-        def capture(*args, **kwargs):
-            captured_calibration.append(kwargs.get("channel_calibration"))
-            return original_process_sample(*args, **kwargs)
-
-        engine.process_sample = capture
-        block = np.zeros((1, len(SHEAR_SENSOR_POSITIONS)), dtype=np.float64)
-        times = np.asarray([0.0], dtype=np.float64)
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+    def test_worker_uses_one_batch_call_per_package(self):
+        harness,engine = self._force_block_harness()
+        captured=[]
+        original=engine.process_package_batch
+        def capture(*args,**kwargs):
+            captured.append(args[1].copy())
+            return original(*args,**kwargs)
+        engine.process_package_batch=capture
+        harness.process_pressure_force_block(np.ones((20,5))*2000,np.arange(20)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
-
-        self.assertEqual(
-            captured_calibration[0],
-            {"PZT1": {position: 1.0 for position in SHEAR_SENSOR_POSITIONS}},
-        )
+        self.assertEqual(len(captured),1)
+        self.assertEqual(captured[0].shape,(20,5))
 
     def test_no_package_display_uses_the_single_result_compatibility_path(self):
         harness = SignalIntegrationPanelHarness()

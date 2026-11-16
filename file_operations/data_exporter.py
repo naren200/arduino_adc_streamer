@@ -819,6 +819,20 @@ class DataExporterMixin:
                 ),
             }
 
+            if hasattr(self,"_pzt_force_settings"):
+                metadata["pzt_force_engine"] = {
+                    "engine_version": "1.0.0", "board_backend_version": "v1", "algorithm_version": "1",
+                    "settings": self._pzt_force_settings(),
+                    "measurement_events":list(getattr(self,"_force_measurement_events",[])),
+                    "resolved_sessions": (
+                        self.pressure_force_engine.recording_provenance()
+                        if getattr(self, "pressure_force_engine", None) is not None
+                        else {}
+                    ),
+                    "input_conditioning": {"archive_median_window_samples":int(getattr(self,"pzt_blip_filter_window_samples",3)),
+                                           "live_force_source":"raw_before_display_conditioning"},
+                    "testboard_timing": "aggregate_only; calibrated replay unavailable without route timing",
+                }
             archive_ghost_metadata = {}
             if isinstance(archive_metadata_block, dict):
                 candidate = archive_metadata_block.get("pzt_ghost_removal")

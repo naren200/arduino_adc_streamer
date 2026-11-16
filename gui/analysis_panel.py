@@ -301,6 +301,13 @@ class AnalysisPanelMixin:
 
         pzt_force_group = QGroupBox("PZT Force Settings")
         pzt_force_layout = QGridLayout(pzt_force_group)
+        self.analysis_shear_reference_combo = QComboBox()
+        self.analysis_shear_reference_combo.addItem("Zero baseline","zero_reference")
+        self.analysis_shear_reference_combo.addItem("Center sensor","center_reference")
+        self.analysis_shear_reference_combo.currentIndexChanged.connect(self.on_analysis_settings_changed)
+        pzt_force_layout.addWidget(QLabel("Shear reference:"),9,0)
+        pzt_force_layout.addWidget(self.analysis_shear_reference_combo,9,1,1,3)
+
         pzt_force_layout.addWidget(QLabel("Center Cpzt:"), 0, 0)
         self.analysis_pzt_center_capacitance_spin = QDoubleSpinBox()
         self.analysis_pzt_center_capacitance_spin.setRange(1e-9, 1e12)
@@ -625,6 +632,9 @@ class AnalysisPanelMixin:
             self.analysis_normal_check.setChecked(bool(overlays.get("normal", False)))
             self.analysis_integration_check.setChecked(bool(overlays.get("integration", False)))
             pzt_force = state.get("pzt_force", {})
+            if hasattr(self,"analysis_shear_reference_combo"):
+                self.analysis_shear_reference_combo.setCurrentIndex(max(0,self.analysis_shear_reference_combo.findData(pzt_force.get("shear_reference","zero_reference"))))
+
             self.analysis_pzt_force_check.setChecked(bool(pzt_force.get("enabled", False)))
             legacy_capacitance = pzt_force.get("capacitance_value", PZT_FORCE_DEFAULT_SETTINGS["capacitance_value"])
             self.analysis_pzt_center_capacitance_spin.setValue(float(pzt_force.get("center_capacitance_value", legacy_capacitance)))
@@ -888,6 +898,11 @@ class AnalysisPanelMixin:
             "integration": bool(self.analysis_integration_check.isChecked()),
         }
         self.analysis_state["pzt_force"] = {
+            **self.analysis_state.get("pzt_force",{}),
+            "shear_reference": self.analysis_shear_reference_combo.currentData() if hasattr(self,"analysis_shear_reference_combo") else "zero_reference",
+            "board_backend_version": "v1",
+            "algorithm_version": "1",
+
             "enabled": bool(self.analysis_pzt_force_check.isChecked()),
             "center_capacitance_value": float(self.analysis_pzt_center_capacitance_spin.value()),
             "outer_capacitance_value": float(self.analysis_pzt_outer_capacitance_spin.value()),

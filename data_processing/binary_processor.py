@@ -205,6 +205,7 @@ class BinaryProcessorMixin:
                     self._device_timeline = DeviceTimeline()
                 sweep_timestamps_sec = self._device_timeline.extend(sweep_timestamps_us)
 
+                force_source_samples = block_samples_array.copy()
                 ghost_calibration_was_pending = bool(
                     hasattr(self, 'is_pzt_ghost_calibration_pending')
                     and self.is_pzt_ghost_calibration_pending()
@@ -241,7 +242,7 @@ class BinaryProcessorMixin:
                 if hasattr(self, 'process_pressure_force_block'):
                     try:
                         self.process_pressure_force_block(
-                            block_samples_array,
+                            force_source_samples,
                             sweep_timestamps_sec,
                             first_sweep_id=int(self.sweep_count) - int(sweeps_in_block),
                             avg_sample_time_us=float(avg_sample_time_us),

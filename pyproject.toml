@@ -3,8 +3,9 @@ name = "arduino-adc-streamer"
 version = "0.1.0"
 description = "ADC Streamer GUI for Arduino/Teensy acquisition, plotting, force sensing, and heatmap visualization"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
+  "pzt-force-engine",
   "PyQt6>=6.4.0",
   "pyserial>=3.5",
   "pyqtgraph>=0.13.0",
@@ -28,6 +29,9 @@ build-backend = "hatchling.build"
 [tool.uv]
 package = false
 
+[tool.uv.sources]
+pzt-force-engine = { path = "pzt-force-engine", editable = true }
+
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "pzt-force-engine/tests"]
 pythonpath = ["."]

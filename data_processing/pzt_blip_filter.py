@@ -28,6 +28,7 @@ class PztBlipFilterMixin:
 
     def begin_pzt_blip_filter_capture(self) -> None:
         """Drop carried-over history so a new capture never blends across the boundary."""
+        self._pzt_engine_median = None
         self._pzt_blip_filter_history = None
         self._pzt_blip_filter_history_len = 0
 
@@ -62,41 +63,13 @@ class PztBlipFilterMixin:
 
     def _pzt_blip_filtered_columns(self, raw_columns: np.ndarray) -> np.ndarray:
         """Median-of-3 filter every column of ``raw_columns`` (rows = samples)."""
-        column_count = raw_columns.shape[1]
-        history = self._pzt_blip_filter_history
-        history_len = self._pzt_blip_filter_history_len
-        if history is None or history.shape[1] != column_count:
-            history = np.zeros((2, column_count), dtype=np.float32)
-            history_len = 0
-
-        prefix = history[2 - history_len:] if history_len else history[:0]
-        extended = np.concatenate([prefix, raw_columns], axis=0)
-
-        if extended.shape[0] >= 3:
-            a, b, c = extended[:-2], extended[1:-1], extended[2:]
-            # Sum-minus-max-minus-min selects the middle-ranked value without
-            # a sort, matching np.median's exact-middle-element output for 3
-            # samples.
-            median = (
-                a + b + c
-                - np.maximum(np.maximum(a, b), c)
-                - np.minimum(np.minimum(a, b), c)
-            )
-            filtered = raw_columns.copy()
-            offset = 2 - history_len
-            filtered[offset:] = median
-        else:
-            # Not enough samples (across this block + carried history) for a
-            # single full window yet; pass raw values through unfiltered.
-            filtered = raw_columns.copy()
-
-        tail = extended[-2:]
-        if tail.shape[0] < 2:
-            padded = np.zeros((2, column_count), dtype=np.float32)
-            padded[2 - tail.shape[0]:] = tail
-            self._pzt_blip_filter_history = padded
-        else:
-            self._pzt_blip_filter_history = tail.copy()
-        self._pzt_blip_filter_history_len = min(2, extended.shape[0])
-
-        return filtered
+        from pzt_force_engine.conditioning.median import CausalMedianN
+        window = int(getattr(self,"pzt_blip_filter_window_samples",3))
+        stage = getattr(self,"_pzt_engine_median",None)
+        if stage is None or stage.n_columns != raw_columns.shape[1] or stage.window_samples != window:
+            stage = CausalMedianN(window,n_columns=raw_columns.shape[1])
+            self._pzt_engine_median = stage
+        result = stage.process(raw_columns)
+        self._pzt_blip_filter_history_len = min(window-1,len(stage._history))
+        self._pzt_blip_filter_history = stage._history.copy()
+        return result.astype(raw_columns.dtype,copy=False)

@@ -2,10 +2,13 @@
 
 Created: 2026-11-10. Revised: 2026-11-13.
 
-Status: Proposed; planning only. This revision replaces
+Status: Software implementation in progress, with production TestBoard timing
+and hardware acceptance pending as of 2026-11-16. See the
+[implementation report](../../reports/PZT_FORCE_ENGINE_IMPLEMENTATION_2026-11-16.md)
+for completed surfaces, validation and remaining work. This revision replaces
 `plan-pressure-map-force-settings-and-captest-calculation.md` and expands its
 scope from Pressure Map settings to the complete PZT calculation architecture.
-No application, engine, calibration, or firmware implementation is included.
+The plan below retains the full intended acceptance scope.
 
 ## 1. Objective and scope
 

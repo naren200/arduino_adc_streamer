@@ -19,6 +19,7 @@ Dependencies:
 from __future__ import annotations
 
 import math
+import json
 import time
 from pathlib import Path
 from typing import Hashable, Mapping
@@ -26,8 +27,11 @@ from typing import Hashable, Mapping
 import numpy as np
 from config.boards.capture import adc_resolution_bits
 import pyqtgraph as pg
-from PyQt6.QtCore import QByteArray, QSettings, Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import QByteArray, QFileSystemWatcher, QSettings, Qt, QTimer, pyqtSlot
 from PyQt6.QtWidgets import (
+    QTableWidget,
+    QTableWidgetItem,
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDockWidget,
@@ -1133,7 +1137,133 @@ class PressureMapPanelMixin:
         self.force_display_max_n_spin.valueChanged.connect(self.on_force_display_settings_changed)
         self.force_arrow_gain_spin.valueChanged.connect(self.on_force_display_settings_changed)
         self.force_arrow_threshold_spin.valueChanged.connect(self.on_force_display_settings_changed)
-        return group
+        # Keep calculation, policy and presentation in consecutive groups.
+        algorithm = QGroupBox("Force Algorithm")
+        algorithm_layout = QGridLayout(algorithm)
+        visualization = QGroupBox("Force Visualization")
+        visualization_layout = QGridLayout(visualization)
+        for index in reversed(range(layout.count())):
+            row,col,rows,cols = layout.getItemPosition(index)
+            if row in (3,5,6) or row in (4,7):
+                item = layout.takeAt(index)
+                target = algorithm_layout if row in (3,5,6) else visualization_layout
+                if item.widget() is not None:
+                    target.addWidget(item.widget(),row,col,rows,cols)
+                else:
+                    target.addItem(item,row,col,rows,cols)
+        layout.removeWidget(self.force_display_reset_btn)
+        algorithm_layout.addWidget(self.force_display_reset_btn,2,3,1,2)
+        self.force_shear_reference_combo = QComboBox()
+        self.force_shear_reference_combo.addItem("Zero baseline","zero_reference")
+        self.force_shear_reference_combo.addItem("Center sensor","center_reference")
+        self.force_shear_reference_combo.currentIndexChanged.connect(self.on_pzt_force_settings_changed)
+        algorithm_layout.addWidget(QLabel("Shear reference:"),0,0)
+        algorithm_layout.addWidget(self.force_shear_reference_combo,0,1,1,2)
+        from pzt_force_engine.profiles import PZT_FORCE_DEFAULT_SETTINGS as engine_defaults
+        for col,role in enumerate(("normal","shear")):
+            spin = QDoubleSpinBox()
+            spin.setRange(0.,1e6)
+            spin.setDecimals(6)
+            spin.setSuffix(" N/observation")
+            spin.setValue(engine_defaults[f"{role}_force_noise_threshold_n"])
+            spin.valueChanged.connect(self.on_pzt_force_settings_changed)
+            setattr(self,f"force_{role}_noise_spin",spin)
+            algorithm_layout.addWidget(QLabel(f"{role.title()} event noise:"),1,col*3)
+            algorithm_layout.addWidget(spin,1,col*3+1,1,2)
+        self.force_board_status_label = QLabel("PCB1.7 v1; shared algorithm v1")
+        layout.addWidget(self.force_board_status_label,8,0,1,6)
+        self.force_sensor_params_path = QLineEdit()
+        self.force_sensor_params_path.setReadOnly(True)
+        load_button = QPushButton("Load SensorParams…")
+        load_button.clicked.connect(self._load_force_sensor_params)
+        reload_button = QPushButton("Reload")
+        reload_button.clicked.connect(lambda: self._load_force_sensor_params(path=self.force_sensor_params_path.text()))
+        layout.addWidget(self.force_sensor_params_path,9,0,1,4)
+        layout.addWidget(load_button,9,4)
+        layout.addWidget(reload_button,9,5)
+        self.force_sensor_params_table = QTableWidget(0,13)
+        self.force_sensor_params_table.setHorizontalHeaderLabels(["Package/position","ADC/input","Rb [ohm]","Ctotal [F]","VD [V]","c0","c1 [1/V]","qv [V]","d33 [C/N]","Polarity","Voltage domain","Corrections","Status"])
+        self.force_sensor_params_table.setMinimumHeight(180)
+        self.force_sensor_params_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.force_sensor_params_table,10,0,1,6)
+        self._force_pcb_controls = [layout.itemAt(i).widget() for i in range(layout.count()) if layout.getItemPosition(i)[0] <= 2 and layout.itemAt(i).widget() is not None]
+        self._force_import_controls = [self.force_sensor_params_path,load_button,reload_button,self.force_sensor_params_table]
+        container = QGroupBox()
+        container.setFlat(True)
+        stacked = QVBoxLayout(container)
+        for section in (group,algorithm,visualization):
+            stacked.addWidget(section)
+        return container
+
+    def _load_force_sensor_params(self,_checked=False,*,path=None):
+        if path is None:
+            path,_ = QFileDialog.getOpenFileName(self,"Load SensorParams","","JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            from pzt_force_engine.boards.testboard_7953.v1.sensor_params import load_sensor_params
+            candidate = load_sensor_params(path)
+            settings = self._pzt_force_settings()
+            settings.update(sensor_params_snapshot=candidate.snapshot_json,sensor_params_path=str(path),
+                            sensor_params_source_changed=False)
+            self._build_pzt_force_engine(settings)  # complete validation before replacement
+        except (ValueError,OSError,KeyError) as exc:
+            self._warn_pzt_force_settings_rejected(str(exc))
+            return
+        self._force_sensor_params_snapshot = candidate.snapshot_json
+        self._force_sensor_params_hash = candidate.sha256
+        self._force_sensor_params_source_changed = False
+        self.force_sensor_params_path.setText(str(path))
+        self._show_force_sensor_params(candidate)
+        self._watch_force_sensor_params(path)
+        self._rebuild_pressure_force_engine()
+
+    def _watch_force_sensor_params(self, path):
+        watcher = getattr(self, "_force_sensor_params_watcher", None)
+        if watcher is None:
+            watcher = QFileSystemWatcher()
+            watcher.fileChanged.connect(self._on_force_sensor_params_source_changed)
+            watcher.directoryChanged.connect(self._on_force_sensor_params_source_changed)
+            self._force_sensor_params_watcher = watcher
+        paths = watcher.files() + watcher.directories()
+        if paths:
+            watcher.removePaths(paths)
+        source = Path(path).resolve()
+        if source.parent.exists():
+            watcher.addPath(str(source.parent))
+        if source.exists():
+            watcher.addPath(str(source))
+
+    def _on_force_sensor_params_source_changed(self, _path):
+        snapshot = getattr(self, "_force_sensor_params_snapshot", None)
+        if not snapshot:
+            return
+        from pzt_force_engine.boards.testboard_7953.v1.sensor_params import parse_sensor_params
+        source = self.force_sensor_params_path.text()
+        accepted = parse_sensor_params(json.loads(snapshot), source_path=source)
+        if accepted.source_changed() and not getattr(self, "_force_sensor_params_source_changed", False):
+            self._force_sensor_params_source_changed = True
+            self._rebuild_pressure_force_engine()
+            self.force_board_status_label.setText("SensorParams source changed or disappeared. Reload to enable live calibration.")
+        self._watch_force_sensor_params(source)
+
+    def _show_force_sensor_params(self,calibration):
+        rows = [(p,r) for p in calibration.packages for r in p.routes]
+        self._force_sensor_params_calibration = calibration
+        self._force_sensor_params_hash = calibration.sha256
+        self.force_sensor_params_table.setRowCount(len(rows))
+        for i,(p,r) in enumerate(rows):
+            m = r.model
+            values = (f"{p.package}/{r.position}",str(m.ref),m.r_bias,m.c_total,m.v_d,m.c0,m.c1,m.qv,p.gain_c_per_n,
+                      r.polarity,str(r.voltage_range),
+                      f"{r.leakage.kind}, bias={r.bias_v:g} V, rate={r.charge_rate_c_per_s:g} C/s",
+                      "; ".join(p.reasons) or "Calibrated; route timing required")
+            for j,value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(f"{value}\nElectrical fit d range {m.d_min} to {m.d_max} V\nOff-time range {r.toff_range}\n{r.leakage.note}\n{r.leakage.capacitance_source}")
+                self.force_sensor_params_table.setItem(i,j,item)
+        self.force_board_status_label.setText(f"TestBoard_7953 v1; {calibration.sha256[:12]}; calibrated live output requires verified route timing")
+
 
     def _on_force_refresh_rate_changed(self, _value: int = 0) -> None:
         """Reset drop counters when refresh rate changes."""
@@ -1143,6 +1273,16 @@ class PressureMapPanelMixin:
 
     def _pzt_force_settings(self) -> dict[str, object]:
         return {
+            "shear_reference": getattr(self,"force_shear_reference_combo",None).currentData() if hasattr(self,"force_shear_reference_combo") else "zero_reference",
+            "board_backend_version": "v1",
+            "algorithm_version": "1",
+            "normal_force_noise_threshold_n": self._spin_float("force_normal_noise_spin",0.005),
+            "shear_force_noise_threshold_n": self._spin_float("force_shear_noise_spin",0.005),
+            "sensor_params_snapshot": getattr(self,"_force_sensor_params_snapshot",None),
+            "sensor_params_sha256": getattr(self,"_force_sensor_params_hash",None),
+            "sensor_params_source_changed": getattr(self,"_force_sensor_params_source_changed",False),
+            "sensor_params_path": self._line_edit_text("force_sensor_params_path"),
+
             "center_capacitance_value": self._spin_float("force_pzt_center_capacitance_spin", float(PZT_FORCE_DEFAULT_SETTINGS["center_capacitance_value"])),
             "outer_capacitance_value": self._spin_float("force_pzt_outer_capacitance_spin", float(PZT_FORCE_DEFAULT_SETTINGS["outer_capacitance_value"])),
             "capacitance_unit": self._combo_text("force_pzt_capacitance_unit_combo", str(PZT_FORCE_DEFAULT_SETTINGS["capacitance_unit"])),
@@ -1166,7 +1306,8 @@ class PressureMapPanelMixin:
 
     def _apply_pzt_force_settings_to_widgets(self, settings: Mapping[str, object]) -> None:
         """Force every PZT Force widget to reflect ``settings`` without re-triggering a rebuild."""
-        widget_names = (
+        widget_names = ("force_shear_reference_combo","force_normal_noise_spin","force_shear_noise_spin",
+
             "force_pzt_center_capacitance_spin", "force_pzt_outer_capacitance_spin",
             "force_pzt_capacitance_unit_combo", "force_pzt_rleak_spin", "force_pzt_d33_spin",
             "force_pzt_noise_spin", "force_pzt_off_mux_check", "force_pzt_off_mux_rleak_spin",
@@ -1180,6 +1321,7 @@ class PressureMapPanelMixin:
             if widget is not None and hasattr(widget, "blockSignals"):
                 widget.blockSignals(True)
         try:
+            self._restore_force_engine_settings(settings)
             self._set_spin_value("force_pzt_center_capacitance_spin", settings, "center_capacitance_value", float)
             self._set_spin_value("force_pzt_outer_capacitance_spin", settings, "outer_capacitance_value", float)
             self._set_combo_value("force_pzt_capacitance_unit_combo", settings, "capacitance_unit")
@@ -1203,6 +1345,30 @@ class PressureMapPanelMixin:
             for widget in widgets:
                 if widget is not None and hasattr(widget, "blockSignals"):
                     widget.blockSignals(False)
+
+    def _restore_force_engine_settings(self,settings):
+        combo = getattr(self,"force_shear_reference_combo",None)
+        if combo is not None:
+            index = combo.findData(settings.get("shear_reference","zero_reference"))
+            if index < 0:
+                raise ValueError("unsupported saved shear reference")
+            combo.setCurrentIndex(index)
+        for role in ("normal","shear"):
+            self._set_spin_value(f"force_{role}_noise_spin",settings,f"{role}_force_noise_threshold_n",float)
+        if hasattr(self,"shear_detector"):
+            self.shear_detector.shear_reference = settings.get("shear_reference","zero_reference")
+        snapshot = settings.get("sensor_params_snapshot")
+        if snapshot:
+            from pzt_force_engine.boards.testboard_7953.v1.sensor_params import parse_sensor_params
+            calibration = parse_sensor_params(json.loads(snapshot),source_path=settings.get("sensor_params_path"))
+            self._force_sensor_params_snapshot = calibration.snapshot_json
+            self.force_sensor_params_path.setText(settings.get("sensor_params_path") or "")
+            self._show_force_sensor_params(calibration)
+            self._force_sensor_params_source_changed = calibration.source_changed()
+            if settings.get("sensor_params_path"):
+                self._watch_force_sensor_params(settings["sensor_params_path"])
+            if calibration.source_changed():
+                self.force_board_status_label.setText("SensorParams source changed/missing; accepted snapshot retained. Reload before live use.")
 
     def _warn_pzt_force_settings_rejected(self, reason: str) -> None:
         """Surface a rejected PZT Force settings change loudly - never swallow it."""
@@ -1228,6 +1394,8 @@ class PressureMapPanelMixin:
 
     def on_pzt_force_settings_changed(self, _value: object | None = None) -> None:
         try:
+            if hasattr(self,"shear_detector"):
+                self.shear_detector.shear_reference = self._pzt_force_settings()["shear_reference"]
             for widget in self._pressure_map_display_widgets():
                 widget.configure_force_display_floor(
                     noise_equivalent_n=self._force_display_noise_floor_n()
@@ -1282,6 +1450,15 @@ class PressureMapPanelMixin:
     def _force_display_noise_floor_n(self) -> float:
         """Return the physical PZT threshold expressed only as a display floor."""
         settings = self._pzt_force_settings()
+        if getattr(self, "current_mcu", None) in ("TestBoard_7953", "PCB_TestBoard_7953"):
+            calibration = getattr(self, "_force_sensor_params_calibration", None)
+            estimates = []
+            if calibration is not None:
+                for package in calibration.packages:
+                    if package.gain_c_per_n is not None and not package.reasons:
+                        estimates.extend(route.model.c_total * float(settings["noise_threshold_v"])
+                                         / abs(package.gain_c_per_n) for route in package.routes)
+            return max(estimates, default=0.)
         unit_scale = {"pf": 1e-12, "nf": 1e-9, "f": 1.0}
         capacitance_f = max(
             float(settings["center_capacitance_value"]),
@@ -1295,6 +1472,11 @@ class PressureMapPanelMixin:
         return max(1e-12, float(settings["noise_threshold_v"]) * capacitance_f / d33_c_per_n)
 
     def _build_pzt_force_engine(self, settings: Mapping[str, object]) -> PressureForceDisplayEngine:
+        settings = dict(settings)
+        board = getattr(self,"current_mcu",None)
+        if board:
+            from pzt_force_engine.registry import resolve_backend
+            settings["board_id"] = resolve_backend(board,"v1").board_id
         engine = PressureForceDisplayEngine(
             geometry=self.pressure_map_geometry,
             settings=settings,
@@ -1302,6 +1484,11 @@ class PressureMapPanelMixin:
             shear_detector=self.shear_detector,
             pressure_map_array_generator=self.pressure_map_array_generator,
         )
+        is_testboard = settings.get("board_id") == "testboard_7953"
+        for control in getattr(self,"_force_pcb_controls",[]):
+            control.setVisible(not is_testboard)
+        for control in getattr(self,"_force_import_controls",[]):
+            control.setVisible(is_testboard)
         engine.self_test()
         return engine
 
@@ -1340,21 +1527,20 @@ class PressureMapPanelMixin:
         self._force_worker = None
 
     def reset_pressure_force_display(self) -> None:
-        self._rebuild_pressure_force_engine()
-        self._render_pressure_force_display()
-        if hasattr(self, "force_display_status_label"):
-            self.force_display_status_label.setText("Force Display reset")
+        if not hasattr(self,"_force_measurement_events"):
+            self._force_measurement_events = []
+        self._force_measurement_events.append({"event":"zero","sweep":int(getattr(self,"sweep_count",0))})
+        worker = getattr(self,"_force_worker",None)
+        if worker is not None:
+            worker.send_zero()
+        elif getattr(self,"pressure_force_engine",None) is not None:
+            self.pressure_force_engine.zero()
+        if hasattr(self,"force_display_status_label"):
+            self.force_display_status_label.setText("Force measurement zeroed")
 
     def reset_pressure_force_display_for_baseline_change(self) -> None:
-        """A Force integral is only meaningful against the baseline it started on."""
-        if getattr(self, "pressure_force_engine", None) is None:
-            return
-        self._rebuild_pressure_force_engine()
-        self._render_pressure_force_display()
-        if hasattr(self, "force_display_status_label"):
-            self.force_display_status_label.setText(
-                "Force Display reset: Time Series baseline changed"
-            )
+        """Time Series baseline is independent of the engine's measurement reference."""
+        return
 
     def process_pressure_force_block(
         self,
@@ -1376,14 +1562,24 @@ class PressureMapPanelMixin:
             return
         if not self._is_pressure_map_force_display_visible():
             return
+        board = getattr(self,"current_mcu",None)
+        if board:
+            from pzt_force_engine.registry import resolve_backend
+            try:
+                resolved = resolve_backend(board,"v1")
+            except ValueError as exc:
+                if hasattr(self,"force_display_status_label"):
+                    self.force_display_status_label.setText(str(exc))
+                return
+            accepted = getattr(self,"pressure_force_engine",None)
+            if accepted is not None and accepted.settings.get("board_id","pcb17") != resolved.board_id:
+                self._rebuild_pressure_force_engine()
         block = np.asarray(block_samples_array, dtype=np.float64)
         times = np.asarray(sweep_timestamps_sec, dtype=np.float64).reshape(-1)
         if block.ndim != 2 or block.shape[0] != times.size:
             return
         complete_packages = self._resolve_force_complete_packages(block)
         if not complete_packages:
-            return
-        if self._force_block_baseline_missing(complete_packages):
             return
         self._force_block_accumulate_and_dispatch(
             block, times, first_sweep_id, avg_sample_time_us, complete_packages
@@ -1476,12 +1672,11 @@ class PressureMapPanelMixin:
         accumulator = self._force_sweep_accumulator
         if not accumulator:
             self._force_accumulator_first_sweep_id = first_sweep_id
-        for row in range(block.shape[0]):
-            accumulator.append((block[row], float(times[row])))
+        accumulator.extend(zip(block.copy(),times.copy()))
 
         refresh_hz = self._force_refresh_rate_hz()
         now = time.monotonic()
-        gate_open = (now - self._force_last_dispatch_time) >= 1.0 / refresh_hz
+        gate_open = len(accumulator) >= 4096 or (now - self._force_last_dispatch_time) >= min(0.02,1.0 / refresh_hz)
         if not gate_open:
             return
         self._force_last_dispatch_time = now
@@ -1543,11 +1738,12 @@ class PressureMapPanelMixin:
             dropped_sweeps_before=0,
             grid_positions=self._get_force_display_grid_positions(),
             channel_calibration=channel_calibration,
+            voltage_span_v=float(self.get_vref_voltage()),
         )
         missed_jerk = max(0, self._jerk_updates_since_dispatch - 1)
         self._jerk_updates_since_dispatch = 0
         dropped = self._force_worker.enqueue_batch(batch)
-        self._force_drop_count += dropped + missed_jerk
+        self._force_drop_count += dropped
 
     def _force_update_drop_window(self, now: float) -> None:
         """Update the per-second drop rate counter every 1.0 s."""
@@ -1572,6 +1768,11 @@ class PressureMapPanelMixin:
         return self._spin_float("force_refresh_rate_spin", 20.0)
 
     def _on_force_result_ready(self, result: ForceRenderResult) -> None:
+        worker = getattr(self,"_force_worker",None)
+        if worker is not None and result.generation != worker.generation:
+            return
+        if result.quality_reasons and hasattr(self,"force_display_status_label"):
+            self.force_display_status_label.setText("; ".join(result.quality_reasons))
         """Receive a completed force render result from the background worker."""
         self._force_last_result = result
         if not self._is_pressure_map_force_display_visible():
@@ -2738,6 +2939,8 @@ class PressureMapPanelMixin:
                 "show_rs2",
             )
         changed |= self._set_spin_value("shear_noise_threshold_spin", processing, "noise_threshold", float)
+        if hasattr(self,"force_shear_reference_combo"):
+            self._restore_force_engine_settings(pzt_force)
         legacy_capacitance = pzt_force.get("capacitance_value")
         center_capacitance = pzt_force.get("center_capacitance_value", legacy_capacitance)
         outer_capacitance = pzt_force.get("outer_capacitance_value", legacy_capacitance)
@@ -4287,13 +4490,11 @@ class PressureMapPanelMixin:
                 "SciPy unavailable",
             )
 
-        settings = self._build_signal_integration_hpf_settings(cutoff_hz)
         try:
-            filtered = self._signal_integration_filter_engine.filter_signal(
-                settings,
-                voltage_samples,
-                sample_rate_hz,
-            )
+            from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
+            profile = SignalIntegrator(channel_count=1, hpf_cutoff_hz=cutoff_hz,
+                                       integration_window_samples=1, sample_rate_hz=sample_rate_hz)
+            filtered = profile.process({0: voltage_samples})[0]
             self._signal_integration_filter_warning = ""
             return np.asarray(filtered, dtype=np.float64)
         except Exception as exc:
@@ -4302,23 +4503,11 @@ class PressureMapPanelMixin:
                 str(exc),
             )
 
-    def _integrate_signal_integration_voltage_samples(self, voltage_samples: np.ndarray) -> np.ndarray:
-        samples = np.asarray(voltage_samples, dtype=np.float64).reshape(-1)
-        if samples.size == 0:
-            return samples
-
-        window_samples = max(
-            SIGNAL_INTEGRATION_WINDOW_MIN_SAMPLES,
-            int(getattr(self, "signal_integration_window_samples", DEFAULT_INTEGRATION_WINDOW_SAMPLES)),
-        )
-        if window_samples <= SIGNAL_INTEGRATION_WINDOW_MIN_SAMPLES:
-            return samples.copy()
-
-        cumulative_sum = np.cumsum(samples, dtype=np.float64)
-        integrated = cumulative_sum.copy()
-        if samples.size > window_samples:
-            integrated[window_samples:] = cumulative_sum[window_samples:] - cumulative_sum[:-window_samples]
-        return integrated
+    def _integrate_signal_integration_voltage_samples(self, voltage_samples):
+        from pzt_force_engine.integration.force import TrailingWindowSum
+        samples = np.asarray(voltage_samples,dtype=np.float64).reshape(-1)
+        window = max(1,int(getattr(self,"signal_integration_window_samples",DEFAULT_INTEGRATION_WINDOW_SAMPLES)))
+        return TrailingWindowSum(window).push(samples)[0] if len(samples) else samples
 
     def _build_signal_integration_hpf_settings(self, cutoff_hz: float) -> dict:
         return {
@@ -4348,7 +4537,8 @@ class PressureMapPanelMixin:
         reason: str,
     ) -> np.ndarray:
         self._record_signal_integration_filter_warning(reason)
-        return voltage_samples - float(np.mean(voltage_samples))
+        from pzt_force_engine.conditioning.baseline import center_on_mean
+        return center_on_mean(voltage_samples)
 
     def _record_signal_integration_filter_warning(self, reason: str) -> None:
         message = f"Signal Integration HPF fallback: {reason}; subtracting visible-window mean"

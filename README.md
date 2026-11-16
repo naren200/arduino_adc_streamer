@@ -16,6 +16,10 @@ Desktop GUI and firmware workspace for streaming ADC data from MG24 and Teensy b
 
 ## Quick Start
 
+PZT calculations use the local [shared force engine](pzt-force-engine/README.md).
+The engine and current application require Python 3.10 or newer. The standard
+dependency installation includes the editable engine package and Numba.
+
 1. Flash one of the supported sketches from [Arduino_Sketches/README.md](Arduino_Sketches/README.md).
 2. Install dependencies.
 
@@ -48,6 +52,8 @@ Desktop GUI and firmware workspace for streaming ADC data from MG24 and Teensy b
 ## Repository Layout
 
 ### Application
+
+- `pzt-force-engine/` contains the shared, versioned PZT numerical package
 
 - `adc_gui.py`: main PyQt application entry point
 - `constants/`: shared defaults, numeric limits, and UI/runtime tuning values
