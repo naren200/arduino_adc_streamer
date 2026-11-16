@@ -51,6 +51,56 @@ Buttons: **Export CSV / JSON**, **Save raw bursts** (the exact device packets), 
 
 **Discharge check**: connects the channel once, measures it again after growing waits and plots `V0` versus wait (waits per board: 7953 10/30/100/300 ms, ADC124 10/30/100/300/1000 ms). A plateau means the sensor returned to a fixed start voltage after that wait; "NO plateau" means `V0` still changes after the longest wait and the `V_s0 = 0` assumption cannot be met by waiting (see the ADC124 guide for what was measured).
 
+## Scope Test (TestBoard_7953)
+
+The **Scope Test** tab compares the MUX output on a scope with the ADC samples of one input. It needs CapTest firmware 1.8.0 (`capscope`); with an older firmware the tab says so, and **Flash test firmware** loads the new one.
+
+**Settings:**
+
+- **ADC** and **Channel**.
+- **SPI clock**: 100 kHz to 20 MHz. The Settings value is restored after every scenario.
+- **Lag between samples**: 0 to 100 us, the extra time between frames. The frame period is 16 / SPI clock + lag, plus about 100 ns.
+- **Burst length**: in ms, or in samples of the measured input.
+- **V_inf time**: default 5 s.
+- **Park on Vmid before**: default 1000 us.
+- **V_inf tail frames**: default 8.
+
+Under the scenarios the tab shows the frames, samples, duration and channel sample rate each scenario will use. It says when a request was cut to a firmware limit: 2048 frames, or 20 ms with interrupts masked. At 20 MHz the lag must be at least 0.2 us.
+
+**Scenarios.** Every burst starts parked on Vmid (input 15). Tick any of them:
+
+1. **Vmid only**: only input 15 is commanded.
+2. **Channel held**: the channel is commanded every frame, with no switch back to Vmid.
+3. **Channel with Vmid between samples**: channel, Vmid, channel, and so on. Two frames per channel sample.
+
+**`V_inf`.** After each burst the input stays selected with no frames for the V_inf time (input 15 in scenario 1). The first frame after the hold reads `V_inf`. The tail frames after it show how the restarted frames move the level. In scenarios 2 and 3 this is the level the held channel settles to, not the alternating baseline of the Vinf mode.
+
+**Running a test.**
+
+1. Follow **Scope instructions**. It lists the probe point (MXO / OPA365 output, optional CS probe) and, per scenario, the recommended timebase, vertical scale and offset, and trigger. It also gives the horizontal position, memory depth, how to read `V_inf` on the scope and how to export CSV.
+2. Arm the scope with SINGLE and press **Start**. Each scenario begins after a 3 s countdown, which is the time to re-arm the scope for the next one.
+3. **Stop** ends a countdown, or cancels the hold of a running scenario. The board then parks on Vmid.
+
+**Results.** The **Run** box selects a scenario of this session, or one opened with **Open saved run...**. Two plots show it:
+
+- The samples in volts against the time from the first burst frame. The measured input is yellow, the other input (Vmid) grey, and `V_inf` a dashed red line.
+- The difference between adjacent samples of the measured input.
+
+The metadata below the plots holds:
+
+- The scenario, ADC and channel, SPI clock and lag.
+- The channel sample rate, nominal and measured, and the frame period.
+- The test length in ms and the number of samples and frames.
+- `V_inf`, the actual hold time and the tail values.
+- The Vmid park readings, flags and tag errors.
+- The firmware and boot id, the date and time, and the recommended scope parameters.
+
+**Save image...** writes the plots and their title line as a PNG.
+
+**Scope CSV.** **Import scope CSV...** loads a Rigol export and draws it over the shown run. The DHO800 form (`t0 = ..., tInc = ...` header) loads, as do the older `X,CH1,Start,Increment` form and plain time/value columns. The trace is aligned in time automatically: the shift is chosen that best matches the measured input's samples, with the scope's own offset ignored. **Time shift** (scope time = ADC time + shift) and **offset** (subtracted from the trace) can then be set by hand, and **Auto align** repeats the search. The line under the plots gives the median scope-minus-ADC difference and its spread. **Save comparison CSV** writes the ADC samples next to the interpolated scope values. Alignment rests on the shape of the samples, so it fails or is ambiguous on a flat trace (scenario 1, or a sensor that is already charged). Set the shift by hand in that case.
+
+**Files.** Each scenario is saved automatically in `CapTest/Results/<board id>/GUI_Scope_Tests/<YYYY-MM-DD>/` as `<date>_<time>_<scenario>_A<adc>CH<ch>_spi<kHz>kHz_lag<us>us.json` and `.csv`. The scenario part is `vmid-only`, `channel-held` or `vmid-switch`, and the decimal point in the lag is written `p`, for example `lag0p2us`. The JSON holds the metadata, the samples, the differences and the raw packet, so **Open saved run...** can show it again. The CSV has one row per frame, then the tail rows, the first marked `V_inf`.
+
 ## Settings
 
 The Settings tab shows the settings of the selected board (descriptor `settings_fields`); hovering shows what each does. Common ones: samples per burst (auto: 6 tau of a guessed 100 pF), park time, SPI clock (board range), bursts per channel, discharge time, discard first K, VREF, sensor start `V_s0`, parasitic C, `R_bias` tolerance and table (editable per channel), fit model. 7953 only: frame gap, first-clock delay. ADC124 only: pre-connect frames, ADC hold instant, mux turn-on delay, frame-stamp latency, V_D baseline samples, one burst per address. **Save / Load settings** use a JSON file (`--settings`, `--save-settings` on the CLI).
@@ -83,5 +133,6 @@ Every board has an emulated device that speaks the real protocol (bytes in and o
 | Where | What |
 | --- | --- |
 | `CapTest/Results/<board id>/` | default output (CSV, JSON, raw bursts); raw files are tagged with the board id |
+| `CapTest/Results/<board id>/GUI_Scope_Tests/<date>/` | Scope Test runs (JSON, CSV, saved images and comparison CSVs) |
 | `CapTest/settings/<board id>.json`, `last_board.json` | saved settings per board, last used board |
 | `CapTest/boards.json`, `CapTest/boards/<id>.json` | registry and board descriptors (committed) |

@@ -59,6 +59,7 @@ class BoardDriver:
     entry = None
     #: Vinf mode (measured settling voltage of a held sensor, next to the calculated one)
     supports_vinf = False
+    supports_scope_test = False      # Scope Test tab (capscope, CapTest firmware 1.8.0)
     #: Force data export and the Force Calibration tab (needs continuous capture and a
     #: sensor-library layout of PZT packages). Only drivers that implement both set it.
     supports_force_calibration = False

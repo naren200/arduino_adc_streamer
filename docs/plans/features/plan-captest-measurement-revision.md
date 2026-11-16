@@ -3,7 +3,7 @@
 Status: PARTLY IMPLEMENTED, direction changed for TestBoard_7953 (see section 0).
 Date: 2026-10-30, revised 2026-11-03; status table updated 2026-11-04;
 off-state characterization extension added 2026-11-10 (software implemented the same day,
-simulator-verified only, see section 0.1).
+simulator-verified only, see section 0.1); Scope Test tab added 2026-11-16 (section 0.2).
 Scope: `CapTest/`, `Arduino_Sketches/TestBoard_7953_CapTest/`, `Arduino_Sketches/TestBoard_ADC124_CapTest/`. Production firmware stays untouched.
 
 ## 0. Status on 2026-11-04
@@ -110,6 +110,109 @@ optional derived sensor C/s using extracted Cs (C_total minus a compatible unfla
 both residual RMS values and a lower-RMS indicator. Without usable Cs, leave C/s blank. Select
 a row for fitted/residual plots; retain results in per-batch CSV and raw/full JSON. These comparisons
 do not qualify/apply a new force model or export rejected candidates as runtime parameters.
+
+## 0.2 Extension - 16 November 2026: Scope Test tab (TestBoard_7953)
+
+**Purpose.** Bring the guided scope checks of `tools/scope_test_7953.py` into the CapTest GUI, so
+the MUX output can be compared with the ADC samples for one channel under three switching patterns,
+at a chosen SPI clock and frame lag, with the settled level `V_inf` measured on the same run.
+
+**Settings (tab "Scope Test", TestBoard_7953 only):**
+
+| Setting | Range / default | Meaning |
+| --- | --- | --- |
+| SPI clock | 100 kHz - 20 MHz, default the Settings value (20 MHz) | `spiclock` before the test; the Settings value is restored afterwards |
+| Lag | 0-100 us (firmware `gap_ns` limit), default 0.2 us | extra time between frames (`gap_ns`); frame period = 16 / SPI clock + lag |
+| ADC / channel | routed channels of the selected ADC | the input under test (scenarios 2 and 3) |
+| Burst length | in ms or in samples of the channel | converted to frame commands; scenario 3 needs two frames per channel sample |
+| V_inf time | 0-60 s, default 5 s | how long the input is held connected, with no frames, before `V_inf` is read |
+
+The effective frame count, burst duration and channel sample rate are shown before the start. A
+request beyond the firmware limits (2048 commands including the `V_inf` tail, 20 ms with interrupts
+masked) is reduced to the limit, and the panel says so.
+
+**Scenarios** (each starts parked on Vmid, input 15, as every CapTest burst does):
+
+1. **Vmid only:** every frame commands input 15. Shows the frame-locked disturbance with no sensor.
+2. **Channel held:** every frame commands the channel (no switching back to Vmid until the end).
+3. **Channel with Vmid between samples:** channel, Vmid, channel, ... (`capalt` pattern 1:1, no long gap).
+
+**`V_inf`.** After the burst the firmware keeps the mux on the input under test (input 15 in
+scenario 1) and stops clocking for the `V_inf` time, with interrupts enabled and cancellable. It
+then runs a short tail of frames on the same input. The first tail word is the sample taken at the
+first CS fall after the hold, i.e. the MUX output after `V_inf` seconds with no frame since. That word
+is reported as `V_inf`; the remaining tail words show how much the restarted frames move it. In
+scenarios 2 and 3 this is the level the channel settles to when held, not the alternating
+production baseline, which the Vinf mode of section 0 measures.
+
+**Firmware (TestBoard_7953_CapTest 1.8.0, production untouched):** new command
+
+```text
+capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<fcd_ns>]
+```
+
+- Mode 0 requires channel 15. Modes 1 and 2 require a routed channel.
+- Sequence: park on Vmid for `park_us`, then the burst commands, then two lead frames that command
+  the hold input. The burst runs with interrupts masked, as in `capburst`.
+- After the burst comes the hold: the cycle counter accumulates in 64 bits, and a received byte
+  ends it as `capabort` does. Then `tail_frames` (1-32) frames command the hold input, and the board
+  re-parks on Vmid.
+- The info line `# capscope mode= commands= tail= hold_us= hold_hi= hold_lo=` precedes the ack.
+- The packet is the normal `CB` packet: `n_samples = commands`, `n_frames = commands + 2 + tail`.
+  New flag bit 7 `FLAG_SCOPE`, plus `FLAG_ALTERNATE` in mode 2. Mode 0 packets carry channel 15.
+- A cancelled hold answers `#NOT_OK` with no packet, like `capoff`.
+
+**Start and scope guidance.** Start opens a 3 s countdown before each selected scenario, so the
+user can arm the scope (SINGLE) between scenarios. Stop ends a countdown or the hold. The tab shows
+scope instructions and recommended settings computed from the current setup: probe point (MXO / OPA365
+output), timebase, trigger, vertical scale and offset, memory depth, and how to export CSV.
+
+**Outputs.** Per scenario:
+
+- The samples in volts with their time, input tag and channel/Vmid marking.
+- The difference between adjacent samples of the measured input.
+- `V_inf` with the tail and the actual hold time.
+- Metadata: channel sample rate (nominal and measured), SPI clock, lag, ADC/channel, test length in
+  ms, number of samples and frames, date-time, recommended scope parameters, flags and tag errors,
+  firmware version and boot id.
+
+The plots show the samples, the differences and `V_inf`, and can be saved as an image. Files go to
+`CapTest/Results/<board>/GUI_Scope_Tests/<YYYY-MM-DD>/`, named
+`<date>_<time>_<scenario>_A<adc>CH<ch>_spi<kHz>kHz_lag<us>us`, as `.json` (metadata, samples, raw
+packet) and `.csv` (samples). Saved images use the same name.
+
+**Scope CSV import.** A Rigol CSV is loaded. The DHO800 form has a `t0 = ..., tInc = ...` header
+and one value per row; the older `X,CH1,Start,Increment` form and plain time/value columns also load.
+The trace is drawn over the ADC samples of the shown scenario. The trace is aligned in time
+automatically: the shift is found that minimizes the median difference between the trace and the
+samples of the measured input at their CS-fall times. It can then be adjusted by hand. The median
+voltage difference after alignment is shown; earlier shots read about 80 mV low during bursts.
+
+**Tests:** simulator support for `capscope` (sim firmware 1.8.0), protocol and client round trips
+including cancel, the scenario run and its files, the length/limit conversion, the CSV parser on
+the DHO and older forms, alignment on a synthetic trace, and the GUI tab headless.
+
+**Docs:** `TESTBOARD_7953_CAPTEST.md` (`capscope`), `CAPTEST_USER_GUIDE.md` and the Help tab
+(Scope Test), and this section's status.
+
+**Implementation status (2026-11-16): implemented, simulator-tested only.**
+
+- Firmware 1.8.0 `capscope` builds with `pio run` but has not been flashed.
+- Python: `captest/scope_test.py` (planning, run, files, CSV import, alignment) and
+  `captest/scope_test_panel.py` (the tab). The protocol and client gained `capscope`, and the client's
+  cancellable long-reply wait is now shared with `capoff`. The simulator speaks `capscope`, and its
+  default firmware is 1.8.0.
+- Tests: `tests/test_scope_test.py`, 12 cases. The full suite passes (769).
+- Docs updated: `TESTBOARD_7953_CAPTEST.md`, `CAPTEST_USER_GUIDE.md`, the Help tab and `CapTest/README.md`.
+- Alignment precision is noise-limited. On a synthetic 2 mV-noise trace with 1.1 us samples, the
+  shift is recovered to within about 30 ns.
+- `tools/scope_test_7953.py` stays as the command-line tool for the earlier shot sets.
+
+**Not verified until run on the board:**
+
+- That the mux holds the input during the unclocked hold. The ADS7953 keeps the manual-mode
+  selection, but this has not been observed with the scope.
+- The scope/ADC alignment on real captures.
 
 ## 1. Why this plan exists
 

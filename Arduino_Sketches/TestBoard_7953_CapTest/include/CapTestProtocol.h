@@ -7,7 +7,7 @@
 namespace captest {
 
 static constexpr const char kFirmwareName[] = "TestBoard_7953_CapTest";
-static constexpr const char kFirmwareVersion[] = "1.7.0";
+static constexpr const char kFirmwareVersion[] = "1.8.0";
 static constexpr uint8_t kProtocolVersion = 1;
 
 static constexpr uint8_t kPacketMagic1 = 'C';
@@ -38,6 +38,9 @@ static constexpr uint8_t kMaxRunFrames = 8;
 // a command byte arrives (capabort), so it is never a long masked burst.
 static constexpr uint32_t kMaxOffWaitUs = 60000000UL;
 static constexpr uint8_t kProbeParkFrames = 4;  // unrecorded Vmid frames after the wait
+
+// Scope test (firmware 1.8.0, capscope): burst, then the input held with no frames, then a tail.
+static constexpr uint8_t kMaxScopeTailFrames = 32;
 
 // Continuous capture (firmware 1.4.0, capture protocol 1). Chunk layout: see ScanEngine.h.
 static constexpr uint8_t kCaptureProtocol = 1;
@@ -72,6 +75,7 @@ enum Flags : uint8_t {
   FLAG_CONTINUE_MODE = 1u << 4,      // sample frames used the "continue" command
   FLAG_ALTERNATE = 1u << 5,          // capalt: sensor and Vmid commands alternate
   FLAG_OFFSTATE = 1u << 6,           // capoff: prepare / disconnected wait / probe in one packet
+  FLAG_SCOPE = 1u << 7,              // capscope: burst, held input, tail in one packet
 };
 
 }  // namespace captest

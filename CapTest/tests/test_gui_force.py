@@ -10,6 +10,7 @@ import pytest
 QtWidgets = pytest.importorskip("PyQt6.QtWidgets")
 
 from captest import force_calibration as fc, force_export as fx, force_model as fm, gui
+from captest.sim import SimConfig
 
 
 @pytest.fixture(scope="module")
@@ -158,7 +159,7 @@ def test_measure_package_then_export_partial_file_and_update(window, app, tmp_pa
     forces = fx.ForceInputs.load(path, panel.group_map)
     assert forces.ready_groups() == ["A1_PZT1"] and forces.data["provenance"]["origin"] == "simulated"
     assert forces.data["provenance"]["board_instance"] == "board-9"
-    assert forces.data["provenance"]["firmware"]["version"] == "1.7.0"
+    assert forces.data["provenance"]["firmware"]["version"] == SimConfig().firmware_version
     # later: measure another package and update the same file
     measure_group(window, app, 1, "PZT6")
     assert panel.add_results_to_file(str(path))

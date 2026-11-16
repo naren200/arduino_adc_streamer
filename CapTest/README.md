@@ -30,6 +30,12 @@ The results grid stays sorted by Array, MUX, Input (ADC124) or ADC, Ch (7953),
 including during acquisition and re-analysis. The **Help** tab explains every
 result column, the calculations, quality flags and the selected board's settings.
 
+On TestBoard_7953 the **Scope Test** tab (CapTest firmware 1.8.0, `capscope`) runs one channel in
+three patterns: Vmid only, channel held, and channel with Vmid between samples. It reads `V_inf` after
+a hold, guides the scope setup and overlays an imported Rigol CSV on the ADC samples. Runs are saved
+in `Results/<board id>/GUI_Scope_Tests/<date>/`. Guide:
+[CAPTEST_USER_GUIDE.md, "Scope Test"](../docs/guides/CAPTEST_USER_GUIDE.md#scope-test-testboard_7953).
+
 ```text
 cd CapTest
 python -m captest                          # GUI (also: uv run captest, or python captest)

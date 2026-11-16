@@ -394,4 +394,147 @@ bool BurstEngine::runOffState(Ads7953Adc &adc, const OffStateRequest &request,
   return true;
 }
 
+bool BurstEngine::runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeResult &result,
+                           bool (*cancelled)()) {
+  result = ScopeResult();
+  BurstResult &out = result.burst;
+  SpiController &spi = adc.spiController();
+  const uint32_t cpu_hz = F_CPU_ACTUAL;
+  out.cpu_hz = cpu_hz;
+  const FrameContext ctx = makeContext(adc, request.gap_ns, cpu_hz);
+  const uint8_t vmid = testboard_config::kDefaultVmidChannel;
+  const uint8_t hold_input = request.mode == 0 ? vmid : request.channel;
+  const uint16_t park_command = adc.manualCommand(vmid);
+  const uint16_t hold_command = adc.manualCommand(hold_input);
+  const uint32_t park_cycles = nsToCycles(request.park_us * 1000u, cpu_hz);
+  const uint16_t burst_total = request.commands + kLeadFrames;
+  uint16_t word = 0;
+  uint32_t scratch_ts = 0;
+  uint32_t park_frames = 0;
+  bool ok = true;
+
+  // Phase 1: park on Vmid, then the burst. The two frames after the burst command the hold
+  // input: the first selects it (the mux follows a command one frame late), the second keeps it.
+  if (!spi.beginLpspiSession()) return false;
+  out.spi_clock_hz = spi.clockHz();
+  __disable_irq();
+  const uint32_t park_start = ARM_DWT_CYCCNT;
+  while (ok && (park_frames < 4 || ARM_DWT_CYCCNT - park_start < park_cycles)) {
+    ok = runFrame(ctx, park_command, word, scratch_ts);
+    vmid_words_[park_frames % kMaxVmidWords] = word;
+    ++park_frames;
+  }
+  for (uint16_t frame = 0; ok && frame < burst_total; ++frame) {
+    uint16_t command = hold_command;
+    if (frame < request.commands) {
+      command = (request.mode == 2 && (frame & 1u)) ? park_command : hold_command;
+    }
+    ok = runFrame(ctx, command, words_[frame], timestamps_[frame]);
+  }
+  __enable_irq();
+  spi.endLpspiSession();
+
+  out.park_frames = park_frames;
+  out.n_vmid = park_frames < kMaxVmidWords ? park_frames : kMaxVmidWords;
+  if (park_frames > kMaxVmidWords) {
+    uint16_t ordered[kMaxVmidWords];
+    for (uint8_t index = 0; index < kMaxVmidWords; ++index) {
+      ordered[index] = vmid_words_[(park_frames + index) % kMaxVmidWords];
+    }
+    memcpy(vmid_words_, ordered, sizeof(ordered));
+  }
+
+  if (ok) {
+    // Phase 2: the hold. The hold input stays selected; nothing is clocked; interrupts are
+    // enabled. 64-bit count from the last burst frame (same counter reading for increment and
+    // origin, as in capoff).
+    uint64_t elapsed = 0;
+    uint32_t last = timestamps_[burst_total - 1];
+    const uint64_t hold_cycles = static_cast<uint64_t>(request.hold_us) * cpu_hz / 1000000ULL;
+    const uint32_t hold_start = ARM_DWT_CYCCNT;
+    elapsed += static_cast<uint32_t>(hold_start - last);
+    last = hold_start;
+    while (elapsed < hold_cycles) {
+      if (cancelled != nullptr && cancelled()) {
+        result.cancelled = true;
+        break;
+      }
+      yield();
+      const uint32_t now = ARM_DWT_CYCCNT;
+      elapsed += static_cast<uint32_t>(now - last);
+      last = now;
+    }
+
+    if (!result.cancelled) {
+      // Phase 3: the tail on the hold input. Tail word 0 is the hold input sampled at the
+      // first CS fall after the hold. Then re-park on Vmid.
+      ok = spi.beginLpspiSession();
+      if (ok) {
+        const uint32_t now = ARM_DWT_CYCCNT;
+        elapsed += static_cast<uint32_t>(now - last);
+        last = now;
+        __disable_irq();
+        for (uint8_t frame = 0; ok && frame < request.tail_frames; ++frame) {
+          ok = runFrame(ctx, hold_command, words_[burst_total + frame],
+                        timestamps_[burst_total + frame]);
+        }
+        for (uint8_t frame = 0; ok && frame < kReleaseFrames + 1; ++frame) {
+          ok = runFrame(ctx, park_command, word, scratch_ts);
+        }
+        __enable_irq();
+        spi.endLpspiSession();
+        if (ok) {
+          elapsed += static_cast<uint32_t>(timestamps_[burst_total] - last);
+          result.hold_cycles = elapsed;
+        }
+      }
+    }
+  }
+
+  if (!ok || result.cancelled) {
+    park(adc, 4, nullptr);
+    out.flags |= FLAG_INCOMPLETE;
+    out.timeout_errors = ok ? 0 : 1;
+    out.n_frames = 0;
+    return false;
+  }
+
+  out.n_frames = burst_total + request.tail_frames;
+  out.flags |= FLAG_SCOPE;
+  if (request.mode == 2) out.flags |= FLAG_ALTERNATE;
+
+  // Frame period statistics inside the burst and inside the tail (the hold is not a period).
+  uint32_t minimum = 0xFFFFFFFFu, maximum = 0, sum = 0;
+  const uint16_t starts[2] = {0, burst_total};
+  const uint16_t counts[2] = {burst_total, request.tail_frames};
+  for (uint8_t part = 0; part < 2; ++part) {
+    for (uint16_t index = starts[part] + 1; index < starts[part] + counts[part]; ++index) {
+      const uint32_t delta = timestamps_[index] - timestamps_[index - 1];
+      if (delta < minimum) minimum = delta;
+      if (delta > maximum) maximum = delta;
+      sum += delta;
+    }
+  }
+  if (minimum == 0xFFFFFFFFu) minimum = 0;
+  out.period_min_cycles = minimum;
+  out.period_max_cycles = maximum;
+  out.period_sum_cycles = sum;
+  const uint32_t min_period_ns = cyclesToNs(minimum, cpu_hz);
+  if (min_period_ns < kMinFramePeriodNs) out.flags |= FLAG_PERIOD_TOO_SHORT;
+  const uint32_t clock_period_ns = 1000000000UL / out.spi_clock_hz;
+  const uint32_t edge_ns = request.first_clock_delay_ns + 13u * clock_period_ns;
+  if (min_period_ns < edge_ns + kMinAcquisitionNs) out.flags |= FLAG_ACQUISITION_SHORT;
+
+  // Tags: burst word j >= 2 is the input of command j - 2; every tail word is the hold input
+  // (tail words 0 and 1 are the samples of the two hold commands after the burst).
+  for (uint16_t index = kLeadFrames; index < out.n_frames; ++index) {
+    const uint16_t command = index - kLeadFrames;
+    uint8_t expected = hold_input;
+    if (command < request.commands && request.mode == 2 && (command & 1u)) expected = vmid;
+    if (adc.returnedChannel(words_[index]) != expected) ++out.tag_errors;
+  }
+  if (out.tag_errors != 0) out.flags |= FLAG_TAG_ERRORS;
+  return true;
+}
+
 }  // namespace captest

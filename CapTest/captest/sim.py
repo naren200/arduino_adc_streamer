@@ -51,7 +51,7 @@ class SimConfig:
     fast_tau_ratio: float = 0.4        # tau_fast / tau_slow
     v_s_overrides: Dict[str, float] = field(default_factory=dict)     # "adc:ch" -> sensor start voltage
     max_samples: int = protocol.MAX_SAMPLES
-    firmware_version: str = "1.7.0"
+    firmware_version: str = "1.8.0"
     off_gap_overhead_s: float = 30e-6     # capoff: end/begin of the SPI session around the wait
     off_wait_jitter_s: float = 4e-6       # capoff: spread of the actual wait
     off_target_v: float = 0.0             # voltage a floating sensor discharges toward
@@ -151,6 +151,8 @@ class SimulatedDevice(SimBase):
             self._cmd_alternate(arguments)
         elif command == "capoff" and self._version() >= protocol.OFFSTATE_MIN_FIRMWARE:
             self._cmd_offstate(arguments)
+        elif command == "capscope" and self._version() >= protocol.SCOPE_MIN_FIRMWARE:
+            self._cmd_scope(arguments)
         elif self.scan.handle(command, arguments):
             pass
         elif command in ("capabort", "stop"):
@@ -304,6 +306,125 @@ class SimulatedDevice(SimBase):
                       int(prep_hold_us * cfg.cpu_hz // 1_000_000) & 0xFFFFFFFF, prep_hold_us))
         self._ack(True, arguments)
         self._send_packet(protocol.encode_burst_packet(burst))
+
+    def _cmd_scope(self, arguments: str) -> None:
+        """capscope <adc> <mode> <ch> <commands> <park_us> <gap_ns> <hold_us> <tail> [<fcd_ns>]"""
+        cfg = self.config
+        tokens = arguments.split()
+        try:
+            if not 8 <= len(tokens) <= 9:
+                raise ValueError
+            adc, mode, channel, commands, park_us, gap_ns, hold_us, tail = (int(t) for t in tokens[:8])
+            fcd_ns = int(tokens[8]) if len(tokens) == 9 else 25
+        except ValueError:
+            return self._ack(False, arguments)
+        clock_t = 1e9 / self.spi_clock_hz
+        nominal_ns = 16 * clock_t + gap_ns
+        channel_ok = (channel == protocol.VMID_CHANNEL) if mode == 0 else (
+            adc in ADC_NUMBERS and channel in routed_channels(adc))
+        if (adc not in ADC_NUMBERS or mode not in protocol.SCOPE_MODES or not channel_ok
+                or self.fail_next_burst
+                or not 1 <= tail <= protocol.MAX_SCOPE_TAIL_FRAMES
+                or commands < 8 or commands + protocol.LEAD_FRAMES + tail > cfg.max_samples + protocol.LEAD_FRAMES
+                or not 0 <= hold_us <= protocol.MAX_HOLD_US or nominal_ns < 1000
+                or nominal_ns < fcd_ns + 13 * clock_t + 325 or park_us > 10000
+                or gap_ns > 100000 or fcd_ns > 1000
+                or park_us + (commands + 12) * nominal_ns / 1000.0 > 20000
+                or (tail + 12) * nominal_ns / 1000.0 > 20000):
+            self.fail_next_burst = False
+            return self._ack(False, arguments)
+        burst, hold_cycles = self._generate_scope(adc, mode, channel, commands, park_us, gap_ns,
+                                                  fcd_ns, hold_us, tail)
+        self._say("# capscope mode=%d commands=%d tail=%d hold_us=%d hold_hi=%d hold_lo=%d"
+                  % (mode, commands, tail, hold_us, hold_cycles >> 32, hold_cycles & 0xFFFFFFFF))
+        self._ack(True, arguments)
+        self._send_packet(protocol.encode_burst_packet(burst))
+
+    def _generate_scope(self, adc, mode, channel, commands, park_us, gap_ns, fcd_ns, hold_us, tail):
+        """capscope physics: the same node/sensor model as capalt, with a command list of
+        burst commands, two hold commands, the hold (input selected, no frames) and the tail."""
+        cfg = self.config
+        clock_t = 1.0 / self.spi_clock_hz
+        sensor = mode != 0
+        k = key(adc, channel) if sensor else None
+        v_d = self._v_d()
+        if sensor:
+            c_s, c_d = self.c_sensor[k], self.c_d(adc)
+            c_tot = c_s + c_d
+            tau = self.r_actual[k] * c_tot
+            v_s = self._sensor_voltage_now(k)
+        else:
+            c_s = c_d = c_tot = tau = 1.0
+            v_s = v_d
+        state = {"v_s": v_s, "v_node": v_d, "connected": False}
+        t_select = cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t
+
+        def evolve(dt):
+            if state["connected"]:
+                state["v_node"] = cfg.vmid - (cfg.vmid - state["v_node"]) * math.exp(-dt / tau)
+                state["v_s"] = state["v_node"]
+            elif sensor:
+                state["v_s"] *= math.exp(-dt / cfg.leak_tau_s)
+
+        def run(wants, t_frames, period_s, previous_want):
+            """wants[j]: the command of frame j selects the sensor. Word j is sampled at CS fall
+            of frame j; the mux follows the command of frame j - 1 during frame j."""
+            volts = np.empty(len(wants))
+            tags = np.empty(len(wants), dtype=np.int64)
+            prev = previous_want
+            for j in range(len(wants)):
+                volts[j] = state["v_node"]
+                tags[j] = channel if state["connected"] else protocol.VMID_CHANNEL
+                evolve(t_select)
+                want = prev
+                if want and not state["connected"]:
+                    state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
+                elif state["connected"] and not want:
+                    state["v_node"] = v_d
+                state["connected"] = want
+                evolve((t_frames[j + 1] - t_frames[j] if j + 1 < len(wants) else period_s) - t_select)
+                prev = wants[j]
+            return volts, tags, prev
+
+        burst_frames = commands + protocol.LEAD_FRAMES
+        wants_a = np.zeros(burst_frames, dtype=bool)
+        if sensor:
+            index = np.arange(commands)
+            wants_a[:commands] = (index % 2 == 0) if mode == 2 else True
+            wants_a[commands:] = True
+        period_s, tf_a, _, _ = self._frame_times(burst_frames, gap_ns)
+        vol_a, tag_a, prev = run(wants_a, tf_a, period_s, False)
+        # The hold: the input stays selected, nothing is clocked.
+        hold_s = max(hold_us * 1e-6, period_s) + 2 * cfg.off_gap_overhead_s
+        evolve(hold_s - period_s)
+        _, tf_b, _, _ = self._frame_times(tail, gap_ns)
+        vol_b, tag_b, _ = run(np.full(tail, sensor), tf_b, period_s, prev)
+
+        times = np.concatenate([tf_a, tf_a[-1] + hold_s + tf_b])
+        cycles64 = np.rint(times * cfg.cpu_hz).astype(np.int64)
+        start = int(self._rng.integers(0, 1 << 32))
+        stamps = ((cycles64 + start) & 0xFFFFFFFF).astype(np.uint32)
+        hold_cycles = int(cycles64[burst_frames] - cycles64[burst_frames - 1])
+        volts = np.concatenate([vol_a, vol_b])
+        tags = np.concatenate([tag_a, tag_b])
+        words = ((tags << 12) | self._adc_noise_code(volts)).astype(np.uint16)
+        hold_input = channel if sensor else protocol.VMID_CHANNEL
+        expected = np.full(len(words), hold_input)
+        if mode == 2:
+            expected[protocol.LEAD_FRAMES:burst_frames][np.arange(commands) % 2 == 1] = protocol.VMID_CHANNEL
+        tag_errors = int(np.sum(tags[protocol.LEAD_FRAMES:] != expected[protocol.LEAD_FRAMES:]))
+        if sensor:
+            self._sensor_state[k] = (state["v_s"], self.clock.now() + float(times[-1]) + 3 * period_s)
+        deltas = np.concatenate([np.diff(cycles64[:burst_frames]), np.diff(cycles64[burst_frames:])])
+        burst = self._burst_data(adc, channel, commands, park_us, gap_ns, fcd_ns, period_s,
+                                 cycles64, stamps, words, tag_errors)
+        burst.period_min_cycles = int(deltas.min())
+        burst.period_max_cycles = int(deltas.max())
+        burst.period_sum_cycles = int(deltas.sum())
+        burst.flags |= protocol.FLAG_SCOPE | (protocol.FLAG_ALTERNATE if mode == 2 else 0)
+        if tag_errors:
+            burst.flags |= protocol.FLAG_TAG_ERRORS
+        return burst, hold_cycles
 
     # ----------------------------------------------------------------- physics
     def off_tau(self, adc: int, channel: int) -> float:

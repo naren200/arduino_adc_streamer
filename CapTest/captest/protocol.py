@@ -33,6 +33,11 @@ MAX_RUN_FRAMES = 8
 MAX_OFF_WAIT_US = 60_000_000       # longest disconnected wait of one capoff (firmware limit)
 OFFSTATE_MIN_FIRMWARE = (1, 5, 0)
 OFFSTATE_PREP_MIN_FIRMWARE = (1, 6, 0)
+FLAG_SCOPE = 1 << 7                # capscope (firmware 1.8.0): burst, held input, tail
+SCOPE_MIN_FIRMWARE = (1, 8, 0)
+MAX_SCOPE_TAIL_FRAMES = 32
+MAX_HOLD_US = MAX_OFF_WAIT_US
+SCOPE_MODES = (0, 1, 2)            # 0 Vmid only, 1 channel held, 2 channel with Vmid between
 
 _HEADER = struct.Struct("<2sBBBBHHBBIIIIIIIIIIHH")
 assert _HEADER.size == HEADER_BYTES
@@ -384,4 +389,71 @@ def offstate_burst_from(packet: bytes, info_line: str) -> OffStateBurst:
                            info["probe_park_frames"], info["prep_hold_cycles"])
     if not result.valid_layout():
         raise FormatError("capoff packet layout does not match its info line")
+    return result
+
+
+# ------------------------------------------------------------- scope test (capscope, 1.8.0)
+
+def format_scope_command(adc: int, mode: int, channel: int, commands: int, park_us: int,
+                         gap_ns: int, hold_us: int, tail_frames: int,
+                         first_clock_delay_ns: Optional[int] = None) -> str:
+    """capscope: park on Vmid, `commands` burst frames (mode 0 Vmid only with channel 15, 1 the
+    channel every frame, 2 channel and Vmid alternating), two frames that select the hold input,
+    the hold input kept selected with no frames for `hold_us`, then `tail_frames` frames on it."""
+    text = "capscope %d %d %d %d %d %d %d %d" % (
+        adc, mode, channel, commands, park_us, gap_ns, hold_us, tail_frames)
+    if first_clock_delay_ns is not None:
+        text += " %d" % first_clock_delay_ns
+    return text + "*"
+
+
+@dataclass
+class ScopeBurst:
+    """One decoded capscope reply. Frames 0 .. commands+1 are the burst (frame j >= 2 returns
+    the sample of command j - 2), the remaining ``tail_frames`` frames the tail. Tail word 0 is
+    the hold input sampled at the first CS fall after the hold. ``hold_cycles`` is the
+    firmware's 64-bit cycle count from the last burst frame to the first tail frame."""
+
+    burst: BurstData
+    mode: int
+    commands: int
+    tail_frames: int
+    hold_requested_us: int
+    hold_cycles: int
+
+    @property
+    def tail_offset(self) -> int:
+        return self.commands + LEAD_FRAMES
+
+    @property
+    def hold_s(self) -> float:
+        return self.hold_cycles / float(self.burst.cpu_hz)
+
+    def valid_layout(self) -> bool:
+        return (self.mode in SCOPE_MODES and self.tail_frames >= 1
+                and self.burst.n_frames == self.commands + LEAD_FRAMES + self.tail_frames
+                and self.burst.n_samples == self.commands
+                and bool(self.burst.flags & FLAG_SCOPE))
+
+
+def parse_scope_info(line: str) -> Dict[str, int]:
+    """'# capscope mode=.. commands=.. tail=.. hold_us=.. hold_hi=.. hold_lo=..' -> integers."""
+    values = parse_key_values(line)
+    try:
+        out = {key: int(values[key]) for key in
+               ("mode", "commands", "tail", "hold_us", "hold_hi", "hold_lo")}
+    except (KeyError, ValueError) as exc:
+        raise FormatError("not a capscope line: %r" % line) from exc
+    out["hold_cycles"] = (out["hold_hi"] << 32) | out["hold_lo"]
+    out["cancelled"] = int(values.get("cancelled", 0))
+    return out
+
+
+def scope_burst_from(packet: bytes, info_line: str) -> ScopeBurst:
+    info = parse_scope_info(info_line)
+    burst = decode_burst_packet(packet)
+    result = ScopeBurst(burst, info["mode"], info["commands"], info["tail"], info["hold_us"],
+                        info["hold_cycles"])
+    if not result.valid_layout():
+        raise FormatError("capscope packet layout does not match its info line")
     return result

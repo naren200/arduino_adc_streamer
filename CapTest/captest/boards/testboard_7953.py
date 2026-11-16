@@ -80,6 +80,7 @@ class Driver7953(BoardDriver):
 
     # ------------------------------------------------------------------ Vinf mode
     supports_vinf = True
+    supports_scope_test = True
     HOLD_TAU_MULTIPLES = 12.0       # held burst length in tau of the guessed capacitance
     HOLD_MIN_SAMPLES = 256
 

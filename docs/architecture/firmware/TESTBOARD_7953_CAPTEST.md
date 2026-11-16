@@ -35,11 +35,12 @@ ASCII, terminated by `*`, answered by `#OK ...` / `#NOT_OK ...` as in production
 
 | Command | Reply |
 | --- | --- |
-| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.7.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
+| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.8.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
 | `capvmid <adc> [n]*` | `# capvmid adc=<a> n=<n> mean_code=<x> min=<c> max=<c> tag_errors=<e>` then `#OK` (average of `n` (default 16, max 64) channel-15 readings). |
 | `capburst <adc> <channel> <samples\|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode>]]*` | `#OK capburst ...` followed immediately by one binary packet. `hold_mode` 1 (firmware 1.1.0, default 0) sends the ADS7953 "continue" command (`0x0000`, SLAS605C Table 7) on every sample frame after the connecting one, so the channel is not re-commanded; see "Same channel re-commanded every frame" below. An incomplete burst (transfer timeout) is acknowledged `#NOT_OK` but still sends its packet with `FLAG_INCOMPLETE`. `auto` covers 6 tau of a guessed 100 pF behind the ADC's bias resistor, capped at 1024 samples. `first_clock_delay_ns` (default 25) is only reported back for the analysis; the firmware does not apply it. |
 | `capalt <adc> <channel> <frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns> [<gap_long_ns>]]*` | Firmware 1.2.0; `gap_long_ns` 1.3.0. Same park, limits and binary packet as `capburst`, with `FLAG_ALTERNATE` set. After the park the commands repeat `sensor_run` (1-8) commands of the channel, then `vmid_run` (1-8) commands of Vmid (input 15), like production with Vmid between channels (`channelrepeat` 1-3, then 2 Vmid frames). `frames` (8-2048) counts command frames; the last two always release to Vmid. Returned word `j >= 2` is the input commanded in frame `j - 2`, and its tag says which. Tag errors count tags that differ from that pattern. `gap_long_ns` (0 = off, otherwise at least `gap_ns`) is the CS-high gap of the frames during which the sensor is connected (command phases 1..`sensor_run`) in every second cycle, so one burst holds two connected times; the interrupt-masked limit is checked as if every frame used it. The CapTest application uses `capalt` with 1 sensor frame, 1 Vmid frame and an automatic long gap as its default TestBoard_7953 method (`captest/capfit.py` `analyze_alternate`; report step 5). |
 | `capoff <adc> <channel> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns>]*` | Firmware 1.5.0. Off-state (`tau_off`) characterization of one channel; see "Off-state measurement (`capoff`)" below. `#NOT_OK` for an argument outside the limits listed there. |
+| `capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<first_clock_delay_ns>]*` | Firmware 1.8.0. Scope test of one input (Scope Test tab): a burst in one of three patterns, the input held with no frames, then a short tail. See "Scope test (`capscope`)" below. |
 | `capabort*` | parks all four ADCs on Vmid; `#OK`. `stop*` is an alias. |
 | `spiclock <hz>*` | 100 kHz .. 20 MHz (stricter than production's 30 MHz), both buses. |
 | `mcu*`, `help*` | as in production. |
@@ -106,6 +107,57 @@ legacy timing discrepancy, longer-preparation command/limits and host aggregatio
 during warm-up, achieved preparation time (including a >7.16 s wrap), gap/timestamp agreement, minimum Toff,
 release/connection timing, cancellation and parked-versus-production-scanning equivalence (Force Calibration
 plan section 6.4). Initial 1.5.0 hardware runs acquired data but rejected all conditions for the gap error.
+
+## Scope test (`capscope`, firmware 1.8.0)
+
+`capscope` drives the Scope Test tab of the CapTest application. It runs one input under a chosen switching pattern, so the MUX output can be compared on a scope with the ADC samples. It also reads `V_inf`, the MUX output after the input has been held connected with no frames for a chosen time.
+
+```text
+capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<fcd_ns>]*
+```
+
+| Mode | Burst commands | Channel token | Hold input |
+| --- | --- | --- | --- |
+| 0 | Vmid (input 15) every frame | must be 15 | Vmid |
+| 1 | the channel every frame | a routed channel | the channel |
+| 2 | channel, Vmid, channel, ... (1:1) | a routed channel | the channel |
+
+**Sequence.**
+
+1. The firmware parks on Vmid for `park_us` (at least 4 frames). The last 16 park results go into the packet's Vmid words.
+2. It sends the `commands` burst frames, then two frames that command the hold input. The mux follows a command one frame late, so the first of these selects the hold input and the second keeps it. The park and the burst run with interrupts masked.
+3. The hold: nothing is clocked and the hold input stays selected. Interrupts are enabled. The 64-bit cycle count runs from the last burst frame. A received byte ends the hold, as with `capoff`.
+4. `tail_frames` frames command the hold input, then the board re-parks on Vmid.
+
+Tail word 0 is the hold input sampled at the first CS fall after the hold. The application reports it as `V_inf`. The other tail words show how the restarted frames move the level.
+
+**Limits.** Any request outside these is answered `#NOT_OK`:
+
+- `mode` 0-2 and `tail_frames` 1-32.
+- `commands` at least 8, with `commands + 2 + tail_frames` at most 2050.
+- `hold_us` at most 60 000 000, `park_us` at most 10 000, `gap_ns` at most 100 000, and the first-clock delay at most 1000.
+- The same frame-period and acquisition checks as `capburst`.
+- `park_us` plus `(commands + 12)` frame periods at most 20 ms, and `(tail_frames + 12)` frame periods at most 20 ms.
+
+**Reply.** One info line comes before the acknowledgement:
+
+```text
+# capscope mode=<m> commands=<n> tail=<t> hold_us=<req> hold_hi=<u32> hold_lo=<u32> [cancelled=1]
+#OK capscope ...
+```
+
+After it comes one standard burst packet:
+
+- `n_samples` is `commands` and `n_frames` is `commands + 2 + tail_frames`. The burst frames come first, then the tail frames.
+- The channel field is 15 in mode 0.
+- Flags: bit 7 `FLAG_SCOPE` is set, plus `FLAG_ALTERNATE` in mode 2.
+- `hold_hi:hold_lo` is the cycle count from the last burst frame to the first tail frame. The 32-bit timestamps wrap during a hold longer than 7.16 s, so this count is the one to use.
+- The frame-period statistics cover the burst and the tail, not the hold.
+- Tag errors count burst words whose tag differs from the commanded pattern, and tail words not on the hold input.
+
+A cancelled hold answers `#NOT_OK` with `cancelled=1` and no packet. The converters are parked.
+
+**Verification status.** `pio run` builds 1.8.0 for Teensy 4.1. It has not been flashed or run on the board in this change. The simulator (`captest/sim.py`) speaks `capscope`. The unclocked hold relies on the ADS7953 keeping its manual-mode selection without frames, which has not yet been observed on the scope.
 
 ## Continuous capture (capture protocol 1, firmware 1.4.0)
 
@@ -196,7 +248,7 @@ host processing load; a hardware retest must establish whether it eliminates tha
 | 6 | 2 | `n_samples` N requested |
 | 8 | 2 | `n_frames` recorded (N + 2 when complete) |
 | 10 | 1 | `n_vmid` pre-burst Vmid words (max 16) |
-| 11 | 1 | flags: bit0 period < 1.0 us, bit1 acquisition estimate < 325 ns, bit2 incomplete, bit3 tag errors, bit4 continue mode (`hold_mode` 1), bit5 sensor/Vmid alternation (`capalt`), bit6 off-state measurement (`capoff`, firmware 1.5.0) |
+| 11 | 1 | flags: bit0 period < 1.0 us, bit1 acquisition estimate < 325 ns, bit2 incomplete, bit3 tag errors, bit4 continue mode (`hold_mode` 1), bit5 sensor/Vmid alternation (`capalt`), bit6 off-state measurement (`capoff`, firmware 1.5.0), bit7 scope test (`capscope`, firmware 1.8.0) |
 | 12 | 4 | `cpu_hz` (`F_CPU_ACTUAL`) |
 | 16 | 4 | `spi_clock_hz` |
 | 20 | 4 | `gap_ns` |

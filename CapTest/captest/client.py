@@ -10,8 +10,16 @@ from . import protocol
 from .link import Link, LinkError
 
 
-class OffStateCancelled(protocol.ProtocolError):
+class CommandCancelled(protocol.ProtocolError):
+    """A long firmware wait (capoff, capscope) was cancelled by the host (converters parked)."""
+
+
+class OffStateCancelled(CommandCancelled):
     """A capoff wait was cancelled by the host (the converters were parked)."""
+
+
+class ScopeCancelled(CommandCancelled):
+    """A capscope hold was cancelled by the host (the converters were parked)."""
 
 
 @dataclass
@@ -183,8 +191,30 @@ class CapTestClient:
         text = protocol.format_offstate_command(adc, channel, prep_frames, wait_us, probe_frames,
                                                 park_us, gap_ns, sensor_run, vmid_run,
                                                 first_clock_delay_ns, prep_hold_us=prep_hold_us)
+        ok, comments = self._await_long_reply(text, (wait_us + prep_hold_us) * 1e-6, should_cancel,
+                                              poll_s, "capoff", OffStateCancelled,
+                                              "off-state measurement cancelled")
+        header = self.link.read(protocol.HEADER_BYTES, self.burst_timeout if ok else 0.5)
+        if len(header) < protocol.HEADER_BYTES:
+            if not ok:
+                raise protocol.NotOkError("capoff rejected: %s" % text.rstrip("*"))
+            raise protocol.TruncatedPacketError("capoff header incomplete (%d bytes)" % len(header))
+        total = protocol.packet_length_from_header(header)
+        packet = header + self.link.read(total - protocol.HEADER_BYTES, self.burst_timeout)
+        info = next((c for c in comments if c.startswith("# capoff")), "")
+        if not info:
+            raise protocol.FormatError("capoff reply has no info line")
+        return protocol.offstate_burst_from(packet, info), packet, info
+
+    def _await_long_reply(self, text: str, wait_s: float, should_cancel, poll_s: float,
+                          name: str, cancelled_error, cancelled_text: str) -> Tuple[bool, List[str]]:
+        """Send a command whose acknowledgement only comes after a firmware wait of about
+        ``wait_s`` and read it in short steps. When ``should_cancel()`` turns true a
+        ``capabort`` is sent once (the firmware ends the wait, parks the converters and answers
+        #NOT_OK without a packet) and ``cancelled_error`` is raised after the abort's own
+        acknowledgement has been drained. Returns (ok, comment lines)."""
         self.link.write(text.encode("ascii"))
-        deadline = time.monotonic() + (wait_us + prep_hold_us) * 1e-6 + self.burst_timeout
+        deadline = time.monotonic() + wait_s + self.burst_timeout
         comments: List[str] = []
         cancelled = False
         ok = None
@@ -204,8 +234,7 @@ class CapTestClient:
                         self.link.reset_input()
                     except LinkError:
                         pass  # retain the original timeout as the failure reason
-                    raise protocol.ProtocolError("no reply to capoff within %.1f s"
-                                                 % ((wait_us + prep_hold_us) * 1e-6 + self.burst_timeout))
+                    raise protocol.ProtocolError("no reply to %s within %.1f s" % (name, wait_s + self.burst_timeout))
                 continue
             line = raw.decode("ascii", "replace").strip()
             if line.startswith("#OK"):
@@ -218,18 +247,30 @@ class CapTestClient:
             # Drain the abort's own acknowledgement, then report the cancellation.
             if cancelled:
                 self._drain_acks(1)
-            raise OffStateCancelled("off-state measurement cancelled")
+            raise cancelled_error(cancelled_text)
+        return ok, comments
+
+    def scope_burst(self, adc: int, mode: int, channel: int, commands: int, park_us: int,
+                    gap_ns: int, hold_us: int, tail_frames: int,
+                    first_clock_delay_ns: Optional[int] = None, should_cancel=None,
+                    poll_s: float = 0.25):
+        """Run one capscope (firmware 1.8.0) and return (ScopeBurst, packet, info line).
+        Cancelling during the hold raises ScopeCancelled (the board is parked)."""
+        text = protocol.format_scope_command(adc, mode, channel, commands, park_us, gap_ns,
+                                             hold_us, tail_frames, first_clock_delay_ns)
+        ok, comments = self._await_long_reply(text, hold_us * 1e-6, should_cancel, poll_s,
+                                              "capscope", ScopeCancelled, "scope test cancelled")
         header = self.link.read(protocol.HEADER_BYTES, self.burst_timeout if ok else 0.5)
         if len(header) < protocol.HEADER_BYTES:
             if not ok:
-                raise protocol.NotOkError("capoff rejected: %s" % text.rstrip("*"))
-            raise protocol.TruncatedPacketError("capoff header incomplete (%d bytes)" % len(header))
+                raise protocol.NotOkError("capscope rejected: %s" % text.rstrip("*"))
+            raise protocol.TruncatedPacketError("capscope header incomplete (%d bytes)" % len(header))
         total = protocol.packet_length_from_header(header)
         packet = header + self.link.read(total - protocol.HEADER_BYTES, self.burst_timeout)
-        info = next((c for c in comments if c.startswith("# capoff")), "")
+        info = next((c for c in comments if c.startswith("# capscope")), "")
         if not info:
-            raise protocol.FormatError("capoff reply has no info line")
-        return protocol.offstate_burst_from(packet, info), packet, info
+            raise protocol.FormatError("capscope reply has no info line")
+        return protocol.scope_burst_from(packet, info), packet, info
 
     def _drain_acks(self, count: int, timeout: float = 1.0) -> None:
         seen = 0

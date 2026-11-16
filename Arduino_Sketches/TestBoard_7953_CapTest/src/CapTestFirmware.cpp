@@ -166,6 +166,7 @@ void printHelp() {
   Serial.println(F("# capburst <adc 1-4> <channel> <samples|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode 0|1>]]"));
   Serial.println(F("# capalt <adc 1-4> <channel> <frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<gap_long_ns>]]"));
   Serial.println(F("# capoff <adc 1-4> <channel> <prep_frames> <wait_us <= 60000000> <probe_frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<prep_hold_us <= 10000000>]] (frame counts are whole cycles)"));
+  Serial.println(F("# capscope <adc 1-4> <mode 0 vmid|1 channel|2 channel+vmid> <channel (15 in mode 0)> <commands> <park_us> <gap_ns> <hold_us <= 60000000> <tail_frames 1-32> [<first_clock_delay_ns>]"));
   Serial.println(F("# capcaps, capcfg begin <gap_ns> <fcd_ns> <lag_us> 1 | route <adc> <ch> | commit, capstart [max_sweeps], capstop, capstat (continuous capture)"));
   Serial.println(F("# Binary burst reply follows '#OK' as documented in TESTBOARD_7953_CAPTEST.md"));
 }
@@ -358,6 +359,88 @@ bool handleOffState(const String &arguments) {
   packet_request.adc_number = request.adc_number;
   packet_request.channel = request.channel;
   packet_request.n_samples = request.prep_frames;
+  packet_request.park_us = park_us;
+  packet_request.gap_ns = gap_ns;
+  packet_request.first_clock_delay_ns = fcd_ns;
+  sendPacket(packet_request, result.burst);
+  return true;  // ack already written
+}
+
+// capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames>
+//          [<fcd_ns>]
+// Scope test (1.8.0): park on Vmid, a burst of `commands` frames (mode 0 Vmid only, channel 15;
+// 1 the channel every frame; 2 channel and Vmid alternating), the hold input kept selected with
+// no frames for hold_us (cancellable), then tail_frames frames on it. One packet; the text line
+// before the acknowledgement carries the 64-bit hold in cycles.
+bool handleScope(const String &arguments) {
+  const Tokens tokens = tokenize(arguments);
+  if (tokens.count < 8 || tokens.count > 9) return false;
+  uint32_t adc_number = 0, mode = 0, channel = 0, commands = 0, park_us = 0, gap_ns = 0;
+  uint32_t hold_us = 0, tail = 0, fcd_ns = 25;
+  if (!parseUnsigned(tokens.item[0], adc_number) || !parseUnsigned(tokens.item[1], mode) ||
+      !parseUnsigned(tokens.item[2], channel) || !parseUnsigned(tokens.item[3], commands) ||
+      !parseUnsigned(tokens.item[4], park_us) || !parseUnsigned(tokens.item[5], gap_ns) ||
+      !parseUnsigned(tokens.item[6], hold_us) || !parseUnsigned(tokens.item[7], tail)) {
+    return false;
+  }
+  if (tokens.count == 9 && !parseUnsigned(tokens.item[8], fcd_ns)) return false;
+  if (mode > 2) return false;
+  if (mode == 0 ? channel != testboard_config::kDefaultVmidChannel
+                : (channel > 15 || !channelRouted(adc_number, channel))) {
+    return false;
+  }
+  Ads7953Adc *adc = adcFor(adc_number);
+  if (adc == nullptr) return false;
+  if (tail < 1 || tail > kMaxScopeTailFrames) return false;
+  if (commands < 8 || commands + kLeadFrames + tail > kMaxFrames) return false;
+  if (hold_us > kMaxOffWaitUs || park_us > kMaxParkUs || gap_ns > kMaxGapNs ||
+      fcd_ns > kMaxFirstClockDelayNs) {
+    return false;
+  }
+  const uint32_t clock_hz = adc->spiController().clockHz();
+  const uint32_t period_ns = nominalFramePeriodNs(clock_hz, gap_ns);
+  if (period_ns < kMinFramePeriodNs) return false;
+  const uint32_t clock_period_ns = 1000000000UL / clock_hz;
+  if (period_ns < fcd_ns + 13u * clock_period_ns + kMinAcquisitionNs) return false;
+  // The burst and the tail mask interrupts on their own; the hold does not.
+  const uint64_t burst_us = static_cast<uint64_t>(park_us) +
+                            static_cast<uint64_t>(commands + 12u) * period_ns / 1000u;
+  const uint64_t tail_us = static_cast<uint64_t>(tail + 12u) * period_ns / 1000u;
+  if (burst_us > kMaxCriticalUs || tail_us > kMaxCriticalUs) return false;
+
+  ScopeRequest request;
+  request.adc_number = static_cast<uint8_t>(adc_number);
+  request.mode = static_cast<uint8_t>(mode);
+  request.channel = static_cast<uint8_t>(channel);
+  request.commands = static_cast<uint16_t>(commands);
+  request.park_us = park_us;
+  request.gap_ns = gap_ns;
+  request.first_clock_delay_ns = fcd_ns;
+  request.hold_us = hold_us;
+  request.tail_frames = static_cast<uint8_t>(tail);
+
+  ScopeResult result;
+  g_last_adc = request.adc_number;
+  const bool complete = g_engine.runScope(*adc, request, result, cancelWaitRequested);
+  Serial.print(F("# capscope mode="));
+  Serial.print(mode);
+  Serial.print(F(" commands="));
+  Serial.print(commands);
+  Serial.print(F(" tail="));
+  Serial.print(tail);
+  Serial.print(F(" hold_us="));
+  Serial.print(hold_us);
+  Serial.print(F(" hold_hi="));
+  Serial.print(static_cast<uint32_t>(result.hold_cycles >> 32));
+  Serial.print(F(" hold_lo="));
+  Serial.print(static_cast<uint32_t>(result.hold_cycles & 0xFFFFFFFFu));
+  Serial.println(result.cancelled ? F(" cancelled=1") : F(""));
+  g_usb.writeAck(complete, arguments);
+  if (result.cancelled) return true;  // no packet: the host asked to stop
+  BurstRequest packet_request;
+  packet_request.adc_number = request.adc_number;
+  packet_request.channel = request.channel;
+  packet_request.n_samples = request.commands;
   packet_request.park_us = park_us;
   packet_request.gap_ns = gap_ns;
   packet_request.first_clock_delay_ns = fcd_ns;
@@ -687,6 +770,8 @@ void handleLine(const String &raw_line) {
     if (!handleAlternate(arguments)) g_usb.writeAck(false, arguments);
   } else if (command == "capoff") {
     if (!handleOffState(arguments)) g_usb.writeAck(false, arguments);
+  } else if (command == "capscope") {
+    if (!handleScope(arguments)) g_usb.writeAck(false, arguments);
   } else if (command == "capcaps") {
     handleCapCaps();
     g_usb.writeAck(true, arguments);

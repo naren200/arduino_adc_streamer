@@ -41,6 +41,23 @@ struct OffStateRequest {
   uint32_t prep_hold_us = 0;  // additional repeated preparation, cooperative/cancellable
 };
 
+// capscope (1.8.0): a burst whose commands follow `mode`, then the hold input kept selected
+// with no frames for hold_us (interrupts enabled, cancellable), then tail_frames frames on the
+// hold input. mode 0: every command is Vmid (hold input Vmid); 1: every command is the channel;
+// 2: channel, Vmid, channel, ... The two frames after the burst command the hold input, so the
+// first tail word is the hold input sampled at the first CS fall after the hold.
+struct ScopeRequest {
+  uint8_t adc_number;
+  uint8_t mode;
+  uint8_t channel;  // 15 in mode 0
+  uint16_t commands;
+  uint32_t park_us;
+  uint32_t gap_ns;
+  uint32_t first_clock_delay_ns;
+  uint32_t hold_us;
+  uint8_t tail_frames;
+};
+
 // Command frame `frame` (0 = first after the park) selects the sensor.
 bool commandsSensor(const BurstRequest &request, uint16_t frame);
 
@@ -60,6 +77,12 @@ struct BurstResult {
 
 struct OffStateResult;
 
+struct ScopeResult {
+  BurstResult burst;        // n_frames = commands + 2 + tail_frames when complete, else 0
+  uint64_t hold_cycles = 0;  // cycle count from the last burst frame to the first tail frame
+  bool cancelled = false;
+};
+
 class BurstEngine {
  public:
   // One burst: park on Vmid, connect once, sample the same channel every frame,
@@ -71,6 +94,11 @@ class BurstEngine {
   // are the preparation phase (prep_frames + 2) followed by the probe phase (probe_frames + 2).
   bool runOffState(Ads7953Adc &adc, const OffStateRequest &request, OffStateResult &result,
                    bool (*cancelled)());
+
+  // capscope. Recorded frames: commands + 2 (burst) followed by tail_frames. `cancelled` is
+  // polled during the hold; true parks the converters and returns false with result.cancelled.
+  bool runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeResult &result,
+                bool (*cancelled)());
 
   // Command Vmid for a few frames (leaves the ADC parked). Returns the tags and
   // 12-bit data of the last `count` results via out_words.
