@@ -7,22 +7,15 @@ from pathlib import Path
 import numpy as np
 
 from . import force_model as fm
+from pzt_force_engine.boards.testboard_7953.v1.corrections import bias_values, drift_values
 
 UNLOADED_SETTLE_S = 10.
 UNLOADED_MIN_WINDOW_S = 20.  # independent fit/check halves of at least 10 s
 UNLOADED_MIN_DURATION_S = UNLOADED_SETTLE_S + UNLOADED_MIN_WINDOW_S
 
 
-def bias_values(record):
-    if record and record.get("correction_kind") == "charge_rate":
-        return {tuple(map(int, key.split(":"))): 0. for key in record["routes"]}
-    return {tuple(map(int, key.split(":"))): row["bias_v"]
-            for key, row in record["routes"].items()} if record else None
 
 
-def drift_values(record):
-    return {tuple(map(int, key.split(":"))): row["q_rate_c_per_s"]
-            for key, row in record["routes"].items()} if record and record.get("correction_kind") == "charge_rate" else None
 
 
 def verify_source(record, directory=None):

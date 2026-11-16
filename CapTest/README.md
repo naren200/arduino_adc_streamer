@@ -1,5 +1,9 @@
 # CapTest
 
+The forward force model and replay calculation are supplied by the local
+`pzt-force-engine` package. Install the root requirements or run
+`python -m pip install -e ../pzt-force-engine` from this directory before launch.
+
 One PC application for the capacitance-test firmware of every board of the TestBoard family. It measures, per PZT sensor channel, the total capacitance `C_total` at the channel node and the ratio `C_D / C_total` (`C_D` = the shared mux-output node) from the charge-up curve after a sensor is connected to a parked mux-output node, either **automatically on all channels** or **manually on chosen channels**. Moved here from `Arduino_Sketches/TestBoard_7953_CapTest/`, which now holds the TestBoard_7953 firmware only.
 
 | Board id | Hardware | Firmware project (test / production) | Channels | Protocol, guide |

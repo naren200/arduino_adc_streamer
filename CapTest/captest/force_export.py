@@ -190,8 +190,9 @@ def route_record(result, position: str, settings: Settings, raw_ids: Dict[int, s
                      "note": result.net_note or result.baseline_note or ""},
     }
     # Acquisition times come from the recorded packets, never the export clock.
-    times = [m.source.wall_time for m in result.measurements
-             if m.source is not None and _finite(m.source.wall_time) and m.source.wall_time > 0]
+    times = [stamp for m in result.measurements
+             if (stamp := getattr(m.source, "wall_time", None)) is not None
+             and _finite(stamp) and stamp > 0]
     base["measurement_started_at"] = (datetime.fromtimestamp(min(times), timezone.utc).isoformat()
                                          if times else None)
     base["measured_at"] = (datetime.fromtimestamp(max(times), timezone.utc).isoformat()

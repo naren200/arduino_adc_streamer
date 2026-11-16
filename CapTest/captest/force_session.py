@@ -652,10 +652,14 @@ class ForceCalibrationController:
         window = minimum - force_zero.UNLOADED_SETTLE_S
         if t < minimum or t - self._linear_last_check_s < 1:
             return
+        # Anchor the first fit/check pair to the requested capture duration.
+        # Polling can deliver a batch past that boundary; it must not shift
+        # the labelled 10–20 / 20–30 s windows. Later retries use the new tail.
+        fit_end_s = minimum if self._linear_last_check_s == 0 else t
         self._linear_last_check_s = t
         session = self._need_session()
         result = session.assembler.result(str(session.recorder.path) if session.recorder else "", include_timing=False)
-        record = force_zero.analyse_linear(self.models, result.samples, end_s=t, window_s=window,
+        record = force_zero.analyse_linear(self.models, result.samples, end_s=fit_end_s, window_s=window,
             model_basis=self.base_model_revision(), signature=self.signature(),
             max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
             polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
