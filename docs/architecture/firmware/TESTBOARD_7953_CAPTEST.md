@@ -35,12 +35,12 @@ ASCII, terminated by `*`, answered by `#OK ...` / `#NOT_OK ...` as in production
 
 | Command | Reply |
 | --- | --- |
-| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.8.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
+| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.10.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
 | `capvmid <adc> [n]*` | `# capvmid adc=<a> n=<n> mean_code=<x> min=<c> max=<c> tag_errors=<e>` then `#OK` (average of `n` (default 16, max 64) channel-15 readings). |
 | `capburst <adc> <channel> <samples\|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode>]]*` | `#OK capburst ...` followed immediately by one binary packet. `hold_mode` 1 (firmware 1.1.0, default 0) sends the ADS7953 "continue" command (`0x0000`, SLAS605C Table 7) on every sample frame after the connecting one, so the channel is not re-commanded; see "Same channel re-commanded every frame" below. An incomplete burst (transfer timeout) is acknowledged `#NOT_OK` but still sends its packet with `FLAG_INCOMPLETE`. `auto` covers 6 tau of a guessed 100 pF behind the ADC's bias resistor, capped at 1024 samples. `first_clock_delay_ns` (default 25) is only reported back for the analysis; the firmware does not apply it. |
 | `capalt <adc> <channel> <frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns> [<gap_long_ns>]]*` | Firmware 1.2.0; `gap_long_ns` 1.3.0. Same park, limits and binary packet as `capburst`, with `FLAG_ALTERNATE` set. After the park the commands repeat `sensor_run` (1-8) commands of the channel, then `vmid_run` (1-8) commands of Vmid (input 15), like production with Vmid between channels (`channelrepeat` 1-3, then 2 Vmid frames). `frames` (8-2048) counts command frames; the last two always release to Vmid. Returned word `j >= 2` is the input commanded in frame `j - 2`, and its tag says which. Tag errors count tags that differ from that pattern. `gap_long_ns` (0 = off, otherwise at least `gap_ns`) is the CS-high gap of the frames during which the sensor is connected (command phases 1..`sensor_run`) in every second cycle, so one burst holds two connected times; the interrupt-masked limit is checked as if every frame used it. The CapTest application uses `capalt` with 1 sensor frame, 1 Vmid frame and an automatic long gap as its default TestBoard_7953 method (`captest/capfit.py` `analyze_alternate`; report step 5). |
 | `capoff <adc> <channel> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns>]*` | Firmware 1.5.0. Off-state (`tau_off`) characterization of one channel; see "Off-state measurement (`capoff`)" below. `#NOT_OK` for an argument outside the limits listed there. |
-| `capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<first_clock_delay_ns>]*` | Firmware 1.8.0. Scope test of one input (Scope Test tab): a burst in one of three patterns, the input held with no frames, then a short tail. See "Scope test (`capscope`)" below. |
+| `capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames> [<first_clock_delay_ns> [<warmup_frames>]]*` | Firmware 1.8.0; settling run 1.9.0; warmup and lags up to 1 ms 1.10.0. Scope test of one input (Scope Test tab): a burst in one of three patterns, the same pattern for the settling time, then the settled baseline group. See "Scope test (`capscope`)" below. |
 | `capabort*` | parks all four ADCs on Vmid; `#OK`. `stop*` is an alias. |
 | `spiclock <hz>*` | 100 kHz .. 20 MHz (stricter than production's 30 MHz), both buses. |
 | `mcu*`, `help*` | as in production. |
@@ -108,41 +108,46 @@ during warm-up, achieved preparation time (including a >7.16 s wrap), gap/timest
 release/connection timing, cancellation and parked-versus-production-scanning equivalence (Force Calibration
 plan section 6.4). Initial 1.5.0 hardware runs acquired data but rejected all conditions for the gap error.
 
-## Scope test (`capscope`, firmware 1.8.0)
+## Scope test (`capscope`, firmware 1.10.0)
 
-`capscope` drives the Scope Test tab of the CapTest application. It runs one input under a chosen switching pattern, so the MUX output can be compared on a scope with the ADC samples. It also reads `V_inf`, the MUX output after the input has been held connected with no frames for a chosen time.
+`capscope` drives the Scope Test tab of the CapTest application. It runs one input under a chosen switching pattern, so the MUX output can be compared on a scope with the ADC samples. It then measures `V_inf`, the settled baseline: the same pattern keeps running for a chosen time, and a group of samples is recorded.
 
 ```text
-capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<fcd_ns>]*
+capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames> [<fcd_ns> [<warmup_frames>]]*
 ```
 
-| Mode | Burst commands | Channel token | Hold input |
-| --- | --- | --- | --- |
-| 0 | Vmid (input 15) every frame | must be 15 | Vmid |
-| 1 | the channel every frame | a routed channel | the channel |
-| 2 | channel, Vmid, channel, ... (1:1) | a routed channel | the channel |
+| Mode | Command pattern (index k from 0) | Channel token |
+| --- | --- | --- |
+| 0 | Vmid (input 15) every frame | must be 15 |
+| 1 | the channel every frame | a routed channel |
+| 2 | channel for even k, Vmid for odd k | a routed channel |
 
-**Sequence.**
+**Sequence.** After the park, the pattern runs without a break from index 0:
 
-1. The firmware parks on Vmid for `park_us` (at least 4 frames). The last 16 park results go into the packet's Vmid words.
-2. It sends the `commands` burst frames, then two frames that command the hold input. The mux follows a command one frame late, so the first of these selects the hold input and the second keeps it. The park and the burst run with interrupts masked.
-3. The hold: nothing is clocked and the hold input stays selected. Interrupts are enabled. The 64-bit cycle count runs from the last burst frame. A received byte ends the hold, as with `capoff`.
-4. `tail_frames` frames command the hold input, then the board re-parks on Vmid.
+1. The firmware parks on Vmid, running frames at the burst's own timing, for `park_us` and for at least `warmup_frames` frames (1.10.0; 4-2000, default 4 when the token is absent). This is the ADC sampling warmup before the channel is selected. The last 16 park results go into the packet's Vmid words, and the packet's `park_frames` is the number run.
+2. The burst: `commands` + 2 frames are recorded. The two extra frames, which return the last two results, continue the pattern instead of releasing to Vmid. The park and the burst run with interrupts masked.
+3. The settling run: the pattern runs on, unrecorded, in batches of 5 ms (nominal frame period) with interrupts masked. Each batch is an even number of frames, so the pattern phase is kept. Between batches interrupts run for a short pause, and a received byte ends the run, as `capoff` does. The batches stop once the time left before `settle_us` fits in one batch. The 64-bit cycle count runs from the last burst frame.
+4. The pre-roll and the tail run in one block with interrupts masked and no pause between them. The pre-roll is one more batch of the pattern, unrecorded. The tail is `tail_frames` frames continuing the pattern, recorded: the baseline group. The group therefore always follows at least 5 ms of uninterrupted pattern, many node time constants, so the pauses between batches do not reach it. The board then re-parks on Vmid.
 
-Tail word 0 is the hold input sampled at the first CS fall after the hold. The application reports it as `V_inf`. The other tail words show how the restarted frames move the level.
+The settling time from the last burst frame to the first group frame is between `settle_us` and `settle_us` plus one batch, and at least one batch (the pre-roll) even when `settle_us` is 0.
+
+A recorded word is the input of the pattern command two frames earlier, as in every burst. The application takes the median of the tail words of the measured input as `V_inf`, and their standard deviation as the noise level. In mode 2 the tail alternates channel and Vmid words, so `tail_frames` is twice the number of channel samples.
+
+1.8.0 held the input with no frames instead of running the pattern, and read only the first sample after the hold. The application still opens 1.8.0 and 1.9.0 files (1.8.0 labelled as legacy), but needs 1.10.0 to run the test.
+
+**Long-lag mode (1.10.0).** With `gap_ns` above 100 000 (100 us) the frames run with interrupts masked only during each SPI transfer. The lag wait follows with interrupts enabled. It is measured from the end of the transfer, as in every frame, so an interrupt changes the timing only if it runs past the end of the lag; the burst's period min/max shows it. The 20 ms masked-time checks do not apply in this mode, so a 1 ms lag is possible. Up to 100 us `capscope` behaves exactly as in 1.9.0. Other commands keep their 100 us limit.
 
 **Limits.** Any request outside these is answered `#NOT_OK`:
 
-- `mode` 0-2 and `tail_frames` 1-32.
-- `commands` at least 8, with `commands + 2 + tail_frames` at most 2050.
-- `hold_us` at most 60 000 000, `park_us` at most 10 000, `gap_ns` at most 100 000, and the first-clock delay at most 1000.
+- `mode` 0-2, `tail_frames` at least 1, `commands` at least 8, and `commands + 2 + tail_frames` at most 2050.
+- `settle_us` at most 60 000 000, `park_us` at most 10 000, `gap_ns` at most 1 000 000 (1.10.0; 100 000 before), `warmup_frames` 4-2000, and the first-clock delay at most 1000.
 - The same frame-period and acquisition checks as `capburst`.
-- `park_us` plus `(commands + 12)` frame periods at most 20 ms, and `(tail_frames + 12)` frame periods at most 20 ms.
+- With `gap_ns` up to 100 000: the park (the longer of `park_us` and `warmup_frames` periods) plus `(commands + 12)` frame periods at most 20 ms, and `(tail_frames + 12)` frame periods plus the 5 ms pre-roll at most 20 ms. In long-lag mode these two checks are skipped.
 
 **Reply.** One info line comes before the acknowledgement:
 
 ```text
-# capscope mode=<m> commands=<n> tail=<t> hold_us=<req> hold_hi=<u32> hold_lo=<u32> [cancelled=1]
+# capscope mode=<m> commands=<n> tail=<t> settle_us=<req> settle_hi=<u32> settle_lo=<u32> settle_frames=<f> tail_first=<k> preroll_frames=<p> preroll_cycles=<c> pause_max_cycles=<c> warmup=<w> park_frames=<n> long_lag=<0|1> [cancelled=1]
 #OK capscope ...
 ```
 
@@ -151,13 +156,23 @@ After it comes one standard burst packet:
 - `n_samples` is `commands` and `n_frames` is `commands + 2 + tail_frames`. The burst frames come first, then the tail frames.
 - The channel field is 15 in mode 0.
 - Flags: bit 7 `FLAG_SCOPE` is set, plus `FLAG_ALTERNATE` in mode 2.
-- `hold_hi:hold_lo` is the cycle count from the last burst frame to the first tail frame. The 32-bit timestamps wrap during a hold longer than 7.16 s, so this count is the one to use.
-- The frame-period statistics cover the burst and the tail, not the hold.
-- Tag errors count burst words whose tag differs from the commanded pattern, and tail words not on the hold input.
+- `settle_hi:settle_lo` is the cycle count from the last burst frame to the first tail frame. The 32-bit timestamps wrap during a run longer than 7.16 s, so this count is the one to use.
+- `settle_frames` counts the unrecorded frames of the settling run, pre-roll included. `tail_first` is the pattern index of the first tail command.
+- `preroll_frames` and `preroll_cycles` give the uninterrupted pre-roll right before the group, as a frame count and as the cycle count from its start to the first group frame.
+- `pause_max_cycles` is the longest pause between settling batches, including the pause before the pre-roll.
+- `warmup`, `park_frames` and `long_lag` (1.10.0): the requested minimum park frames, the park frames run, and whether long-lag mode was used.
+- The frame-period statistics cover the burst and the tail, not the settling run.
+- Tag errors count recorded words whose tag differs from the pattern.
 
-A cancelled hold answers `#NOT_OK` with `cancelled=1` and no packet. The converters are parked.
+A cancelled settling run answers `#NOT_OK` with `cancelled=1` and no packet. The converters are parked.
 
-**Verification status.** `pio run` builds 1.8.0 for Teensy 4.1. It has not been flashed or run on the board in this change. The simulator (`captest/sim.py`) speaks `capscope`. The unclocked hold relies on the ADS7953 keeping its manual-mode selection without frames, which has not yet been observed on the scope.
+**Verification status.**
+
+- 1.8.0 was flashed on 2026-11-16 and run on ADC2:5 at 20 MHz with a 0.2 us lag. All three modes returned 0 tag errors. The period was 1380 ns. The 1 s hold read 1.2488 V.
+- 1.9.0 was flashed and run on 2026-11-17 on all four ADCs; the longest pause between settling batches was 2.23 us.
+- 1.10.0 builds (`pio run`, Teensy 4.1) but has not been flashed. Long-lag mode and the warmup are simulator-tested only. The simulator (`captest/sim.py`) speaks the 1.10.0 command and, set to 1.9.0, the older one.
+
+**SPI clock.** The Teensy SPI library sets the LPSPI clock to 240 MHz and uses only the SCK divider, capped at 257, so the clock that runs is 240 MHz / d with d = ceil(240 MHz / requested): never below 933.85 kHz, and other values round down (7 MHz runs at 6.857 MHz). `spi_clock_hz` in the packet and in `capstatus` is the value that was set, not the real clock. The application computes the real clock (`protocol.actual_spi_hz`) and, in the Scope Test, sends ceil(240 MHz / d), so the firmware's nominal period uses it. The 2026-11-17 runs requested at 100 and 500 kHz ran at 933.85 kHz (18.22 us frames).
 
 ## Continuous capture (capture protocol 1, firmware 1.4.0)
 

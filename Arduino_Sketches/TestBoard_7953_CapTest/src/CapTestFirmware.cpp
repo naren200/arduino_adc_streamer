@@ -166,7 +166,7 @@ void printHelp() {
   Serial.println(F("# capburst <adc 1-4> <channel> <samples|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode 0|1>]]"));
   Serial.println(F("# capalt <adc 1-4> <channel> <frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<gap_long_ns>]]"));
   Serial.println(F("# capoff <adc 1-4> <channel> <prep_frames> <wait_us <= 60000000> <probe_frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<prep_hold_us <= 10000000>]] (frame counts are whole cycles)"));
-  Serial.println(F("# capscope <adc 1-4> <mode 0 vmid|1 channel|2 channel+vmid> <channel (15 in mode 0)> <commands> <park_us> <gap_ns> <hold_us <= 60000000> <tail_frames 1-32> [<first_clock_delay_ns>]"));
+  Serial.println(F("# capscope <adc 1-4> <mode 0 vmid|1 channel|2 channel+vmid> <channel (15 in mode 0)> <commands> <park_us> <gap_ns> <settle_us <= 60000000> <tail_frames> [<first_clock_delay_ns> [<warmup_frames 4-2000>]] (gap_ns <= 1000000; above 100000 interrupts run during the lag)"));
   Serial.println(F("# capcaps, capcfg begin <gap_ns> <fcd_ns> <lag_us> 1 | route <adc> <ch> | commit, capstart [max_sweeps], capstop, capstat (continuous capture)"));
   Serial.println(F("# Binary burst reply follows '#OK' as documented in TESTBOARD_7953_CAPTEST.md"));
 }
@@ -366,24 +366,31 @@ bool handleOffState(const String &arguments) {
   return true;  // ack already written
 }
 
-// capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames>
+// capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames>
 //          [<fcd_ns>]
-// Scope test (1.8.0): park on Vmid, a burst of `commands` frames (mode 0 Vmid only, channel 15;
-// 1 the channel every frame; 2 channel and Vmid alternating), the hold input kept selected with
-// no frames for hold_us (cancellable), then tail_frames frames on it. One packet; the text line
-// before the acknowledgement carries the 64-bit hold in cycles.
+// Scope test (1.9.0): park on Vmid, then one continuous command pattern (mode 0 Vmid only with
+// channel 15; 1 the channel every frame; 2 channel and Vmid alternating). The first commands + 2
+// frames are recorded, the pattern runs on unrecorded for settle_us (cancellable between batches),
+// then tail_frames frames are recorded: the settled baseline group, right after one uninterrupted
+// pre-roll batch in the same masked block. One packet; the text line
+// before the acknowledgement carries the 64-bit settling time in cycles.
+// 1.10.0: optional <warmup_frames> after <fcd_ns> (minimum Vmid park frames, 4-2000, default 4),
+// and gap_ns up to 1 ms; above kMaxGapNs the frames run in long-lag mode (interrupts enabled
+// during each lag wait) and the 20 ms masked-block checks do not apply.
 bool handleScope(const String &arguments) {
   const Tokens tokens = tokenize(arguments);
-  if (tokens.count < 8 || tokens.count > 9) return false;
+  if (tokens.count < 8 || tokens.count > 10) return false;
   uint32_t adc_number = 0, mode = 0, channel = 0, commands = 0, park_us = 0, gap_ns = 0;
-  uint32_t hold_us = 0, tail = 0, fcd_ns = 25;
+  uint32_t settle_us = 0, tail = 0, fcd_ns = 25, warmup = kMinWarmupFrames;
   if (!parseUnsigned(tokens.item[0], adc_number) || !parseUnsigned(tokens.item[1], mode) ||
       !parseUnsigned(tokens.item[2], channel) || !parseUnsigned(tokens.item[3], commands) ||
       !parseUnsigned(tokens.item[4], park_us) || !parseUnsigned(tokens.item[5], gap_ns) ||
-      !parseUnsigned(tokens.item[6], hold_us) || !parseUnsigned(tokens.item[7], tail)) {
+      !parseUnsigned(tokens.item[6], settle_us) || !parseUnsigned(tokens.item[7], tail)) {
     return false;
   }
-  if (tokens.count == 9 && !parseUnsigned(tokens.item[8], fcd_ns)) return false;
+  if (tokens.count >= 9 && !parseUnsigned(tokens.item[8], fcd_ns)) return false;
+  if (tokens.count == 10 && !parseUnsigned(tokens.item[9], warmup)) return false;
+  if (warmup < kMinWarmupFrames || warmup > kMaxWarmupFrames) return false;
   if (mode > 2) return false;
   if (mode == 0 ? channel != testboard_config::kDefaultVmidChannel
                 : (channel > 15 || !channelRouted(adc_number, channel))) {
@@ -391,9 +398,8 @@ bool handleScope(const String &arguments) {
   }
   Ads7953Adc *adc = adcFor(adc_number);
   if (adc == nullptr) return false;
-  if (tail < 1 || tail > kMaxScopeTailFrames) return false;
-  if (commands < 8 || commands + kLeadFrames + tail > kMaxFrames) return false;
-  if (hold_us > kMaxOffWaitUs || park_us > kMaxParkUs || gap_ns > kMaxGapNs ||
+  if (tail < 1 || commands < 8 || commands + kLeadFrames + tail > kMaxFrames) return false;
+  if (settle_us > kMaxScopeSettleUs || park_us > kMaxParkUs || gap_ns > kMaxScopeGapNs ||
       fcd_ns > kMaxFirstClockDelayNs) {
     return false;
   }
@@ -402,11 +408,17 @@ bool handleScope(const String &arguments) {
   if (period_ns < kMinFramePeriodNs) return false;
   const uint32_t clock_period_ns = 1000000000UL / clock_hz;
   if (period_ns < fcd_ns + 13u * clock_period_ns + kMinAcquisitionNs) return false;
-  // The burst and the tail mask interrupts on their own; the hold does not.
-  const uint64_t burst_us = static_cast<uint64_t>(park_us) +
-                            static_cast<uint64_t>(commands + 12u) * period_ns / 1000u;
-  const uint64_t tail_us = static_cast<uint64_t>(tail + 12u) * period_ns / 1000u;
-  if (burst_us > kMaxCriticalUs || tail_us > kMaxCriticalUs) return false;
+  const bool long_lag = gap_ns > kMaxGapNs;
+  if (!long_lag) {
+    // The burst and the tail mask interrupts on their own; the settling run in short batches.
+    // The park lasts park_us or the warmup frames, whichever is longer.
+    const uint64_t warmup_us = static_cast<uint64_t>(warmup) * period_ns / 1000u;
+    const uint64_t park_eff_us = warmup_us > park_us ? warmup_us : park_us;
+    const uint64_t burst_us = park_eff_us + static_cast<uint64_t>(commands + 12u) * period_ns / 1000u;
+    // The tail shares its masked block with the pre-roll (one settling batch).
+    const uint64_t tail_us = static_cast<uint64_t>(tail + 12u) * period_ns / 1000u + kScopeBatchUs;
+    if (burst_us > kMaxCriticalUs || tail_us > kMaxCriticalUs) return false;
+  }
 
   ScopeRequest request;
   request.adc_number = static_cast<uint8_t>(adc_number);
@@ -416,8 +428,9 @@ bool handleScope(const String &arguments) {
   request.park_us = park_us;
   request.gap_ns = gap_ns;
   request.first_clock_delay_ns = fcd_ns;
-  request.hold_us = hold_us;
-  request.tail_frames = static_cast<uint8_t>(tail);
+  request.settle_us = settle_us;
+  request.tail_frames = static_cast<uint16_t>(tail);
+  request.warmup_frames = static_cast<uint16_t>(warmup);
 
   ScopeResult result;
   g_last_adc = request.adc_number;
@@ -428,12 +441,28 @@ bool handleScope(const String &arguments) {
   Serial.print(commands);
   Serial.print(F(" tail="));
   Serial.print(tail);
-  Serial.print(F(" hold_us="));
-  Serial.print(hold_us);
-  Serial.print(F(" hold_hi="));
-  Serial.print(static_cast<uint32_t>(result.hold_cycles >> 32));
-  Serial.print(F(" hold_lo="));
-  Serial.print(static_cast<uint32_t>(result.hold_cycles & 0xFFFFFFFFu));
+  Serial.print(F(" settle_us="));
+  Serial.print(settle_us);
+  Serial.print(F(" settle_hi="));
+  Serial.print(static_cast<uint32_t>(result.settle_cycles >> 32));
+  Serial.print(F(" settle_lo="));
+  Serial.print(static_cast<uint32_t>(result.settle_cycles & 0xFFFFFFFFu));
+  Serial.print(F(" settle_frames="));
+  Serial.print(result.settle_frames);
+  Serial.print(F(" tail_first="));
+  Serial.print(result.tail_first);
+  Serial.print(F(" preroll_frames="));
+  Serial.print(result.preroll_frames);
+  Serial.print(F(" preroll_cycles="));
+  Serial.print(result.preroll_cycles);
+  Serial.print(F(" pause_max_cycles="));
+  Serial.print(result.pause_max_cycles);
+  Serial.print(F(" warmup="));
+  Serial.print(warmup);
+  Serial.print(F(" park_frames="));
+  Serial.print(result.burst.park_frames);
+  Serial.print(F(" long_lag="));
+  Serial.print(result.long_lag ? 1 : 0);
   Serial.println(result.cancelled ? F(" cancelled=1") : F(""));
   g_usb.writeAck(complete, arguments);
   if (result.cancelled) return true;  // no packet: the host asked to stop

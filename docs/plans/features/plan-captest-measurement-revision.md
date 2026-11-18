@@ -121,15 +121,18 @@ at a chosen SPI clock and frame lag, with the settled level `V_inf` measured on 
 
 | Setting | Range / default | Meaning |
 | --- | --- | --- |
-| SPI clock | 100 kHz - 20 MHz, default the Settings value (20 MHz) | `spiclock` before the test; the Settings value is restored afterwards |
-| Lag | 0-100 us (firmware `gap_ns` limit), default 0.2 us | extra time between frames (`gap_ns`); frame period = 16 / SPI clock + lag |
+| SPI clock | 100 kHz - 20 MHz requested, default the Settings value (20 MHz) | `spiclock` before the test; the Settings value is restored afterwards. The real clock (240 MHz / divider, at least 933.85 kHz) is shown and used (section 0.2.1) |
+| Lag | 0-1000 us (1.10.0; 100 us before), default 0.2 us | extra time between frames (`gap_ns`); frame period = 16 / SPI clock + lag. Above 100 us: long-lag mode |
+| Vmid warmup | 4-2000 frames, default 20 (1.10.0) | minimum Vmid park frames before the pattern |
 | ADC / channel | routed channels of the selected ADC | the input under test (scenarios 2 and 3) |
 | Burst length | in ms or in samples of the channel | converted to frame commands; scenario 3 needs two frames per channel sample |
-| V_inf time | 0-60 s, default 5 s | how long the input is held connected, with no frames, before `V_inf` is read |
+| V_inf time | 0-60 s, default 5 s | how long the scenario's pattern keeps running after the burst before the baseline group is recorded |
+| V_inf samples | 8-1024, default 256 | samples of the measured input in the baseline group (scenario 3 records two frames per sample) |
 
 The effective frame count, burst duration and channel sample rate are shown before the start. A
-request beyond the firmware limits (2048 commands including the `V_inf` tail, 20 ms with interrupts
-masked) is reduced to the limit, and the panel says so.
+request beyond the firmware limits is reduced to the limit, and the panel says so. The limits are
+2050 frames per packet (burst plus baseline group) and 20 ms with interrupts masked, for the burst
+and for the group separately.
 
 **Scenarios** (each starts parked on Vmid, input 15, as every CapTest burst does):
 
@@ -137,33 +140,49 @@ masked) is reduced to the limit, and the panel says so.
 2. **Channel held:** every frame commands the channel (no switching back to Vmid until the end).
 3. **Channel with Vmid between samples:** channel, Vmid, channel, ... (`capalt` pattern 1:1, no long gap).
 
-**`V_inf`.** After the burst the firmware keeps the mux on the input under test (input 15 in
-scenario 1) and stops clocking for the `V_inf` time, with interrupts enabled and cancellable. It
-then runs a short tail of frames on the same input. The first tail word is the sample taken at the
-first CS fall after the hold, i.e. the MUX output after `V_inf` seconds with no frame since. That word
-is reported as `V_inf`; the remaining tail words show how much the restarted frames move it. In
-scenarios 2 and 3 this is the level the channel settles to when held, not the alternating
-production baseline, which the Vinf mode of section 0 measures.
+**`V_inf` (revised 2026-11-17, firmware 1.9.0).** `V_inf` is the settled baseline of the measured
+input after a long run, with the sensor untouched. After the burst, the same pattern keeps running
+for the V_inf time. The firmware then records the baseline group in that pattern:
 
-**Firmware (TestBoard_7953_CapTest 1.8.0, production untouched):** new command
+- `V_inf` is the **median** of the measured input's samples in the group.
+- Their **standard deviation** is the noise level.
+- Also reported: n, the minimum and maximum, and the drift across the group from a straight-line
+  fit. The drift is near 0 when the input has settled.
+- In scenario 3 the group alternates channel and Vmid, so it also gives the Vmid median and SD.
+- In scenario 3 the baseline is the alternating level, close to what production runs. In
+  scenario 2 it is the level under continuous selection.
+
+The first version (1.8.0, 2026-11-16) held the input with no frames and read one sample after the
+hold. That measured something else and gave no noise level; it was replaced at the user's request.
+
+**Firmware (TestBoard_7953_CapTest 1.9.0, production untouched):** command
 
 ```text
-capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <hold_us> <tail_frames> [<fcd_ns>]
+capscope <adc> <mode 0|1|2> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames> [<fcd_ns>]
 ```
 
 - Mode 0 requires channel 15. Modes 1 and 2 require a routed channel.
-- Sequence: park on Vmid for `park_us`, then the burst commands, then two lead frames that command
-  the hold input. The burst runs with interrupts masked, as in `capburst`.
-- After the burst comes the hold: the cycle counter accumulates in 64 bits, and a received byte
-  ends it as `capabort` does. Then `tail_frames` (1-32) frames command the hold input, and the board
+- One continuous pattern after the park on Vmid: mode 0 is Vmid only, mode 1 the channel every
+  frame, and mode 2 the channel on even command indices and Vmid on odd ones.
+- The burst is `commands` + 2 frames, recorded, with interrupts masked as in `capburst`.
+- The settling run continues the pattern, unrecorded, for `settle_us`. It runs in 5 ms batches with
+  interrupts masked. Between batches the firmware polls for a command byte, which cancels the run as
+  `capabort` does. The cycle counter accumulates in 64 bits.
+- The last batch (the pre-roll) and the baseline group run in one masked block with no pause, so the
+  group follows at least 5 ms of uninterrupted pattern. The pauses between batches cannot distort
+  it (user request, 2026-11-17). The group plus the pre-roll must fit in 20 ms. The board then
   re-parks on Vmid.
-- The info line `# capscope mode= commands= tail= hold_us= hold_hi= hold_lo=` precedes the ack.
+- The info line `# capscope mode= commands= tail= settle_us= settle_hi= settle_lo= settle_frames=
+  tail_first= preroll_frames= preroll_cycles= pause_max_cycles=` precedes the ack. The longest pause
+  goes into the metadata.
 - The packet is the normal `CB` packet: `n_samples = commands`, `n_frames = commands + 2 + tail`.
-  New flag bit 7 `FLAG_SCOPE`, plus `FLAG_ALTERNATE` in mode 2. Mode 0 packets carry channel 15.
-- A cancelled hold answers `#NOT_OK` with no packet, like `capoff`.
+  Flag bit 7 is `FLAG_SCOPE`, plus `FLAG_ALTERNATE` in mode 2. Mode 0 packets carry channel 15.
+- A cancelled settling run answers `#NOT_OK` with no packet, like `capoff`.
+- 1.8.0 used `hold_us` and a hold with no frames. The app reads its files (marked legacy) but needs
+  1.9.0 to run.
 
 **Start and scope guidance.** Start opens a 3 s countdown before each selected scenario, so the
-user can arm the scope (SINGLE) between scenarios. Stop ends a countdown or the hold. The tab shows
+user can arm the scope (SINGLE) between scenarios. Stop ends a countdown or the settling run. The tab shows
 scope instructions and recommended settings computed from the current setup: probe point (MXO / OPA365
 output), timebase, trigger, vertical scale and offset, memory depth, and how to export CSV.
 
@@ -171,13 +190,15 @@ output), timebase, trigger, vertical scale and offset, memory depth, and how to 
 
 - The samples in volts with their time, input tag and channel/Vmid marking.
 - The difference between adjacent samples of the measured input.
-- `V_inf` with the tail and the actual hold time.
+- `V_inf` (median), its SD, n, min/max and drift, the baseline group itself, and the actual
+  settling time.
 - Metadata: channel sample rate (nominal and measured), SPI clock, lag, ADC/channel, the bias
   resistor `R_bias` of that ADC (from the Settings table), test length in
   ms, number of samples and frames, date-time, recommended scope parameters, flags and tag errors,
   firmware version and boot id.
 
-The plots show the samples, the differences and `V_inf`, and can be saved as an image. Files go to
+The plots show the samples, the differences and `V_inf`, and the baseline group with its median
+and plus and minus one SD. They can be saved as an image. Files go to
 `CapTest/Results/<board>/GUI_Scope_Tests/<YYYY-MM-DD>/`, named
 `<date>_<time>_<scenario>_A<adc>CH<ch>_spi<kHz>kHz_lag<us>us`, as `.json` (metadata, samples, raw
 packet) and `.csv` (samples). Saved images use the same name.
@@ -189,21 +210,27 @@ automatically: the shift is found that minimizes the median difference between t
 samples of the measured input at their CS-fall times. It can then be adjusted by hand. The median
 voltage difference after alignment is shown; earlier shots read about 80 mV low during bursts.
 
-**Tests:** simulator support for `capscope` (sim firmware 1.8.0), protocol and client round trips
+**Tests:** simulator support for `capscope` (sim firmware 1.9.0), protocol and client round trips
 including cancel, the scenario run and its files, the length/limit conversion, the CSV parser on
 the DHO and older forms, alignment on a synthetic trace, and the GUI tab headless.
 
 **Docs:** `TESTBOARD_7953_CAPTEST.md` (`capscope`), `CAPTEST_USER_GUIDE.md` and the Help tab
 (Scope Test), and this section's status.
 
-**Implementation status (2026-11-16): implemented, simulator-tested only.**
+**Implementation status.**
 
-- Firmware 1.8.0 `capscope` builds with `pio run` but has not been flashed.
+- 2026-11-16, firmware 1.8.0 (hold with no frames): flashed and run on ADC2:5 at 20 MHz with a
+  0.2 us lag. All three modes returned 0 tag errors and the expected flags. The period was 1380 ns,
+  so the duration estimate was corrected to 580 ns of overhead per frame. The 1 s hold read
+  1.2488 V, and the frames after it fell about 0.6 mV each.
+- 2026-11-17, firmware 1.9.0 (settled baseline group, median and SD): builds with `pio run`. Not
+  flashed and simulator-tested only. The suite passes (770).
 - Python: `captest/scope_test.py` (planning, run, files, CSV import, alignment) and
   `captest/scope_test_panel.py` (the tab). The protocol and client gained `capscope`, and the client's
-  cancellable long-reply wait is now shared with `capoff`. The simulator speaks `capscope`, and its
-  default firmware is 1.8.0.
-- Tests: `tests/test_scope_test.py`, 12 cases. The full suite passes (769).
+  cancellable long-reply wait is now shared with `capoff`. The simulator speaks `capscope`; it
+  simulates at most 4000 frames of the settling run, after which the node is in its steady state.
+  Its default firmware is 1.9.0.
+- Tests: `tests/test_scope_test.py`, 13 cases.
 - Docs updated: `TESTBOARD_7953_CAPTEST.md`, `CAPTEST_USER_GUIDE.md`, the Help tab and `CapTest/README.md`.
 - Alignment precision is noise-limited. On a synthetic 2 mV-noise trace with 1.1 us samples, the
   shift is recovered to within about 30 ns.
@@ -211,9 +238,86 @@ the DHO and older forms, alignment on a synthetic trace, and the GUI tab headles
 
 **Not verified until run on the board:**
 
-- That the mux holds the input during the unclocked hold. The ADS7953 keeps the manual-mode
-  selection, but this has not been observed with the scope.
+- The length of the pauses between settling batches on the board (`pause_max_cycles`). The pre-roll keeps
+  them out of the group in any case.
+- The noise level and settled baselines on real channels with 1.9.0.
 - The scope/ADC alignment on real captures.
+
+**Board runs of 2026-11-17 (firmware 1.9.0, flashed by the user).** Scenario 1 on all four ADCs,
+scenario 3 on ADC1:0-2, ADC2:5-7 and ADC4:5-7, scenario 2 on 2:6 and 2:7, with scope captures.
+The longest pause between settling batches was 2.23 us. Analysis reports:
+`CapTest/Results/TestBoard_7953/GUI_Scope_Tests/2026-11-17/` (`vmid_only/` and
+`vmid_switch/2026-11-17_Vmid_switch_report.pdf`). These runs found the SPI clock floor below.
+
+### 0.2.1 Revision - 18 November 2026: real SPI clock, lag up to 1000 us, Vmid warmup (firmware 1.10.0)
+
+User requests of 2026-11-18:
+
+1. **Show the real SPI clock.** The Teensy SPI library sets the LPSPI clock to 720 MHz / 3 =
+   240 MHz and uses only the SCK divider, capped at 257 (`SPI.h`), so the clock that runs is
+   240 MHz / d with d = ceil(240 MHz / requested), at most 257. Below 933.85 kHz every request
+   gives 933.85 kHz, and other clocks round down (7 MHz runs at 6.857 MHz). The 2026-11-17 runs
+   requested at 100 and 500 kHz both ran at 933.85 kHz (frame period 18.22 us), and their metadata
+   and file names give the requested clock.
+   - New helper `protocol.actual_spi_hz(requested)` (Teensy 4.x LPSPI, both boards).
+   - Scope Test tab: the SPI field shows the real clock next to it, and a plan note appears when
+     it differs from the request by more than 0.1 %. The tab sends `ceil(240 MHz / d)`, so the
+     firmware's nominal period uses the real clock, and the plan, the metadata
+     (`spi_clock_hz` = real, plus `spi_clock_requested_hz`) and the file name use the real clock.
+     Files saved before the change are relabelled with the real clock when reopened. Their names
+     on disk are not changed.
+   - Settings tab: the SPI clock field shows the real clock next to it. What the field sends is
+     unchanged.
+   - No firmware change for this item: the LPSPI prescaler would allow lower clocks, but
+     `SpiController.cpp` is production source that CapTest reuses read-only.
+2. **Lag between samples up to 1000 us** (was 100 us), for `capscope` only. A 1 ms lag cannot fit
+   the 20 ms interrupt-masked block: at least 8 commands, 2 lead frames and the park would exceed it.
+   - Above 100 us (`gap_ns > 100000`) `capscope` runs in **long-lag mode**. Interrupts are masked
+     only for each frame's SPI transfer. They are enabled during the lag wait, which keeps
+     measuring from the end of the previous frame, so an interrupt shifts a frame only if it runs
+     past the end of the lag (reported in the period min/max).
+   - The 20 ms checks for the burst and for the group do not apply in long-lag mode; the
+     2050-frame packet limit does.
+   - Up to 100 us nothing changes: the masked blocks, limits and timing are the same as 1.9.0.
+   - Other commands (`capburst`, `capalt`, `capoff`, scan) keep the 100 us limit.
+   - The info line gains `long_lag=1` in that mode, and the metadata records it.
+3. **Vmid warmup before the channel.** The park already runs Vmid frames at the burst's own timing
+   for `park_us` (at least 4 frames). With long lags `park_us` can be only a few frames (1000 us at
+   a 118 us period is 8 frames), so a new `warmup_frames` setting sets the minimum number of park
+   frames. Default 20, user setting 4-2000.
+   - The park lasts until both `park_us` and `warmup_frames` are satisfied.
+   - The GUI sends the setting in every scenario; in scenario 1 it only lengthens the park.
+   - The masked-time check counts the longer of the two.
+   - The last 16 park words stay in the packet (`vmid_park_v`). The metadata records
+     `warmup_frames` and the actual `park_frames`.
+
+**Command (1.10.0):**
+
+```text
+capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames> [<fcd_ns> [<warmup_frames>]]
+```
+
+`gap_ns` up to 1 000 000; `warmup_frames` 4-2000, default 4 when the token is absent (1.9.0
+behaviour). The info line adds `warmup= park_frames= long_lag=`. The app requires 1.10.0 for the
+Scope Test, and the simulator defaults to 1.10.0.
+
+**Tests:** real-clock helper (divider edge cases, floor, exact clocks), plan and metadata with the
+real clock, long-lag limits and planning, warmup in the command and in the packet's park count,
+rejection of a lag above 1000 us, the 1.10.0 requirement message, and the GUI tab.
+
+**Implementation status (2026-11-18): implemented, simulator-tested only.**
+
+- Firmware 1.10.0 (`TestBoard_7953_CapTest`) builds with `pio run`; not flashed. Production
+  sources untouched.
+- Python: `protocol.actual_spi_hz` / `spi_divider` / `spi_command_hz`; `scope_test.py` (real
+  clock, long-lag planning, warmup, metadata `spi_clock_requested_hz`, `spi_clock_sent_hz`,
+  `spi_divider`, `long_lag`, `warmup_frames`, `park_frames`); the Scope Test panel ("runs at"
+  label, lag up to 1000 us, Vmid warmup field); the Settings tab ("runs at" label); the client
+  and the simulator (1.10.0 command, 1.9.0 behaviour kept when set to 1.9.0).
+- Tests: `tests/test_scope_test.py`, 21 cases.
+- Docs: `TESTBOARD_7953_CAPTEST.md`, `CAPTEST_USER_GUIDE.md`, the Help tab and `CapTest/README.md`.
+- Not verified on the board: long-lag timing (period min/max at 1 ms lag), USB behaviour during
+  long-lag runs, and the warmup's effect on the start-of-burst behaviour seen on the scope.
 
 ## 1. Why this plan exists
 

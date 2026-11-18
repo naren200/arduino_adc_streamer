@@ -55,6 +55,14 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.spi_spin.setSingleStep(100)
         self.spi_spin.setSuffix(" kHz")
         self.spi_spin.setValue(20000)
+        self.spi_actual_label = QtWidgets.QLabel("")
+        self.spi_actual_label.setToolTip(
+            "The clock the board actually runs: 240 MHz / d, with the Teensy SPI divider d = "
+            "ceil(240 MHz / requested), at most 257 (lowest clock 933.85 kHz). It is the clock used "
+            "for the plan, the metadata and the file name.")
+        spi_row = QtWidgets.QHBoxLayout()
+        spi_row.addWidget(self.spi_spin, 1)
+        spi_row.addWidget(self.spi_actual_label)
         self.lag_spin = QtWidgets.QDoubleSpinBox()
         self.lag_spin.setRange(0.0, st.MAX_LAG_US)
         self.lag_spin.setDecimals(3)
@@ -78,28 +86,42 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.park_spin.setRange(0, st.MAX_PARK_US)
         self.park_spin.setSuffix(" us")
         self.park_spin.setValue(1000)
-        self.tail_spin = QtWidgets.QSpinBox()
-        self.tail_spin.setRange(1, 32)
-        self.tail_spin.setValue(st.DEFAULT_TAIL_FRAMES)
+        self.vinf_samples_spin = QtWidgets.QSpinBox()
+        self.vinf_samples_spin.setRange(st.MIN_VINF_SAMPLES, st.MAX_VINF_SAMPLES)
+        self.vinf_samples_spin.setSingleStep(64)
+        self.vinf_samples_spin.setValue(st.DEFAULT_VINF_SAMPLES)
+        self.warmup_spin = QtWidgets.QSpinBox()
+        self.warmup_spin.setRange(st.MIN_WARMUP_FRAMES, st.MAX_WARMUP_FRAMES)
+        self.warmup_spin.setSuffix(" frames")
+        self.warmup_spin.setValue(st.DEFAULT_WARMUP_FRAMES)
         form.addRow("ADC", self.adc_combo)
         form.addRow("Channel", self.channel_combo)
-        form.addRow("SPI clock", self.spi_spin)
+        form.addRow("SPI clock", spi_row)
         form.addRow("Lag between samples", self.lag_spin)
         form.addRow("Burst length", length_row)
         form.addRow("V_inf time", self.vinf_spin)
         form.addRow("Park on Vmid before", self.park_spin)
-        form.addRow("V_inf tail frames", self.tail_spin)
+        form.addRow("Vmid warmup", self.warmup_spin)
+        form.addRow("V_inf samples", self.vinf_samples_spin)
         tips = {
-            self.spi_spin: "SPI clock for the test (100 kHz - 20 MHz). The Settings value is restored afterwards.",
-            self.lag_spin: "Extra time between frames (firmware gap_ns, 0-100 us). Frame period = 16 / SPI clock "
-                           "+ lag (+ about 0.58 us of overhead, measured).",
+            self.spi_spin: "Requested SPI clock for the test (100 kHz - 20 MHz). The board runs 240 MHz / d "
+                           "(shown next to it); below 933.85 kHz it runs at 933.85 kHz. The Settings value is "
+                           "restored afterwards.",
+            self.lag_spin: "Extra time between frames (firmware gap_ns, 0-1000 us). Frame period = 16 / SPI clock "
+                           "+ lag (+ about 0.58 us of overhead, measured). Above 100 us the firmware runs in "
+                           "long-lag mode: interrupts are enabled during each lag wait, so the 20 ms "
+                           "masked-time limits do not apply.",
+            self.warmup_spin: "Minimum number of Vmid frames in the park before the pattern starts (ADC sampling "
+                              "warmup, firmware 1.10.0). The park lasts the park time and at least this many "
+                              "frames. In scenario 1 it only lengthens the park.",
             self.length_spin: "Burst length in ms, or in samples of the measured input. Scenario 3 needs two "
                               "frames per channel sample.",
-            self.vinf_spin: "After the burst the input stays selected with no frames for this time; the first "
-                            "frame after it reads V_inf.",
+            self.vinf_spin: "After the burst the same pattern keeps running for this time, so the input settles "
+                            "to its baseline; then the V_inf samples are recorded.",
             self.park_spin: "Vmid frames before the burst (as in every CapTest burst).",
-            self.tail_spin: "Frames after the V_inf hold. The first one is V_inf; the rest show how the "
-                            "restarted frames move it.",
+            self.vinf_samples_spin: "Samples of the measured input recorded after the V_inf time. V_inf is their "
+                                    "median and the noise their standard deviation. Scenario 3 records two "
+                                    "frames per sample (channel and Vmid).",
         }
         for widget, tip in tips.items():
             widget.setToolTip(tip)
@@ -167,7 +189,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.adc_combo.currentIndexChanged.connect(self._adc_changed)
         self.length_unit.currentIndexChanged.connect(self._unit_changed)
         for spin in (self.spi_spin, self.lag_spin, self.length_spin, self.vinf_spin, self.park_spin,
-                     self.tail_spin):
+                     self.vinf_samples_spin, self.warmup_spin):
             spin.valueChanged.connect(self.update_plan)
         self.channel_combo.currentIndexChanged.connect(self.update_plan)
         self.adc_combo.setCurrentIndex(1)
@@ -244,8 +266,25 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.diff_plot.setXLink(self.volt_plot)
         self.diff_curve = self.diff_plot.plot(pen=pg.mkPen("#a78bfa", width=1.2), symbol="o", symbolSize=3,
                                               symbolBrush="#a78bfa", symbolPen=None)
+        self.base_plot = self.graphs.addPlot(row=2, col=0, title="V_inf: baseline group after the V_inf time")
+        self.base_plot.setLabel("left", "Voltage", units="V")
+        self.base_plot.setLabel("bottom", "Time from the first V_inf frame", units="s")
+        self.base_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.base_curve = self.base_plot.plot(pen=pg.mkPen("#facc15", width=1), symbol="o", symbolSize=3,
+                                              symbolBrush="#facc15", symbolPen=None)
+        self.base_other = self.base_plot.plot(pen=None, symbol="o", symbolSize=3, symbolBrush="#9ca3af",
+                                              symbolPen=None)
+        dash = QtCore.Qt.PenStyle.DashLine
+        self.base_median = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#f87171", width=1.5),
+                                           label="median", labelOpts={"position": 0.95, "color": "#f87171"})
+        self.base_sd = [pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#f87171", width=1, style=dash))
+                        for _ in range(2)]
+        for line in (self.base_median, *self.base_sd):
+            self.base_plot.addItem(line)
+            line.hide()
         self.graphs.ci.layout.setRowStretchFactor(0, 3)
         self.graphs.ci.layout.setRowStretchFactor(1, 2)
+        self.graphs.ci.layout.setRowStretchFactor(2, 2)
         right.addWidget(self.image_area, 3)
 
         scope_row = QtWidgets.QHBoxLayout()
@@ -293,7 +332,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
             spi_hz=int(round(self.spi_spin.value() * 1000)), lag_us=float(self.lag_spin.value()),
             length=float(self.length_spin.value()), length_unit=self.length_unit.currentData(),
             vinf_s=float(self.vinf_spin.value()), park_us=int(self.park_spin.value()),
-            tail_frames=int(self.tail_spin.value()))
+            vinf_samples=int(self.vinf_samples_spin.value()), warmup_frames=int(self.warmup_spin.value()))
 
     def selected_modes(self) -> List[int]:
         return [mode for mode, check in self.scenario_checks.items() if check.isChecked()]
@@ -306,13 +345,19 @@ class ScopeTestPanel(QtWidgets.QWidget):
         if self.channel_combo.currentData() is None:
             return
         setup = self.setup()
+        actual = setup.actual_spi_hz
+        exact = abs(actual - setup.spi_hz) <= 1e-3 * setup.spi_hz
+        self.spi_actual_label.setText("runs at %s" % st.format_hz(actual))
+        self.spi_actual_label.setStyleSheet("" if exact else "color: #b35900; font-weight: bold;")
         plans = [st.plan_scenario(setup, mode) for mode in self.selected_modes()]
-        lines = []
+        # Notes shared by every scenario (SPI clock, long-lag mode) are shown once, at the top.
+        common = [n for n in plans[0].notes if all(n in p.notes for p in plans)] if plans else []
+        lines = list(common)
         for plan in plans:
             lines.append("%s: %d frames, %d samples, about %s, channel %.1f kSa/s%s" % (
                 plan.scenario.title, plan.commands, plan.channel_samples, st.format_time(plan.duration_s),
                 plan.channel_rate_hz / 1e3, "" if plan.ok else " - NOT POSSIBLE"))
-            lines.extend("   " + note for note in plan.notes)
+            lines.extend("   " + note for note in plan.notes if note not in common)
         if not plans:
             lines.append("Select at least one scenario.")
         self.plan_label.setText("\n".join(lines))
@@ -339,8 +384,8 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.start_button.setEnabled(not active and plans_ok and self._board_ready())
         self.stop_button.setEnabled(active)
         for widget in (self.adc_combo, self.channel_combo, self.spi_spin, self.lag_spin, self.length_spin,
-                       self.length_unit, self.vinf_spin, self.park_spin, self.tail_spin,
-                       *self.scenario_checks.values(), self.open_run_button):
+                       self.length_unit, self.vinf_spin, self.park_spin, self.vinf_samples_spin,
+                       self.warmup_spin, *self.scenario_checks.values(), self.open_run_button):
             widget.setEnabled(not active)
         run = self.current_run()
         self.import_button.setEnabled(run is not None)
@@ -407,7 +452,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
             return run
 
         self.running_mode = mode
-        self.countdown_label.setText("Running %s (burst, then V_inf hold %g s) ..."
+        self.countdown_label.setText("Running %s (burst, then the same pattern for %g s and the V_inf samples) ..."
                                      % (st.SCENARIOS[mode].title, setup.vinf_s))
         if not w.start_job(job):
             self.running_mode = None
@@ -422,7 +467,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
             self.countdown_label.setText("Stopped before the start.")
         elif self.running_mode is not None:
             self.window.stop_job()
-            self.countdown_label.setText("Stopping (the hold is cancelled, the board parks on Vmid) ...")
+            self.countdown_label.setText("Stopping (the settling run is cancelled, the board parks on Vmid) ...")
         self.refresh_state()
 
     def owns_job(self) -> bool:
@@ -465,8 +510,28 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.other_curve.setData(run.times_s[~measured], run.volts[~measured])
         self.diff_curve.setData(run.diff_times_s, run.diffs_v)
         self.vinf_line.setValue(run.vinf_v)
-        self.vinf_line.label.setFormat("V_inf %.4f V (after %.2f s)" % (run.vinf_v, run.scope.hold_s))
+        self.vinf_line.label.setFormat("V_inf %.4f V (median after %.2f s)" % (run.vinf_v, run.scope.settle_s))
         self.vinf_line.show()
+        tail_measured = run.tail_is_measured
+        self.base_curve.setData(run.tail_times_s[tail_measured], run.tail_volts[tail_measured])
+        self.base_other.setData(run.tail_times_s[~tail_measured], run.tail_volts[~tail_measured])
+        sd = run.vinf_sd_v
+        self.base_median.setValue(run.vinf_v)
+        self.base_median.label.setFormat("median %.4f V, SD %.2f mV, n %d" % (
+            run.vinf_v, sd * 1e3, len(run.vinf_samples_v)))
+        self.base_median.show()
+        for line, sign in zip(self.base_sd, (1, -1)):
+            if sd == sd:
+                line.setValue(run.vinf_v + sign * sd)
+                line.show()
+            else:
+                line.hide()
+        if run.mode == 2:
+            # Show the channel's baseline; the Vmid readings would set the range.
+            values = run.vinf_samples_v
+            if len(values):
+                pad = max(4 * (sd if sd == sd else 0.0), 0.002)
+                self.base_plot.setYRange(float(values.min()) - pad, float(values.max()) + pad)
         self.volt_plot.setTitle("%s - ADC%d input %d" % (run.scenario.title, run.setup.adc, run.measured_input))
         md = run.metadata()
         lines = []
@@ -490,6 +555,9 @@ class ScopeTestPanel(QtWidgets.QWidget):
             self._draw_trace()
         self.volt_plot.enableAutoRange()
         self.diff_plot.enableAutoRange()
+        self.base_plot.enableAutoRange(axis="x")
+        if run.mode != 2:
+            self.base_plot.enableAutoRange(axis="y")
         self.refresh_state()
 
     # ------------------------------------------------------------------------------- scope

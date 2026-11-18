@@ -33,11 +33,44 @@ MAX_RUN_FRAMES = 8
 MAX_OFF_WAIT_US = 60_000_000       # longest disconnected wait of one capoff (firmware limit)
 OFFSTATE_MIN_FIRMWARE = (1, 5, 0)
 OFFSTATE_PREP_MIN_FIRMWARE = (1, 6, 0)
-FLAG_SCOPE = 1 << 7                # capscope (firmware 1.8.0): burst, held input, tail
-SCOPE_MIN_FIRMWARE = (1, 8, 0)
-MAX_SCOPE_TAIL_FRAMES = 32
-MAX_HOLD_US = MAX_OFF_WAIT_US
+FLAG_SCOPE = 1 << 7                # capscope: burst and settled tail in one packet
+SCOPE_MIN_FIRMWARE = (1, 10, 0)    # 1.10.0: warmup frames and lags up to 1 ms (1.9.0: settling run)
+MAX_SETTLE_US = MAX_OFF_WAIT_US
+SCOPE_BATCH_US = 5000             # settling batch; the last one is the pre-roll right before the group
 SCOPE_MODES = (0, 1, 2)            # 0 Vmid only, 1 channel held, 2 channel with Vmid between
+SCOPE_MAX_GAP_NS = 1_000_000       # capscope lag limit (1.10.0)
+SCOPE_LONG_LAG_NS = 100_000        # above this capscope runs in long-lag mode (interrupts during the lag)
+MIN_WARMUP_FRAMES = 4              # capscope minimum Vmid park frames (also the pre-1.10.0 behaviour)
+MAX_WARMUP_FRAMES = 2000
+
+# Teensy 4.x LPSPI clock (both boards): the Teensy SPI library sets the LPSPI clock to
+# 720 MHz / 3 = 240 MHz and uses only the SCK divider, capped at 257 (SPI.h), so the clock that
+# runs is 240 MHz / d with d = ceil(240 MHz / requested), at most 257: never below 933.85 kHz.
+LPSPI_CLOCK_HZ = 240_000_000
+LPSPI_MAX_DIVIDER = 257
+
+
+def spi_divider(requested_hz: float) -> int:
+    """The Teensy SPI library's SCK divider for a requested clock (SPI.h, beginTransaction)."""
+    requested = int(requested_hz)
+    if requested <= 0:
+        return LPSPI_MAX_DIVIDER
+    d = LPSPI_CLOCK_HZ // requested
+    if d and LPSPI_CLOCK_HZ / d > requested:
+        d += 1
+    return int(min(max(d, 1), LPSPI_MAX_DIVIDER))
+
+
+def actual_spi_hz(requested_hz: float) -> float:
+    """The SPI clock the board actually runs for a requested value."""
+    return LPSPI_CLOCK_HZ / spi_divider(requested_hz)
+
+
+def spi_command_hz(requested_hz: float) -> int:
+    """The integer to send so that the firmware's nominal period matches the real clock: the
+    smallest value that still selects the same divider (ceil(240 MHz / d))."""
+    d = spi_divider(requested_hz)
+    return int(-(-LPSPI_CLOCK_HZ // d))
 
 _HEADER = struct.Struct("<2sBBBBHHBBIIIIIIIIIIHH")
 assert _HEADER.size == HEADER_BYTES
@@ -392,42 +425,56 @@ def offstate_burst_from(packet: bytes, info_line: str) -> OffStateBurst:
     return result
 
 
-# ------------------------------------------------------------- scope test (capscope, 1.8.0)
+# ------------------------------------------------------- scope test (capscope, 1.9.0 / 1.10.0)
 
 def format_scope_command(adc: int, mode: int, channel: int, commands: int, park_us: int,
-                         gap_ns: int, hold_us: int, tail_frames: int,
-                         first_clock_delay_ns: Optional[int] = None) -> str:
-    """capscope: park on Vmid, `commands` burst frames (mode 0 Vmid only with channel 15, 1 the
-    channel every frame, 2 channel and Vmid alternating), two frames that select the hold input,
-    the hold input kept selected with no frames for `hold_us`, then `tail_frames` frames on it."""
+                         gap_ns: int, settle_us: int, tail_frames: int,
+                         first_clock_delay_ns: Optional[int] = None,
+                         warmup_frames: Optional[int] = None) -> str:
+    """capscope: park on Vmid (at least `warmup_frames` frames and `park_us`, 1.10.0), then one
+    continuous command pattern (mode 0 Vmid only with channel 15, 1 the channel every frame,
+    2 channel and Vmid alternating). The first `commands` + 2 frames are returned (the burst),
+    the pattern runs on unrecorded for `settle_us`, and the next `tail_frames` frames are
+    returned (the settled baseline group). The warmup token needs the first-clock delay before it."""
     text = "capscope %d %d %d %d %d %d %d %d" % (
-        adc, mode, channel, commands, park_us, gap_ns, hold_us, tail_frames)
-    if first_clock_delay_ns is not None:
-        text += " %d" % first_clock_delay_ns
+        adc, mode, channel, commands, park_us, gap_ns, settle_us, tail_frames)
+    if first_clock_delay_ns is not None or warmup_frames is not None:
+        text += " %d" % (25 if first_clock_delay_ns is None else first_clock_delay_ns)
+    if warmup_frames is not None:
+        text += " %d" % warmup_frames
     return text + "*"
 
 
 @dataclass
 class ScopeBurst:
     """One decoded capscope reply. Frames 0 .. commands+1 are the burst (frame j >= 2 returns
-    the sample of command j - 2), the remaining ``tail_frames`` frames the tail. Tail word 0 is
-    the hold input sampled at the first CS fall after the hold. ``hold_cycles`` is the
-    firmware's 64-bit cycle count from the last burst frame to the first tail frame."""
+    the sample of command j - 2), the remaining ``tail_frames`` frames the tail: the same
+    pattern after ``settle_cycles`` (the firmware's 64-bit count from the last burst frame to
+    the first tail frame). ``legacy_hold`` marks a 1.8.0 reply, whose tail followed a hold with
+    no frames instead of a settling run."""
 
     burst: BurstData
     mode: int
     commands: int
     tail_frames: int
-    hold_requested_us: int
-    hold_cycles: int
+    settle_requested_us: int
+    settle_cycles: int
+    settle_frames: int = 0
+    tail_first: int = 0
+    legacy_hold: bool = False
+    preroll_frames: int = 0          # uninterrupted frames right before the group (same masked block)
+    preroll_cycles: int = 0
+    pause_max_cycles: int = 0        # longest pause between settling batches
+    warmup_frames: int = 0           # requested minimum park frames (0: not reported, before 1.10.0)
+    long_lag: bool = False           # lag above 100 us: interrupts enabled during each lag wait
 
     @property
     def tail_offset(self) -> int:
         return self.commands + LEAD_FRAMES
 
     @property
-    def hold_s(self) -> float:
-        return self.hold_cycles / float(self.burst.cpu_hz)
+    def settle_s(self) -> float:
+        return self.settle_cycles / float(self.burst.cpu_hz)
 
     def valid_layout(self) -> bool:
         return (self.mode in SCOPE_MODES and self.tail_frames >= 1
@@ -437,14 +484,24 @@ class ScopeBurst:
 
 
 def parse_scope_info(line: str) -> Dict[str, int]:
-    """'# capscope mode=.. commands=.. tail=.. hold_us=.. hold_hi=.. hold_lo=..' -> integers."""
+    """'# capscope mode=.. commands=.. tail=.. settle_us=.. settle_hi=.. settle_lo=..
+    settle_frames=.. tail_first=..' -> integers. The 1.8.0 line (hold_us/hold_hi/hold_lo) is
+    read too and marked legacy_hold."""
     values = parse_key_values(line)
+    legacy = "settle_us" not in values and "hold_us" in values
+    prefix = "hold" if legacy else "settle"
     try:
-        out = {key: int(values[key]) for key in
-               ("mode", "commands", "tail", "hold_us", "hold_hi", "hold_lo")}
+        out = {key: int(values[key]) for key in ("mode", "commands", "tail")}
+        out["settle_us"] = int(values[prefix + "_us"])
+        out["settle_cycles"] = (int(values[prefix + "_hi"]) << 32) | int(values[prefix + "_lo"])
     except (KeyError, ValueError) as exc:
         raise FormatError("not a capscope line: %r" % line) from exc
-    out["hold_cycles"] = (out["hold_hi"] << 32) | out["hold_lo"]
+    out["settle_frames"] = int(values.get("settle_frames", 0))
+    out["tail_first"] = int(values.get("tail_first", 0))
+    for name in ("preroll_frames", "preroll_cycles", "pause_max_cycles", "park_frames", "long_lag"):
+        out[name] = int(values.get(name, 0))
+    out["warmup"] = int(values.get("warmup", 0))
+    out["legacy_hold"] = int(legacy)
     out["cancelled"] = int(values.get("cancelled", 0))
     return out
 
@@ -452,8 +509,10 @@ def parse_scope_info(line: str) -> Dict[str, int]:
 def scope_burst_from(packet: bytes, info_line: str) -> ScopeBurst:
     info = parse_scope_info(info_line)
     burst = decode_burst_packet(packet)
-    result = ScopeBurst(burst, info["mode"], info["commands"], info["tail"], info["hold_us"],
-                        info["hold_cycles"])
+    result = ScopeBurst(burst, info["mode"], info["commands"], info["tail"], info["settle_us"],
+                        info["settle_cycles"], info["settle_frames"], info["tail_first"],
+                        bool(info["legacy_hold"]), info["preroll_frames"], info["preroll_cycles"],
+                        info["pause_max_cycles"], info["warmup"], bool(info["long_lag"]))
     if not result.valid_layout():
         raise FormatError("capscope packet layout does not match its info line")
     return result

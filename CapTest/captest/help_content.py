@@ -51,7 +51,7 @@ SETTING_HELP = {
     "pre_samples": "ADC124 frames acquired before switching away from VMID. Rounded up to complete round-robin cycles across the converted inputs. More frames permit more baseline readings but consume part of the 4096-frame budget.",
     "gap_ns": "7953 CS-high interval between conversion frames, in nanoseconds. Changes physical frame period and acquisition time. The firmware checks the minimum 1000 ns frame period and 325 ns acquisition time.",
     "first_clock_delay_ns": "7953 assumed delay from CS falling to the first SCLK edge. The connection-time model adds 1.5 SCLK periods to this delay. This assumption changes the time origin and fitted V0; check it against the hardware timing.",
-    "spi_clock_hz": "Requested serial clock frequency in Hz, limited to the selected board's range. It changes the sample spacing and automatic window size. A new burst is needed to measure at a different clock; changing settings cannot alter saved hardware data.",
+    "spi_clock_hz": "Requested serial clock frequency in Hz, limited to the selected board's range. The clock that runs is 240 MHz divided by a whole number (Teensy SPI divider, at most 257), shown next to the field: never below 933.85 kHz. It changes the sample spacing and automatic window size. A new burst is needed to measure at a different clock; changing settings cannot alter saved hardware data.",
     "hold_clocks": "ADC124 assumed sample/hold instant in SCLK periods after the start of a 16-clock frame. Sample time = reconstructed frame end - frame stamp latency - (16 - hold instant) / SPI frequency. This is a timing assumption to verify with equipment.",
     "enable_delay_ns": "ADC124 assumed analog MUX turn-on delay after the measured enable edge. Connection time = enable edge + this delay. It shifts t = 0 and the extrapolated V0, and therefore the capacitance ratio.",
     "pop_latency_ns": "ADC124 assumed delay from the real frame end to the firmware's result timestamp. Subtracted from reconstructed frame times when locating the sample/hold instant. This corrects the analysis time model, not the actual hardware latency.",
@@ -171,12 +171,16 @@ def build_help_html(driver, columns, field_specs):
                "alternating one to equal short cycles and the held one to a continuous connection, and the node's offset "
                "below V_D depends on the frame period, so differences between them are expected. VINF_ALT_NOT_SETTLED and "
                "VINF_NOT_SETTLED say the sensor was still moving at the end of the alternating or held burst."),
-        *([_entry("Scope Test tab (TestBoard_7953, firmware 1.8.0)", "Compares the MUX output on a scope with the "
-               "ADC samples of one input. Choose ADC, channel, SPI clock (100 kHz - 20 MHz; the Settings value is restored "
-               "afterwards), lag between samples (0-100 us), burst length in ms or samples, and the V_inf time (default 5 s). "
-               "Each scenario starts parked on VMID (input 15): 1. VMID only; 2. the channel held every frame; 3. the channel "
-               "with one VMID frame between samples. After the burst the input stays selected with no frames for the V_inf "
-               "time, and the first frame after it reads V_inf (the tail frames show how restarted frames move it). Start opens "
+        *([_entry("Scope Test tab (TestBoard_7953, firmware 1.10.0)", "Compares the MUX output on a scope with the "
+               "ADC samples of one input. Choose ADC, channel, SPI clock (100 kHz - 20 MHz requested; the clock that runs, "
+               "240 MHz / divider and never below 933.85 kHz, is shown next to it and used in the plan, metadata and file "
+               "name; the Settings value is restored afterwards), lag between samples (0-1000 us; above 100 us the firmware "
+               "enables interrupts during each lag, so no 20 ms limit), burst length in ms or samples, the V_inf time "
+               "(default 5 s) and the Vmid warmup (default 20 frames: the minimum number of Vmid frames the park samples "
+               "before the channel is selected). Each scenario starts parked on VMID (input 15): 1. VMID only; 2. the channel held every frame; 3. the channel "
+               "with one VMID frame between samples. After the burst the same pattern keeps running for the V_inf time "
+               "(sensor untouched), then the V_inf samples are recorded: V_inf is their median, the noise level their "
+               "standard deviation, and the drift across the group shows whether the input has settled. Start opens "
                "a 3 s countdown before each scenario, to arm the scope (SINGLE); the Scope instructions box gives the probe "
                "point and the recommended timebase, vertical scale, trigger and memory depth per scenario. Plots: samples in "
                "volts with V_inf, and the difference between adjacent samples of the measured input; the metadata includes "

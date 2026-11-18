@@ -7,7 +7,7 @@
 namespace captest {
 
 static constexpr const char kFirmwareName[] = "TestBoard_7953_CapTest";
-static constexpr const char kFirmwareVersion[] = "1.8.0";
+static constexpr const char kFirmwareVersion[] = "1.10.0";
 static constexpr uint8_t kProtocolVersion = 1;
 
 static constexpr uint8_t kPacketMagic1 = 'C';
@@ -39,8 +39,19 @@ static constexpr uint8_t kMaxRunFrames = 8;
 static constexpr uint32_t kMaxOffWaitUs = 60000000UL;
 static constexpr uint8_t kProbeParkFrames = 4;  // unrecorded Vmid frames after the wait
 
-// Scope test (firmware 1.8.0, capscope): burst, then the input held with no frames, then a tail.
-static constexpr uint8_t kMaxScopeTailFrames = 32;
+// Scope test (capscope; 1.8.0, settling run in the scenario's pattern since 1.9.0): burst, the same
+// pattern for the settling time in batches of at most kScopeBatchUs with interrupts masked, then a
+// recorded tail (the baseline group). A command byte cancels between batches. The last batch
+// (pre-roll) runs in the same masked block as the tail: tail + pre-roll <= kMaxCriticalUs.
+static constexpr uint32_t kScopeBatchUs = 5000;
+static constexpr uint32_t kMaxScopeSettleUs = 60000000UL;
+// 1.10.0: capscope accepts a lag up to 1 ms. Above kMaxGapNs it runs in long-lag mode: interrupts
+// are masked only for each frame's SPI transfer and enabled during the lag wait, so the 20 ms
+// masked-block limits do not apply. Up to kMaxGapNs the behaviour is that of 1.9.0.
+static constexpr uint32_t kMaxScopeGapNs = 1000000UL;
+// 1.10.0: minimum number of Vmid park frames before the pattern (warmup); default as before.
+static constexpr uint16_t kMinWarmupFrames = 4;
+static constexpr uint16_t kMaxWarmupFrames = 2000;
 
 // Continuous capture (firmware 1.4.0, capture protocol 1). Chunk layout: see ScanEngine.h.
 static constexpr uint8_t kCaptureProtocol = 1;
@@ -75,7 +86,7 @@ enum Flags : uint8_t {
   FLAG_CONTINUE_MODE = 1u << 4,      // sample frames used the "continue" command
   FLAG_ALTERNATE = 1u << 5,          // capalt: sensor and Vmid commands alternate
   FLAG_OFFSTATE = 1u << 6,           // capoff: prepare / disconnected wait / probe in one packet
-  FLAG_SCOPE = 1u << 7,              // capscope: burst, held input, tail in one packet
+  FLAG_SCOPE = 1u << 7,              // capscope: burst and settled tail in one packet
 };
 
 }  // namespace captest

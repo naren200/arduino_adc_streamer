@@ -402,37 +402,58 @@ bool BurstEngine::runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeRe
   const uint32_t cpu_hz = F_CPU_ACTUAL;
   out.cpu_hz = cpu_hz;
   const FrameContext ctx = makeContext(adc, request.gap_ns, cpu_hz);
+  // Long-lag mode (1.10.0, gap_ns > kMaxGapNs): the transfer runs masked with no guard wait, and
+  // the lag wait follows with interrupts enabled. The wait is measured from the end of the
+  // transfer exactly as in runFrame, so the timing is unchanged unless an interrupt runs past the
+  // end of the lag. The blocks below still mask interrupts at their start; in this mode each frame
+  // re-enables them for its lag.
+  const bool long_lag = request.gap_ns > kMaxGapNs;
+  result.long_lag = long_lag;
+  FrameContext transfer_ctx = ctx;
+  transfer_ctx.guard_wait_cycles = 0;
+  const uint32_t lag_cycles = ctx.guard_wait_cycles;
+  auto frame = [&](uint16_t command, uint16_t &response, uint32_t &timestamp) -> bool {
+    if (!long_lag) return runFrame(ctx, command, response, timestamp);
+    __disable_irq();
+    const bool good = runFrame(transfer_ctx, command, response, timestamp);
+    const uint32_t released = ARM_DWT_CYCCNT;
+    __enable_irq();
+    while (ARM_DWT_CYCCNT - released < lag_cycles) {
+    }
+    return good;
+  };
   const uint8_t vmid = testboard_config::kDefaultVmidChannel;
-  const uint8_t hold_input = request.mode == 0 ? vmid : request.channel;
+  const uint8_t input = request.mode == 0 ? vmid : request.channel;
   const uint16_t park_command = adc.manualCommand(vmid);
-  const uint16_t hold_command = adc.manualCommand(hold_input);
+  const uint16_t input_command = adc.manualCommand(input);
+  const bool alternate = request.mode == 2;
   const uint32_t park_cycles = nsToCycles(request.park_us * 1000u, cpu_hz);
+  // Warmup (1.10.0): the park runs at least this many Vmid frames as well as park_us.
+  const uint32_t min_park_frames =
+      request.warmup_frames > kMinWarmupFrames ? request.warmup_frames : kMinWarmupFrames;
   const uint16_t burst_total = request.commands + kLeadFrames;
   uint16_t word = 0;
   uint32_t scratch_ts = 0;
   uint32_t park_frames = 0;
+  uint32_t k = 0;  // pattern index of the next command (continuous over burst, settling, tail)
   bool ok = true;
 
-  // Phase 1: park on Vmid, then the burst. The two frames after the burst command the hold
-  // input: the first selects it (the mux follows a command one frame late), the second keeps it.
+  // Phase 1: park on Vmid, then the burst. The two frames that return the last results continue
+  // the pattern instead of releasing to Vmid.
   if (!spi.beginLpspiSession()) return false;
   out.spi_clock_hz = spi.clockHz();
   __disable_irq();
   const uint32_t park_start = ARM_DWT_CYCCNT;
-  while (ok && (park_frames < 4 || ARM_DWT_CYCCNT - park_start < park_cycles)) {
-    ok = runFrame(ctx, park_command, word, scratch_ts);
+  while (ok && (park_frames < min_park_frames || ARM_DWT_CYCCNT - park_start < park_cycles)) {
+    ok = frame(park_command, word, scratch_ts);
     vmid_words_[park_frames % kMaxVmidWords] = word;
     ++park_frames;
   }
-  for (uint16_t frame = 0; ok && frame < burst_total; ++frame) {
-    uint16_t command = hold_command;
-    if (frame < request.commands) {
-      command = (request.mode == 2 && (frame & 1u)) ? park_command : hold_command;
-    }
-    ok = runFrame(ctx, command, words_[frame], timestamps_[frame]);
+  for (uint16_t index = 0; ok && index < burst_total; ++index, ++k) {
+    ok = frame((alternate && (k & 1u)) ? park_command : input_command, words_[index],
+               timestamps_[index]);
   }
   __enable_irq();
-  spi.endLpspiSession();
 
   out.park_frames = park_frames;
   out.n_vmid = park_frames < kMaxVmidWords ? park_frames : kMaxVmidWords;
@@ -444,52 +465,80 @@ bool BurstEngine::runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeRe
     memcpy(vmid_words_, ordered, sizeof(ordered));
   }
 
+  // Phase 2: the same pattern, unrecorded. Batches of kScopeBatchUs (an even number of frames, so
+  // the pattern phase is kept) with interrupts masked; between batches interrupts run (a pause of
+  // a few microseconds, the longest is reported) and a received byte cancels. The batches stop once
+  // the remaining time fits in one batch: that last batch is the pre-roll of phase 3. 64-bit count
+  // (same counter reading for the increment and its new origin, as in capoff).
+  uint64_t elapsed = 0;
+  uint32_t last = ok ? timestamps_[burst_total - 1] : ARM_DWT_CYCCNT;
+  const uint64_t settle_cycles = static_cast<uint64_t>(request.settle_us) * cpu_hz / 1000000ULL;
+  const uint32_t period_ns = nominalFramePeriodNs(out.spi_clock_hz, request.gap_ns);
+  uint32_t batch = period_ns ? (kScopeBatchUs * 1000u) / period_ns : 2;
+  batch &= ~1u;
+  if (batch < 2) batch = 2;
+  // Duration of one batch: nominal at first, then the measured one.
+  uint32_t batch_cycles = static_cast<uint32_t>(static_cast<uint64_t>(batch) * period_ns * cpu_hz /
+                                                1000000000ULL);
+  uint32_t batch_end = ok ? timestamps_[burst_total - 1] : ARM_DWT_CYCCNT;
   if (ok) {
-    // Phase 2: the hold. The hold input stays selected; nothing is clocked; interrupts are
-    // enabled. 64-bit count from the last burst frame (same counter reading for increment and
-    // origin, as in capoff).
-    uint64_t elapsed = 0;
-    uint32_t last = timestamps_[burst_total - 1];
-    const uint64_t hold_cycles = static_cast<uint64_t>(request.hold_us) * cpu_hz / 1000000ULL;
-    const uint32_t hold_start = ARM_DWT_CYCCNT;
-    elapsed += static_cast<uint32_t>(hold_start - last);
-    last = hold_start;
-    while (elapsed < hold_cycles) {
-      if (cancelled != nullptr && cancelled()) {
-        result.cancelled = true;
-        break;
-      }
-      yield();
-      const uint32_t now = ARM_DWT_CYCCNT;
-      elapsed += static_cast<uint32_t>(now - last);
-      last = now;
+    const uint32_t now = ARM_DWT_CYCCNT;
+    elapsed += static_cast<uint32_t>(now - last);
+    last = now;
+  }
+  while (ok && elapsed + batch_cycles < settle_cycles) {
+    if (cancelled != nullptr && cancelled()) {
+      result.cancelled = true;
+      break;
     }
+    __disable_irq();
+    const uint32_t batch_start = ARM_DWT_CYCCNT;
+    const uint32_t pause = batch_start - batch_end;
+    if (pause > result.pause_max_cycles) result.pause_max_cycles = pause;
+    for (uint32_t index = 0; ok && index < batch; ++index, ++k) {
+      ok = frame((alternate && (k & 1u)) ? park_command : input_command, word, scratch_ts);
+    }
+    batch_end = ARM_DWT_CYCCNT;
+    __enable_irq();
+    batch_cycles = batch_end - batch_start;
+    result.settle_frames += batch;
+    yield();
+    const uint32_t now = ARM_DWT_CYCCNT;
+    elapsed += static_cast<uint32_t>(now - last);
+    last = now;
+  }
+  if (ok && !result.cancelled && cancelled != nullptr && cancelled()) result.cancelled = true;
 
-    if (!result.cancelled) {
-      // Phase 3: the tail on the hold input. Tail word 0 is the hold input sampled at the
-      // first CS fall after the hold. Then re-park on Vmid.
-      ok = spi.beginLpspiSession();
-      if (ok) {
-        const uint32_t now = ARM_DWT_CYCCNT;
-        elapsed += static_cast<uint32_t>(now - last);
-        last = now;
-        __disable_irq();
-        for (uint8_t frame = 0; ok && frame < request.tail_frames; ++frame) {
-          ok = runFrame(ctx, hold_command, words_[burst_total + frame],
-                        timestamps_[burst_total + frame]);
-        }
-        for (uint8_t frame = 0; ok && frame < kReleaseFrames + 1; ++frame) {
-          ok = runFrame(ctx, park_command, word, scratch_ts);
-        }
-        __enable_irq();
-        spi.endLpspiSession();
-        if (ok) {
-          elapsed += static_cast<uint32_t>(timestamps_[burst_total] - last);
-          result.hold_cycles = elapsed;
-        }
-      }
+  // Phase 3: the pre-roll (one more batch of the pattern, unrecorded) and the tail (recorded) in one
+  // interrupt-masked block with no pause between them, so the baseline group follows at least
+  // kScopeBatchUs of uninterrupted pattern and the pauses between batches have died out. Then
+  // re-park on Vmid.
+  if (ok && !result.cancelled) {
+    __disable_irq();
+    const uint32_t preroll_start = ARM_DWT_CYCCNT;
+    const uint32_t pause = preroll_start - batch_end;
+    if (pause > result.pause_max_cycles) result.pause_max_cycles = pause;
+    for (uint32_t index = 0; ok && index < batch; ++index, ++k) {
+      ok = frame((alternate && (k & 1u)) ? park_command : input_command, word, scratch_ts);
+    }
+    result.preroll_frames = batch;
+    result.settle_frames += batch;
+    result.tail_first = k;
+    for (uint16_t index = 0; ok && index < request.tail_frames; ++index, ++k) {
+      ok = frame((alternate && (k & 1u)) ? park_command : input_command,
+                 words_[burst_total + index], timestamps_[burst_total + index]);
+    }
+    if (ok) result.preroll_cycles = timestamps_[burst_total] - preroll_start;
+    for (uint8_t index = 0; ok && index < kReleaseFrames + 1; ++index) {
+      ok = frame(park_command, word, scratch_ts);
+    }
+    __enable_irq();
+    if (ok) {
+      elapsed += static_cast<uint32_t>(timestamps_[burst_total] - last);
+      result.settle_cycles = elapsed;
     }
   }
+  spi.endLpspiSession();
 
   if (!ok || result.cancelled) {
     park(adc, 4, nullptr);
@@ -501,9 +550,9 @@ bool BurstEngine::runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeRe
 
   out.n_frames = burst_total + request.tail_frames;
   out.flags |= FLAG_SCOPE;
-  if (request.mode == 2) out.flags |= FLAG_ALTERNATE;
+  if (alternate) out.flags |= FLAG_ALTERNATE;
 
-  // Frame period statistics inside the burst and inside the tail (the hold is not a period).
+  // Frame period statistics inside the burst and inside the tail (not across the settling run).
   uint32_t minimum = 0xFFFFFFFFu, maximum = 0, sum = 0;
   const uint16_t starts[2] = {0, burst_total};
   const uint16_t counts[2] = {burst_total, request.tail_frames};
@@ -525,12 +574,12 @@ bool BurstEngine::runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeRe
   const uint32_t edge_ns = request.first_clock_delay_ns + 13u * clock_period_ns;
   if (min_period_ns < edge_ns + kMinAcquisitionNs) out.flags |= FLAG_ACQUISITION_SHORT;
 
-  // Tags: burst word j >= 2 is the input of command j - 2; every tail word is the hold input
-  // (tail words 0 and 1 are the samples of the two hold commands after the burst).
+  // Tags: a recorded word is the input of the pattern command two frames earlier.
   for (uint16_t index = kLeadFrames; index < out.n_frames; ++index) {
-    const uint16_t command = index - kLeadFrames;
-    uint8_t expected = hold_input;
-    if (command < request.commands && request.mode == 2 && (command & 1u)) expected = vmid;
+    const uint32_t command = index < burst_total
+                                 ? static_cast<uint32_t>(index - kLeadFrames)
+                                 : result.tail_first + (index - burst_total) - kLeadFrames;
+    const uint8_t expected = (alternate && (command & 1u)) ? vmid : input;
     if (adc.returnedChannel(words_[index]) != expected) ++out.tag_errors;
   }
   if (out.tag_errors != 0) out.flags |= FLAG_TAG_ERRORS;

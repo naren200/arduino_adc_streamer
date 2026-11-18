@@ -1,6 +1,7 @@
-"""Scope Test (TestBoard_7953, CapTest firmware 1.8.0 `capscope`): one channel under three
-switching patterns, the ADC samples of every frame, and V_inf, the MUX output after the input
-has been held connected with no frames for a chosen time.
+"""Scope Test (TestBoard_7953, CapTest firmware 1.10.0 `capscope`): one channel under three
+switching patterns, the ADC samples of every frame, and V_inf, the settled baseline: the
+median (and standard deviation, the noise level) of a group of samples taken after the same
+pattern has run for the V_inf time.
 
 Widget-free: the GUI tab (`scope_test_panel.py`) and the tests use it.
 
@@ -32,14 +33,20 @@ from . import protocol
 from . import settings as settings_module
 
 VMID_CHANNEL = protocol.VMID_CHANNEL
-MIN_SPI_HZ = 100_000
+MIN_SPI_HZ = 100_000                  # requests below 933.85 kHz run at 933.85 kHz (protocol.actual_spi_hz)
 MAX_SPI_HZ = 20_000_000
-MAX_LAG_US = 100.0                    # firmware gap_ns limit
-MAX_VINF_S = protocol.MAX_HOLD_US / 1e6
+MAX_LAG_US = protocol.SCOPE_MAX_GAP_NS / 1000.0          # 1000 us (firmware 1.10.0)
+LONG_LAG_US = protocol.SCOPE_LONG_LAG_NS / 1000.0        # above 100 us: long-lag mode
+MAX_VINF_S = protocol.MAX_SETTLE_US / 1e6
 MAX_PARK_US = 10_000
-MAX_CRITICAL_US = 20_000              # interrupts masked for the park and the burst
+MAX_CRITICAL_US = 20_000              # interrupts masked for the park and the burst (lag <= 100 us)
+DEFAULT_WARMUP_FRAMES = 20            # minimum Vmid park frames before the pattern (1.10.0)
+MIN_WARMUP_FRAMES = protocol.MIN_WARMUP_FRAMES
+MAX_WARMUP_FRAMES = protocol.MAX_WARMUP_FRAMES
 FRAME_OVERHEAD_NS = 580               # per-frame overhead beyond 16 clocks + lag (board: 1380 ns at 20 MHz, lag 0.2 us)
-DEFAULT_TAIL_FRAMES = 8
+DEFAULT_VINF_SAMPLES = 256          # samples of the measured input in the baseline group
+MIN_VINF_SAMPLES = 8
+MAX_VINF_SAMPLES = 1024
 COUNTDOWN_S = 3
 SUBFOLDER = "GUI_Scope_Tests"
 
@@ -78,17 +85,39 @@ class ScopeTestSetup:
     length_unit: str = "ms"           # "ms" | "samples" (samples of the measured input)
     vinf_s: float = 5.0
     park_us: int = 1000
-    tail_frames: int = DEFAULT_TAIL_FRAMES
+    vinf_samples: int = DEFAULT_VINF_SAMPLES
     first_clock_delay_ns: int = 25
+    warmup_frames: int = DEFAULT_WARMUP_FRAMES
 
     @property
     def gap_ns(self) -> int:
         return int(round(self.lag_us * 1000.0))
 
     @property
+    def actual_spi_hz(self) -> float:
+        """The SPI clock the board runs for the requested one (Teensy LPSPI divider)."""
+        return protocol.actual_spi_hz(self.spi_hz)
+
+    @property
+    def command_spi_hz(self) -> int:
+        """The value sent to the firmware: it selects the same divider and makes the firmware's
+        nominal period that of the real clock."""
+        return protocol.spi_command_hz(self.spi_hz)
+
+    @property
+    def long_lag(self) -> bool:
+        """Lag above 100 us: interrupts run during each lag wait, no 20 ms masked limit."""
+        return self.gap_ns > protocol.SCOPE_LONG_LAG_NS
+
+    @property
     def nominal_period_ns(self) -> int:
         """The firmware's nominal frame period (16 clocks + lag), used for its limits."""
-        return int(16_000_000_000 // self.spi_hz) + self.gap_ns
+        return int(16_000_000_000 // self.command_spi_hz) + self.gap_ns
+
+    @property
+    def park_effective_us(self) -> float:
+        """The park lasts park_us and at least warmup_frames frames."""
+        return max(float(self.park_us), self.warmup_frames * self.nominal_period_ns / 1000.0)
 
     @property
     def expected_period_s(self) -> float:
@@ -106,6 +135,8 @@ class ScopePlan:
     channel_rate_hz: float
     ok: bool
     notes: List[str] = field(default_factory=list)
+    tail_frames: int = 0              # frames of the baseline group (2 per sample in scenario 3)
+    vinf_samples: int = 0             # samples of the measured input in the baseline group
 
     @property
     def scenario(self) -> Scenario:
@@ -113,7 +144,7 @@ class ScopePlan:
 
 
 def input_for(setup: ScopeTestSetup, mode: int) -> int:
-    """The input the scenario measures (and holds for V_inf)."""
+    """The input the scenario measures."""
     return VMID_CHANNEL if mode == 0 else int(setup.channel)
 
 
@@ -129,11 +160,13 @@ def validate_setup(setup: ScopeTestSetup) -> List[str]:
         problems.append("V_inf time must be 0 - %g s." % MAX_VINF_S)
     if not 0 <= setup.park_us <= MAX_PARK_US:
         problems.append("Park time must be 0 - %d us." % MAX_PARK_US)
-    if not 1 <= setup.tail_frames <= protocol.MAX_SCOPE_TAIL_FRAMES:
-        problems.append("Tail frames must be 1 - %d." % protocol.MAX_SCOPE_TAIL_FRAMES)
+    if not MIN_WARMUP_FRAMES <= setup.warmup_frames <= MAX_WARMUP_FRAMES:
+        problems.append("Warmup must be %d - %d Vmid frames." % (MIN_WARMUP_FRAMES, MAX_WARMUP_FRAMES))
+    if not MIN_VINF_SAMPLES <= setup.vinf_samples <= MAX_VINF_SAMPLES:
+        problems.append("V_inf samples must be %d - %d." % (MIN_VINF_SAMPLES, MAX_VINF_SAMPLES))
     if setup.adc not in settings_module.ADC_NUMBERS or setup.channel not in settings_module.routed_channels(setup.adc):
         problems.append("ADC %s channel %s is not a routed input." % (setup.adc, setup.channel))
-    clock_ns = 1e9 / setup.spi_hz
+    clock_ns = 1e9 / setup.command_spi_hz
     period = setup.nominal_period_ns
     if period < 1000:
         problems.append("Frame period %.0f ns is below the 1 us minimum: raise the lag to at least %.3f us."
@@ -149,16 +182,40 @@ def plan_scenario(setup: ScopeTestSetup, mode: int) -> ScopePlan:
     per_sample = 2 if mode == 2 else 1
     notes: List[str] = []
     problems = validate_setup(setup)
+    actual = setup.actual_spi_hz
+    if abs(actual - setup.spi_hz) > 1e-3 * setup.spi_hz:
+        notes.append("SPI clock: %s requested, %s runs (240 MHz / %d, the Teensy SPI divider%s)." % (
+            format_hz(setup.spi_hz), format_hz(actual), protocol.spi_divider(setup.spi_hz),
+            "; 933.85 kHz is the lowest" if protocol.spi_divider(setup.spi_hz) == protocol.LPSPI_MAX_DIVIDER else ""))
+    if setup.long_lag:
+        notes.append("Lag above %g us: long-lag mode. Interrupts run during each lag wait, and the 20 ms "
+                     "masked-time limits do not apply." % LONG_LAG_US)
     if setup.length_unit == "samples":
         commands = int(round(setup.length)) * per_sample
     else:
         commands = int(setup.length * 1e-3 / period)
-    limit_frames = protocol.MAX_SAMPLES - setup.tail_frames            # commands + 2 + tail <= 2050
-    limit_time = int((MAX_CRITICAL_US - setup.park_us) * 1000 // max(setup.nominal_period_ns, 1)) - 12
+    # The baseline group runs in one masked block with the 5 ms pre-roll (20 ms in all), and it shares
+    # the 2050-frame packet with the burst. In long-lag mode only the packet limits apply.
+    vinf_samples = int(setup.vinf_samples)
+    if setup.long_lag:
+        tail_limit = protocol.MAX_SAMPLES - 8
+    else:
+        tail_limit = int((MAX_CRITICAL_US - protocol.SCOPE_BATCH_US) * 1000 // max(setup.nominal_period_ns, 1)) - 12
+    if vinf_samples * per_sample > tail_limit:
+        reduced = max(tail_limit // per_sample, 1)
+        notes.append("V_inf samples reduced from %d to %d: the group and its 5 ms pre-roll must fit in "
+                     "20 ms with interrupts masked." % (vinf_samples, reduced))
+        vinf_samples = reduced
+    tail_frames = vinf_samples * per_sample
+    limit_frames = protocol.MAX_SAMPLES - tail_frames                  # commands + 2 + tail <= 2050
+    if setup.long_lag:
+        limit_time = limit_frames
+    else:
+        limit_time = int((MAX_CRITICAL_US - setup.park_effective_us) * 1000 // max(setup.nominal_period_ns, 1)) - 12
     limit = min(limit_frames, limit_time)
     if commands > limit:
-        why = ("2048 frames per packet (with the V_inf tail)" if limit == limit_frames
-               else "20 ms with interrupts masked (park included)")
+        why = ("2048 frames per packet (with the %d V_inf frames)" % tail_frames if limit == limit_frames
+               else "20 ms with interrupts masked (park and warmup included)")
         notes.append("Reduced from %d to %d frames: firmware limit of %s." % (commands, limit, why))
         commands = limit
     if mode == 2 and commands % 2:
@@ -171,7 +228,7 @@ def plan_scenario(setup: ScopeTestSetup, mode: int) -> ScopePlan:
     channel_samples = commands // per_sample
     rate = 1.0 / (period * per_sample)
     return ScopePlan(mode, commands, channel_samples, (commands + protocol.LEAD_FRAMES) * period,
-                     period, rate, not problems, problems + notes)
+                     period, rate, not problems, problems + notes, tail_frames, vinf_samples)
 
 
 # ------------------------------------------------------------------- scope recommendations
@@ -186,6 +243,13 @@ def _nice_125(value: float) -> float:
         if step >= value * (1 - 1e-9):
             return step
     return 10 ** (exponent + 1)
+
+
+def format_hz(hz: float) -> str:
+    hz = float(hz)
+    if hz >= 1e6:
+        return "%g MHz" % round(hz / 1e6, 4)
+    return "%g kHz" % round(hz / 1e3, 2)
 
 
 def format_time(seconds: float) -> str:
@@ -223,17 +287,20 @@ def scope_recommendations(setup: ScopeTestSetup, plan: ScopePlan) -> Dict[str, s
                            "Vmid; frame-locked steps are a few mV.")
         rec["trigger"] = ("Edge, CH2 (CS) falling, Single. The first CS edge is the start of the "
                           "%d us park: add the park time to the horizontal delay. Without a CS probe: "
-                          "CH1 edge either slope at Vmid + 5 mV." % setup.park_us)
+                          "CH1 edge either slope at Vmid + 5 mV." % round(setup.park_effective_us))
     else:
         rec["vertical"] = ("Overview: CH1 200 mV/div, offset -0.7 V (0 - 1.4 V on screen). Detail of the "
                            "per-frame steps: 10-20 mV/div with the offset at the level of interest.")
         rec["trigger"] = ("Edge, CH1 falling, level 1.00 V, Single (the node falls from Vmid 1.25 V "
                           "to the sensor's voltage at the connection). If the sensor is still charged "
                           "(start within 0.2 V of Vmid) trigger on CS (CH2) falling and add the "
-                          "%d us park to the horizontal delay." % setup.park_us)
-    rec["vinf"] = ("V_inf: after the burst the input stays selected with no frames for %g s, then a "
-                   "%d-frame tail runs. On the scope, read the DC level just before the tail (cursor or "
-                   "Average measurement at 500 ms/div, Roll or Auto mode)." % (setup.vinf_s, setup.tail_frames))
+                          "%d us park to the horizontal delay." % round(setup.park_effective_us))
+    rec["vinf"] = ("V_inf: after the burst the same pattern keeps running for %g s (in 5 ms batches with "
+                   "short pauses between them; the last 5 ms run without a pause), then %d samples of the input "
+                   "are recorded; "
+                   "V_inf is their median and the noise their standard deviation. On the scope, read the "
+                   "settled level near the end of that time (Average or cursor at 500 ms/div, Roll or "
+                   "Auto mode; the frames make it a band, not a line)." % (setup.vinf_s, plan.vinf_samples))
     return rec
 
 
@@ -346,9 +413,56 @@ class ScopeRun:
         return self.burst.tags[self.n_burst_frames:]
 
     @property
+    def tail_times_s(self) -> np.ndarray:
+        """Tail sample times from the first tail frame."""
+        stamps = self.burst.timestamps[self.n_burst_frames:]
+        return protocol.timestamps_to_seconds(stamps, self.burst.cpu_hz) if len(stamps) else np.zeros(0)
+
+    @property
+    def tail_is_measured(self) -> np.ndarray:
+        return self.tail_tags == self.measured_input
+
+    @property
+    def vinf_times_s(self) -> np.ndarray:
+        return self.tail_times_s[self.tail_is_measured]
+
+    @property
+    def vinf_samples_v(self) -> np.ndarray:
+        """The baseline group: samples of the measured input after the settling run."""
+        return self.tail_volts[self.tail_is_measured]
+
+    @property
     def vinf_v(self) -> float:
-        """The first tail word: the held input at the first CS fall after the hold."""
-        return float(self.tail_volts[0])
+        """V_inf: the median of the baseline group (1.8.0 files: the first sample after the hold)."""
+        if self.scope.legacy_hold:
+            return float(self.tail_volts[0])
+        values = self.vinf_samples_v
+        return float(np.median(values)) if len(values) else float("nan")
+
+    @property
+    def vinf_sd_v(self) -> float:
+        """Standard deviation of the baseline group (the noise level)."""
+        if self.scope.legacy_hold:
+            return float("nan")
+        values = self.vinf_samples_v
+        return float(np.std(values, ddof=1)) if len(values) > 1 else float("nan")
+
+    @property
+    def vinf_drift_v(self) -> float:
+        """Change across the baseline group from a straight-line fit (near 0 when settled)."""
+        t, v = self.vinf_times_s, self.vinf_samples_v
+        if len(v) < 3 or np.ptp(t) <= 0:
+            return float("nan")
+        return float(np.polyfit(t, v, 1)[0] * np.ptp(t))
+
+    def tail_vmid_stats(self) -> Optional[Tuple[float, float]]:
+        """(median, sd) of the Vmid readings in the baseline group (scenario 3 only)."""
+        if self.mode != 2:
+            return None
+        values = self.tail_volts[self.tail_tags == VMID_CHANNEL]
+        if len(values) < 2:
+            return None
+        return float(np.median(values)), float(np.std(values, ddof=1))
 
     @property
     def measured_period_s(self) -> float:
@@ -375,10 +489,17 @@ class ScopeRun:
             "channel": self.measured_input,
             "channel_requested": self.setup.channel,
             "vmid_between_samples": self.mode == 2,
-            "spi_clock_hz": b.spi_clock_hz,
+            # The clock that ran (240 MHz / divider); the packet carries the value sent.
+            "spi_clock_hz": round(protocol.actual_spi_hz(b.spi_clock_hz), 1),
+            "spi_clock_requested_hz": self.setup.spi_hz,
+            "spi_clock_sent_hz": b.spi_clock_hz,
+            "spi_divider": protocol.spi_divider(b.spi_clock_hz),
             "lag_us": b.gap_ns / 1000.0,
+            "long_lag": bool(self.scope.long_lag or b.gap_ns > protocol.SCOPE_LONG_LAG_NS),
             "first_clock_delay_ns": b.first_clock_delay_ns,
             "park_us": b.park_us,
+            "warmup_frames": self.scope.warmup_frames or None,
+            "park_frames": int(b.park_frames),
             "frame_period_nominal_ns": self.setup.nominal_period_ns,
             "frame_period_measured_ns": period * 1e9,
             "channel_sample_rate_nominal_hz": 1.0 / (self.setup.expected_period_s * per_sample),
@@ -388,10 +509,24 @@ class ScopeRun:
             "num_frames": int(self.n_burst_frames),
             "commands": self.scope.commands,
             "length_requested": "%g %s" % (self.setup.length, self.setup.length_unit),
+            "vinf_method": ("legacy 1.8.0: first sample after a hold with no frames" if self.scope.legacy_hold
+                            else "median of the baseline group after the pattern ran for the V_inf time"),
             "vinf_requested_s": self.setup.vinf_s,
-            "vinf_hold_actual_s": self.scope.hold_s,
+            "vinf_settle_actual_s": self.scope.settle_s,
+            "vinf_settle_frames": self.scope.settle_frames,
+            "vinf_preroll_frames": self.scope.preroll_frames,
+            "vinf_preroll_ms": self.scope.preroll_cycles / float(b.cpu_hz) * 1e3,
+            "settle_pause_max_us": self.scope.pause_max_cycles / float(b.cpu_hz) * 1e6,
             "vinf_v": self.vinf_v,
-            "tail_v": [float(v) for v in self.tail_volts],
+            "vinf_sd_v": self.vinf_sd_v,
+            "vinf_sd_lsb": self.vinf_sd_v / (self.vref / 4096.0) if self.vinf_sd_v == self.vinf_sd_v else float("nan"),
+            "vinf_n": int(len(self.vinf_samples_v)),
+            "vinf_min_v": float(np.min(self.vinf_samples_v)) if len(self.vinf_samples_v) else float("nan"),
+            "vinf_max_v": float(np.max(self.vinf_samples_v)) if len(self.vinf_samples_v) else float("nan"),
+            "vinf_drift_v": self.vinf_drift_v,
+            "vinf_group_ms": float(np.ptp(self.vinf_times_s)) * 1e3 if len(self.vinf_times_s) else 0.0,
+            **({"vinf_vmid_v": self.tail_vmid_stats()[0], "vinf_vmid_sd_v": self.tail_vmid_stats()[1]}
+               if self.tail_vmid_stats() else {}),
             "vmid_park_v": [float(v) for v in self._volts((b.vmid_words & 0x0FFF).astype(np.int64))],
             "vref_v": self.vref,
             "r_bias_ohm": self.r_bias_ohm,
@@ -410,13 +545,14 @@ class ScopeRun:
         diffs = self.diffs_v
         bias = ("  R_bias %g kOhm" % (self.r_bias_ohm / 1e3)) if self.r_bias_ohm else ""
         return ("%s  ADC%d:%d%s  SPI %g MHz  lag %g us  %d samples in %.3f ms  (%.1f kSa/s)  "
-                "first %.4f V  last %.4f V  max |step| %.1f mV  V_inf %.4f V after %.3f s"
+                "first %.4f V  last %.4f V  max |step| %.1f mV  V_inf %.4f V (median of %d, SD %.2f mV) "
+                "after %.3f s"
                 % (self.scenario.title, md["adc"], md["channel"], bias, md["spi_clock_hz"] / 1e6, md["lag_us"],
                    md["num_samples"], md["test_length_ms"], md["channel_sample_rate_measured_hz"] / 1e3,
                    self.channel_volts[0] if len(self.channel_volts) else float("nan"),
                    self.channel_volts[-1] if len(self.channel_volts) else float("nan"),
                    float(np.max(np.abs(diffs))) * 1e3 if len(diffs) else 0.0,
-                   self.vinf_v, self.scope.hold_s))
+                   self.vinf_v, len(self.vinf_samples_v), self.vinf_sd_v * 1e3, self.scope.settle_s))
 
 
 def firmware_version_tuple(text: str) -> Tuple[int, ...]:
@@ -435,19 +571,22 @@ def run_scenario(client, setup: ScopeTestSetup, mode: int, *, board_id: str, vre
         raise ScopeTestError("; ".join(plan.notes))
     status = client.status()
     if firmware_version_tuple(status.version) < protocol.SCOPE_MIN_FIRMWARE:
-        raise ScopeTestError("the scope test needs CapTest firmware 1.8.0 or newer (the board runs %s); "
-                             "press 'Flash test firmware'" % status.version)
+        raise ScopeTestError("the scope test needs CapTest firmware %s or newer (the board runs %s); "
+                             "press 'Flash test firmware'"
+                             % (".".join(str(p) for p in protocol.SCOPE_MIN_FIRMWARE), status.version))
     started = datetime.now()
-    if not client.set_spi_clock(setup.spi_hz):
-        raise ScopeTestError("the firmware rejected SPI clock %d Hz" % setup.spi_hz)
+    if not client.set_spi_clock(setup.command_spi_hz):
+        raise ScopeTestError("the firmware rejected SPI clock %d Hz" % setup.command_spi_hz)
     try:
-        log("Scope test %s: ADC%d input %d, %d frames, SPI %g MHz, lag %g us, V_inf hold %g s"
-            % (plan.scenario.title, setup.adc, input_for(setup, mode), plan.commands, setup.spi_hz / 1e6,
-               setup.lag_us, setup.vinf_s))
+        log("Scope test %s: ADC%d input %d, %d frames, SPI %s (requested %s), lag %g us%s, warmup %d Vmid "
+            "frames, V_inf after %g s (median of %d samples)"
+            % (plan.scenario.title, setup.adc, input_for(setup, mode), plan.commands, format_hz(setup.actual_spi_hz),
+               format_hz(setup.spi_hz), setup.lag_us, " (long-lag mode)" if setup.long_lag else "",
+               setup.warmup_frames, setup.vinf_s, plan.vinf_samples))
         scope, packet, info = client.scope_burst(
             setup.adc, mode, input_for(setup, mode), plan.commands, setup.park_us, setup.gap_ns,
-            int(round(setup.vinf_s * 1e6)), setup.tail_frames, setup.first_clock_delay_ns,
-            should_cancel=should_stop)
+            int(round(setup.vinf_s * 1e6)), plan.tail_frames, setup.first_clock_delay_ns,
+            should_cancel=should_stop, warmup_frames=setup.warmup_frames)
     finally:
         if restore_spi_hz:
             try:
@@ -490,10 +629,12 @@ def samples_csv_text(run: ScopeRun) -> str:
             previous = volts
         writer.writerow([index, "%.4f" % (t * 1e6), int(tag), int(bool(measured[index])), int(code),
                          "%.6f" % volts, diff])
-    for index, (tag, code, volts) in enumerate(zip(run.tail_tags, run.burst.codes[run.n_burst_frames:],
-                                                    run.tail_volts)):
-        writer.writerow(["tail%d" % index, "", int(tag), 1, int(code), "%.6f" % volts,
-                         "V_inf" if index == 0 else ""])
+    # The baseline group (after the V_inf time); t_us from its first frame.
+    measured_tail = run.tail_is_measured
+    for index, (t, tag, code, volts) in enumerate(zip(run.tail_times_s, run.tail_tags,
+                                                       run.burst.codes[run.n_burst_frames:], run.tail_volts)):
+        writer.writerow(["vinf%d" % index, "%.4f" % (t * 1e6), int(tag), int(bool(measured_tail[index])),
+                         int(code), "%.6f" % volts, ""])
     return out.getvalue()
 
 
@@ -516,6 +657,11 @@ def save_run(run: ScopeRun, folder: Optional[Path] = None) -> Dict[str, str]:
             "measured_volts": [round(float(v), 6) for v in run.channel_volts],
             "diff_v": [round(float(v), 6) for v in run.diffs_v],
         },
+        "vinf_group": {
+            "t_us": [round(float(t) * 1e6, 4) for t in run.tail_times_s],
+            "input": [int(t) for t in run.tail_tags],
+            "volts": [round(float(v), 6) for v in run.tail_volts],
+        },
         "info_line": run.info_line,
         "packet_hex": run.packet.hex(),
     }
@@ -534,10 +680,15 @@ def load_run(path) -> ScopeRun:
     if document.get("kind") != "captest_scope_test":
         raise ScopeTestError("%s is not a CapTest scope-test file" % path.name)
     md = document["metadata"]
-    setup = ScopeTestSetup(**document["setup"])
+    fields = dict(document["setup"])
+    fields.pop("tail_frames", None)                   # 1.8.0 files: a short tail, not a group size
+    fields.setdefault("warmup_frames", MIN_WARMUP_FRAMES)   # before 1.10.0 the park had at least 4 frames
+    setup = ScopeTestSetup(**fields)
     scope = protocol.scope_burst_from(bytes.fromhex(document["packet_hex"]), document["info_line"])
     plan = plan_scenario(setup, scope.mode)
     plan.commands = scope.commands
+    plan.tail_frames = scope.tail_frames
+    plan.vinf_samples = scope.tail_frames // (2 if scope.mode == 2 else 1)
     plan.notes = list(document.get("plan", {}).get("notes", plan.notes))
     run = ScopeRun(setup, plan, scope, bytes.fromhex(document["packet_hex"]), document["info_line"],
                    datetime.fromisoformat(md["date_time"]), md.get("board", "TestBoard_7953"),

@@ -19,7 +19,7 @@ class OffStateCancelled(CommandCancelled):
 
 
 class ScopeCancelled(CommandCancelled):
-    """A capscope hold was cancelled by the host (the converters were parked)."""
+    """A capscope settling run was cancelled by the host (the converters were parked)."""
 
 
 @dataclass
@@ -251,14 +251,16 @@ class CapTestClient:
         return ok, comments
 
     def scope_burst(self, adc: int, mode: int, channel: int, commands: int, park_us: int,
-                    gap_ns: int, hold_us: int, tail_frames: int,
+                    gap_ns: int, settle_us: int, tail_frames: int,
                     first_clock_delay_ns: Optional[int] = None, should_cancel=None,
-                    poll_s: float = 0.25):
-        """Run one capscope (firmware 1.8.0) and return (ScopeBurst, packet, info line).
-        Cancelling during the hold raises ScopeCancelled (the board is parked)."""
+                    poll_s: float = 0.25, warmup_frames: Optional[int] = None):
+        """Run one capscope (firmware 1.9.0; warmup_frames needs 1.10.0) and return (ScopeBurst,
+        packet, info line). Cancelling during the settling run raises ScopeCancelled (the board
+        is parked)."""
         text = protocol.format_scope_command(adc, mode, channel, commands, park_us, gap_ns,
-                                             hold_us, tail_frames, first_clock_delay_ns)
-        ok, comments = self._await_long_reply(text, hold_us * 1e-6, should_cancel, poll_s,
+                                             settle_us, tail_frames, first_clock_delay_ns,
+                                             warmup_frames)
+        ok, comments = self._await_long_reply(text, settle_us * 1e-6, should_cancel, poll_s,
                                               "capscope", ScopeCancelled, "scope test cancelled")
         header = self.link.read(protocol.HEADER_BYTES, self.burst_timeout if ok else 0.5)
         if len(header) < protocol.HEADER_BYTES:

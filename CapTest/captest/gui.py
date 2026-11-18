@@ -17,6 +17,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from . import __version__, baseline as baseline_module, capfit, flasher, runner
 from .help_content import COLUMN_HELP, build_help_html
+from . import protocol
 from . import settings as settings_module
 from .boards import DEFAULT_BOARD_ID, BoardDriver, get_registry, load_driver
 from .client import CapTestClient, FirmwareInfo
@@ -719,6 +720,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 widget.setToolTip(TOOLTIPS[spec.tip])
             setattr(self, spec.attr, widget)
             self._field_names.append(name)
+            if name == "spi_clock_hz":
+                # The clock that actually runs (Teensy LPSPI: 240 MHz / divider, at least 933.85 kHz).
+                row_widget = QtWidgets.QWidget()
+                row_layout = QtWidgets.QHBoxLayout(row_widget)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.addWidget(widget, 1)
+                self.spi_actual_label = QtWidgets.QLabel("")
+                self.spi_actual_label.setToolTip(
+                    "The SPI clock the board actually runs: 240 MHz / d, with the Teensy SPI divider "
+                    "d = ceil(240 MHz / requested), at most 257 (lowest clock 933.85 kHz).")
+                row_layout.addWidget(self.spi_actual_label)
+                widget.valueChanged.connect(self._update_spi_actual_label)
+                form.addRow(spec.label + ":", row_widget)
+                self._update_spi_actual_label()
+                continue
             form.addRow(spec.label + ":", widget)
         layout.addLayout(form)
         layout.addWidget(self._build_baseline_box())
@@ -737,6 +753,17 @@ class MainWindow(QtWidgets.QMainWindow):
         caveat.setWordWrap(True)
         layout.addWidget(caveat)
         return tab
+
+    def _update_spi_actual_label(self, *_args) -> None:
+        widget = getattr(self, FIELD_SPECS["spi_clock_hz"].attr, None)
+        if widget is None or not hasattr(self, "spi_actual_label"):
+            return
+        requested = float(widget.value())
+        actual = protocol.actual_spi_hz(requested)
+        text = ("runs at %g MHz" % round(actual / 1e6, 4)) if actual >= 1e6 else ("runs at %g kHz" % round(actual / 1e3, 2))
+        self.spi_actual_label.setText(text)
+        exact = abs(actual - requested) <= 1e-3 * max(requested, 1.0)
+        self.spi_actual_label.setStyleSheet("" if exact else "color: #b35900; font-weight: bold;")
 
     def _build_baseline_box(self) -> QtWidgets.QGroupBox:
         """Board baseline: C_total of every input with no sensor connected, subtracted on request."""

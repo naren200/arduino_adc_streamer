@@ -51,7 +51,7 @@ class SimConfig:
     fast_tau_ratio: float = 0.4        # tau_fast / tau_slow
     v_s_overrides: Dict[str, float] = field(default_factory=dict)     # "adc:ch" -> sensor start voltage
     max_samples: int = protocol.MAX_SAMPLES
-    firmware_version: str = "1.8.0"
+    firmware_version: str = "1.10.0"
     off_gap_overhead_s: float = 30e-6     # capoff: end/begin of the SPI session around the wait
     off_wait_jitter_s: float = 4e-6       # capoff: spread of the actual wait
     off_target_v: float = 0.0             # voltage a floating sensor discharges toward
@@ -151,7 +151,7 @@ class SimulatedDevice(SimBase):
             self._cmd_alternate(arguments)
         elif command == "capoff" and self._version() >= protocol.OFFSTATE_MIN_FIRMWARE:
             self._cmd_offstate(arguments)
-        elif command == "capscope" and self._version() >= protocol.SCOPE_MIN_FIRMWARE:
+        elif command == "capscope" and self._version() >= (1, 9, 0):
             self._cmd_scope(arguments)
         elif self.scan.handle(command, arguments):
             pass
@@ -308,41 +308,59 @@ class SimulatedDevice(SimBase):
         self._send_packet(protocol.encode_burst_packet(burst))
 
     def _cmd_scope(self, arguments: str) -> None:
-        """capscope <adc> <mode> <ch> <commands> <park_us> <gap_ns> <hold_us> <tail> [<fcd_ns>]"""
+        """capscope <adc> <mode> <ch> <commands> <park_us> <gap_ns> <settle_us> <tail>
+        [<fcd_ns> [<warmup_frames>]] (warmup and lags above 100 us: 1.10.0)"""
         cfg = self.config
         tokens = arguments.split()
+        new = self._version() >= (1, 10, 0)
         try:
-            if not 8 <= len(tokens) <= 9:
+            if not 8 <= len(tokens) <= (10 if new else 9):
                 raise ValueError
-            adc, mode, channel, commands, park_us, gap_ns, hold_us, tail = (int(t) for t in tokens[:8])
-            fcd_ns = int(tokens[8]) if len(tokens) == 9 else 25
+            adc, mode, channel, commands, park_us, gap_ns, settle_us, tail = (int(t) for t in tokens[:8])
+            fcd_ns = int(tokens[8]) if len(tokens) >= 9 else 25
+            warmup = int(tokens[9]) if len(tokens) == 10 else protocol.MIN_WARMUP_FRAMES
         except ValueError:
             return self._ack(False, arguments)
         clock_t = 1e9 / self.spi_clock_hz
         nominal_ns = 16 * clock_t + gap_ns
+        max_gap = protocol.SCOPE_MAX_GAP_NS if new else protocol.SCOPE_LONG_LAG_NS
+        long_lag = gap_ns > protocol.SCOPE_LONG_LAG_NS
+        park_eff_us = max(park_us, warmup * nominal_ns / 1000.0)
+        masked_too_long = (not long_lag) and (
+            park_eff_us + (commands + 12) * nominal_ns / 1000.0 > 20000
+            or (tail + 12) * nominal_ns / 1000.0 + protocol.SCOPE_BATCH_US > 20000)
         channel_ok = (channel == protocol.VMID_CHANNEL) if mode == 0 else (
             adc in ADC_NUMBERS and channel in routed_channels(adc))
         if (adc not in ADC_NUMBERS or mode not in protocol.SCOPE_MODES or not channel_ok
-                or self.fail_next_burst
-                or not 1 <= tail <= protocol.MAX_SCOPE_TAIL_FRAMES
-                or commands < 8 or commands + protocol.LEAD_FRAMES + tail > cfg.max_samples + protocol.LEAD_FRAMES
-                or not 0 <= hold_us <= protocol.MAX_HOLD_US or nominal_ns < 1000
+                or self.fail_next_burst or tail < 1 or commands < 8
+                or commands + protocol.LEAD_FRAMES + tail > cfg.max_samples + protocol.LEAD_FRAMES
+                or not 0 <= settle_us <= protocol.MAX_SETTLE_US or nominal_ns < 1000
                 or nominal_ns < fcd_ns + 13 * clock_t + 325 or park_us > 10000
-                or gap_ns > 100000 or fcd_ns > 1000
-                or park_us + (commands + 12) * nominal_ns / 1000.0 > 20000
-                or (tail + 12) * nominal_ns / 1000.0 > 20000):
+                or gap_ns > max_gap or fcd_ns > 1000
+                or not protocol.MIN_WARMUP_FRAMES <= warmup <= protocol.MAX_WARMUP_FRAMES
+                or masked_too_long):
             self.fail_next_burst = False
             return self._ack(False, arguments)
-        burst, hold_cycles = self._generate_scope(adc, mode, channel, commands, park_us, gap_ns,
-                                                  fcd_ns, hold_us, tail)
-        self._say("# capscope mode=%d commands=%d tail=%d hold_us=%d hold_hi=%d hold_lo=%d"
-                  % (mode, commands, tail, hold_us, hold_cycles >> 32, hold_cycles & 0xFFFFFFFF))
+        burst, settle_cycles, settle_frames, tail_first = self._generate_scope(
+            adc, mode, channel, commands, park_us, gap_ns, fcd_ns, settle_us, tail)
+        burst.park_frames = max(burst.park_frames, warmup)
+        preroll = max(int(protocol.SCOPE_BATCH_US * 1000 // nominal_ns) // 2 * 2, 2)
+        extra = (" warmup=%d park_frames=%d long_lag=%d" % (warmup, burst.park_frames, int(long_lag))) if new else ""
+        self._say("# capscope mode=%d commands=%d tail=%d settle_us=%d settle_hi=%d settle_lo=%d "
+                  "settle_frames=%d tail_first=%d preroll_frames=%d preroll_cycles=%d pause_max_cycles=%d%s"
+                  % (mode, commands, tail, settle_us, settle_cycles >> 32, settle_cycles & 0xFFFFFFFF,
+                     settle_frames, tail_first, preroll,
+                     int(preroll * (nominal_ns + self.config.overhead_ns) * 1e-9 * self.config.cpu_hz),
+                     int(5e-6 * self.config.cpu_hz), extra))
         self._ack(True, arguments)
         self._send_packet(protocol.encode_burst_packet(burst))
 
-    def _generate_scope(self, adc, mode, channel, commands, park_us, gap_ns, fcd_ns, hold_us, tail):
-        """capscope physics: the same node/sensor model as capalt, with a command list of
-        burst commands, two hold commands, the hold (input selected, no frames) and the tail."""
+    SCOPE_SETTLE_SIM_FRAMES = 4000     # frames of the settling run simulated (the rest is steady)
+
+    def _generate_scope(self, adc, mode, channel, commands, park_us, gap_ns, fcd_ns, settle_us, tail):
+        """capscope physics: the capalt node/sensor model over one continuous command pattern:
+        the burst, the settling run (at most SCOPE_SETTLE_SIM_FRAMES simulated; by then the
+        node is in its steady state) and the tail."""
         cfg = self.config
         clock_t = 1.0 / self.spi_clock_hz
         sensor = mode != 0
@@ -356,7 +374,7 @@ class SimulatedDevice(SimBase):
         else:
             c_s = c_d = c_tot = tau = 1.0
             v_s = v_d
-        state = {"v_s": v_s, "v_node": v_d, "connected": False}
+        state = {"v_s": v_s, "v_node": v_d, "connected": False, "prev": False}
         t_select = cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t
 
         def evolve(dt):
@@ -366,52 +384,55 @@ class SimulatedDevice(SimBase):
             elif sensor:
                 state["v_s"] *= math.exp(-dt / cfg.leak_tau_s)
 
-        def run(wants, t_frames, period_s, previous_want):
-            """wants[j]: the command of frame j selects the sensor. Word j is sampled at CS fall
-            of frame j; the mux follows the command of frame j - 1 during frame j."""
-            volts = np.empty(len(wants))
-            tags = np.empty(len(wants), dtype=np.int64)
-            prev = previous_want
-            for j in range(len(wants)):
-                volts[j] = state["v_node"]
-                tags[j] = channel if state["connected"] else protocol.VMID_CHANNEL
+        def wants(first, count):
+            index = np.arange(first, first + count)
+            if not sensor:
+                return np.zeros(count, dtype=bool)
+            return (index % 2 == 0) if mode == 2 else np.ones(count, dtype=bool)
+
+        def run(want_list, t_frames, period_s, record=True):
+            """Word j is sampled at CS fall of frame j; the mux follows the command of the
+            previous frame during frame j."""
+            volts = np.empty(len(want_list)) if record else None
+            tags = np.empty(len(want_list), dtype=np.int64) if record else None
+            for j in range(len(want_list)):
+                if record:
+                    volts[j] = state["v_node"]
+                    tags[j] = channel if state["connected"] else protocol.VMID_CHANNEL
                 evolve(t_select)
-                want = prev
+                want = state["prev"]
                 if want and not state["connected"]:
                     state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
                 elif state["connected"] and not want:
                     state["v_node"] = v_d
                 state["connected"] = want
-                evolve((t_frames[j + 1] - t_frames[j] if j + 1 < len(wants) else period_s) - t_select)
-                prev = wants[j]
-            return volts, tags, prev
+                step = (t_frames[j + 1] - t_frames[j]) if t_frames is not None and j + 1 < len(want_list) else period_s
+                evolve(step - t_select)
+                state["prev"] = bool(want_list[j])
+            return volts, tags
 
         burst_frames = commands + protocol.LEAD_FRAMES
-        wants_a = np.zeros(burst_frames, dtype=bool)
-        if sensor:
-            index = np.arange(commands)
-            wants_a[:commands] = (index % 2 == 0) if mode == 2 else True
-            wants_a[commands:] = True
         period_s, tf_a, _, _ = self._frame_times(burst_frames, gap_ns)
-        vol_a, tag_a, prev = run(wants_a, tf_a, period_s, False)
-        # The hold: the input stays selected, nothing is clocked.
-        hold_s = max(hold_us * 1e-6, period_s) + 2 * cfg.off_gap_overhead_s
-        evolve(hold_s - period_s)
+        vol_a, tag_a = run(wants(0, burst_frames), tf_a, period_s)
+        settle_s = max(settle_us * 1e-6, period_s)
+        settle_frames = int(settle_s / period_s) // 2 * 2
+        simulated = min(settle_frames, self.SCOPE_SETTLE_SIM_FRAMES)
+        run(wants(burst_frames, simulated), None, period_s, record=False)
+        tail_first = burst_frames + settle_frames
         _, tf_b, _, _ = self._frame_times(tail, gap_ns)
-        vol_b, tag_b, _ = run(np.full(tail, sensor), tf_b, period_s, prev)
+        vol_b, tag_b = run(wants(tail_first, tail), tf_b, period_s)
 
-        times = np.concatenate([tf_a, tf_a[-1] + hold_s + tf_b])
+        times = np.concatenate([tf_a, tf_a[-1] + settle_s + tf_b])
         cycles64 = np.rint(times * cfg.cpu_hz).astype(np.int64)
         start = int(self._rng.integers(0, 1 << 32))
         stamps = ((cycles64 + start) & 0xFFFFFFFF).astype(np.uint32)
-        hold_cycles = int(cycles64[burst_frames] - cycles64[burst_frames - 1])
+        settle_cycles = int(cycles64[burst_frames] - cycles64[burst_frames - 1])
         volts = np.concatenate([vol_a, vol_b])
         tags = np.concatenate([tag_a, tag_b])
         words = ((tags << 12) | self._adc_noise_code(volts)).astype(np.uint16)
+        command = np.concatenate([np.arange(-2, burst_frames - 2), np.arange(tail_first - 2, tail_first - 2 + tail)])
         hold_input = channel if sensor else protocol.VMID_CHANNEL
-        expected = np.full(len(words), hold_input)
-        if mode == 2:
-            expected[protocol.LEAD_FRAMES:burst_frames][np.arange(commands) % 2 == 1] = protocol.VMID_CHANNEL
+        expected = np.where((mode == 2) & (command % 2 == 1), protocol.VMID_CHANNEL, hold_input)
         tag_errors = int(np.sum(tags[protocol.LEAD_FRAMES:] != expected[protocol.LEAD_FRAMES:]))
         if sensor:
             self._sensor_state[k] = (state["v_s"], self.clock.now() + float(times[-1]) + 3 * period_s)
@@ -424,7 +445,7 @@ class SimulatedDevice(SimBase):
         burst.flags |= protocol.FLAG_SCOPE | (protocol.FLAG_ALTERNATE if mode == 2 else 0)
         if tag_errors:
             burst.flags |= protocol.FLAG_TAG_ERRORS
-        return burst, hold_cycles
+        return burst, settle_cycles, settle_frames, tail_first
 
     # ----------------------------------------------------------------- physics
     def off_tau(self, adc: int, channel: int) -> float:

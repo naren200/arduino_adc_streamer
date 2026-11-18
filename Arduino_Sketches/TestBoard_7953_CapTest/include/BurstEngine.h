@@ -41,11 +41,12 @@ struct OffStateRequest {
   uint32_t prep_hold_us = 0;  // additional repeated preparation, cooperative/cancellable
 };
 
-// capscope (1.8.0): a burst whose commands follow `mode`, then the hold input kept selected
-// with no frames for hold_us (interrupts enabled, cancellable), then tail_frames frames on the
-// hold input. mode 0: every command is Vmid (hold input Vmid); 1: every command is the channel;
-// 2: channel, Vmid, channel, ... The two frames after the burst command the hold input, so the
-// first tail word is the hold input sampled at the first CS fall after the hold.
+// capscope (1.9.0): one continuous command pattern. mode 0: every command is Vmid; 1: every
+// command is the channel; 2: channel, Vmid, channel, ... (even pattern index = channel). The first
+// commands + 2 frames are recorded (the burst), the pattern then continues unrecorded for
+// settle_us (batches of kScopeBatchUs with interrupts masked, cancellable between batches), and
+// the next tail_frames frames are recorded (the settled baseline group). The last batch (the
+// pre-roll) and the tail run in one masked block, so no pause precedes the group.
 struct ScopeRequest {
   uint8_t adc_number;
   uint8_t mode;
@@ -54,8 +55,9 @@ struct ScopeRequest {
   uint32_t park_us;
   uint32_t gap_ns;
   uint32_t first_clock_delay_ns;
-  uint32_t hold_us;
-  uint8_t tail_frames;
+  uint32_t settle_us;
+  uint16_t tail_frames;
+  uint16_t warmup_frames = kMinWarmupFrames;  // minimum Vmid park frames (park lasts park_us too)
 };
 
 // Command frame `frame` (0 = first after the park) selects the sensor.
@@ -78,8 +80,14 @@ struct BurstResult {
 struct OffStateResult;
 
 struct ScopeResult {
-  BurstResult burst;        // n_frames = commands + 2 + tail_frames when complete, else 0
-  uint64_t hold_cycles = 0;  // cycle count from the last burst frame to the first tail frame
+  BurstResult burst;           // n_frames = commands + 2 + tail_frames when complete, else 0
+  uint64_t settle_cycles = 0;  // cycle count from the last burst frame to the first tail frame
+  uint32_t settle_frames = 0;  // unrecorded frames run between the burst and the tail
+  uint32_t tail_first = 0;     // pattern index of the first tail command
+  uint32_t preroll_frames = 0;  // uninterrupted frames right before the tail (same masked block)
+  uint32_t preroll_cycles = 0;  // from the start of the pre-roll to the first tail frame
+  uint32_t pause_max_cycles = 0;  // longest unmasked pause between settling batches
+  bool long_lag = false;          // gap_ns > kMaxGapNs: interrupts enabled during each lag wait
   bool cancelled = false;
 };
 
@@ -96,7 +104,8 @@ class BurstEngine {
                    bool (*cancelled)());
 
   // capscope. Recorded frames: commands + 2 (burst) followed by tail_frames. `cancelled` is
-  // polled during the hold; true parks the converters and returns false with result.cancelled.
+  // polled between settling batches; true parks the converters and returns false with
+  // result.cancelled.
   bool runScope(Ads7953Adc &adc, const ScopeRequest &request, ScopeResult &result,
                 bool (*cancelled)());
 

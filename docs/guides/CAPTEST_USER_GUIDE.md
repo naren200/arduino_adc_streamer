@@ -53,19 +53,20 @@ Buttons: **Export CSV / JSON**, **Save raw bursts** (the exact device packets), 
 
 ## Scope Test (TestBoard_7953)
 
-The **Scope Test** tab compares the MUX output on a scope with the ADC samples of one input. It needs CapTest firmware 1.8.0 (`capscope`); with an older firmware the tab says so, and **Flash test firmware** loads the new one.
+The **Scope Test** tab compares the MUX output on a scope with the ADC samples of one input. It needs CapTest firmware 1.10.0 (`capscope`); with an older firmware the tab says so, and **Flash test firmware** loads the new one.
 
 **Settings:**
 
 - **ADC** and **Channel**.
-- **SPI clock**: 100 kHz to 20 MHz. The Settings value is restored after every scenario.
-- **Lag between samples**: 0 to 100 us, the extra time between frames. The frame period is 16 / SPI clock + lag, plus about 0.58 us (1380 ns measured at 20 MHz with a 0.2 us lag).
+- **SPI clock**: 100 kHz to 20 MHz requested. The board runs 240 MHz divided by a whole number, so the clock that actually runs is shown next to the field ("runs at ...", orange when it differs from the request). Below 933.85 kHz every request runs at 933.85 kHz, and other values round down (7 MHz runs at 6.857 MHz). The plan, the metadata (`spi_clock_hz`, plus `spi_clock_requested_hz`) and the file name use the real clock. The Settings value is restored after every scenario.
+- **Lag between samples**: 0 to 1000 us, the extra time between frames. The frame period is 16 / SPI clock + lag, plus about 0.58 us (1380 ns measured at 20 MHz with a 0.2 us lag). Above 100 us the firmware runs in long-lag mode: interrupts are enabled during each lag wait, so the 20 ms masked-time limits do not apply, and the plan says so.
 - **Burst length**: in ms, or in samples of the measured input.
 - **V_inf time**: default 5 s.
 - **Park on Vmid before**: default 1000 us.
-- **V_inf tail frames**: default 8.
+- **Vmid warmup**: default 20 frames (4 to 2000). The park samples Vmid at the burst's own timing; this sets the minimum number of those frames, so the ADC has been sampling for a while before the channel is selected, even with a long lag. The park lasts the park time and at least this many frames. In scenario 1 it only lengthens the park.
+- **V_inf samples**: default 256 (8 to 1024). The number of measured-input samples in the baseline group.
 
-Under the scenarios the tab shows the frames, samples, duration and channel sample rate each scenario will use. It says when a request was cut to a firmware limit: 2048 frames, or 20 ms with interrupts masked. At 20 MHz the lag must be at least 0.2 us.
+Under the scenarios the tab shows the frames, samples, duration and channel sample rate each scenario will use. It says when a request was cut to a firmware limit: 2048 frames, or 20 ms with interrupts masked (park and warmup included, lags up to 100 us). It also says when the SPI clock that runs differs from the request. At 20 MHz the lag must be at least 0.2 us.
 
 **Scenarios.** Every burst starts parked on Vmid (input 15). Tick any of them:
 
@@ -73,26 +74,27 @@ Under the scenarios the tab shows the frames, samples, duration and channel samp
 2. **Channel held**: the channel is commanded every frame, with no switch back to Vmid.
 3. **Channel with Vmid between samples**: channel, Vmid, channel, and so on. Two frames per channel sample.
 
-**`V_inf`.** After each burst the input stays selected with no frames for the V_inf time (input 15 in scenario 1). The first frame after the hold reads `V_inf`. The tail frames after it show how the restarted frames move the level. In scenarios 2 and 3 this is the level the held channel settles to, not the alternating baseline of the Vinf mode.
+**`V_inf`, the settled baseline.** After each burst the same pattern keeps running for the V_inf time, so the measured input settles to its baseline near Vmid: input 15 in scenario 1, the channel in scenarios 2 and 3. Do not touch the sensor during that time. The firmware then records the V_inf samples in the same pattern. `V_inf` is their **median**, and their **standard deviation** is the noise level. The metadata also gives n, the minimum and maximum, and the drift across the group from a straight-line fit, which is near 0 when the input has settled. Scenario 3 records two frames per sample, so it also gives the median and standard deviation of its Vmid readings. The settling run goes in 5 ms batches with interrupts masked, with short pauses between them for USB and Stop. The last 5 ms before the group, the pre-roll, run in the same masked block as the group with no pause, so the pauses do not affect `V_inf`. The settling time is therefore at least 5 ms, even with a V_inf time of 0. Runs saved by firmware 1.8.0 still open: their `V_inf` is the single sample after a hold with no frames, and the metadata says so.
 
 **Running a test.**
 
 1. Follow **Scope instructions**. It lists the probe point (MXO / OPA365 output, optional CS probe) and, per scenario, the recommended timebase, vertical scale and offset, and trigger. It also gives the horizontal position, memory depth, how to read `V_inf` on the scope and how to export CSV.
 2. Arm the scope with SINGLE and press **Start**. Each scenario begins after a 3 s countdown, which is the time to re-arm the scope for the next one.
-3. **Stop** ends a countdown, or cancels the hold of a running scenario. The board then parks on Vmid.
+3. **Stop** ends a countdown, or cancels the settling run of a running scenario. The board then parks on Vmid.
 
 **Results.** The **Run** box selects a scenario of this session, or one opened with **Open saved run...**. Two plots show it:
 
 - The samples in volts against the time from the first burst frame. The measured input is yellow, the other input (Vmid) grey, and `V_inf` a dashed red line.
+- The baseline group: the V_inf samples against the time from its first frame, with lines at the median and at plus and minus one standard deviation.
 - The difference between adjacent samples of the measured input.
 
 The metadata below the plots holds:
 
-- The scenario, ADC and channel, SPI clock and lag.
+- The scenario, ADC and channel, SPI clock (real, requested and sent, and the divider), lag and long-lag mode, the warmup and the park frames run.
 - The bias resistor `R_bias` on that ADC's MUX output node, from the Settings `R_bias` table.
 - The channel sample rate, nominal and measured, and the frame period.
 - The test length in ms and the number of samples and frames.
-- `V_inf`, the actual hold time and the tail values.
+- `V_inf` (median), its standard deviation (V and LSB), n, the minimum and maximum, the drift, the actual settling time and its frame count, the pre-roll (frames and ms), and the longest pause between settling batches.
 - The Vmid park readings, flags and tag errors.
 - The firmware and boot id, the date and time, and the recommended scope parameters.
 
@@ -100,11 +102,11 @@ The metadata below the plots holds:
 
 **Scope CSV.** **Import scope CSV...** loads a Rigol export and draws it over the shown run. The DHO800 form (`t0 = ..., tInc = ...` header) loads, as do the older `X,CH1,Start,Increment` form and plain time/value columns. The trace is aligned in time automatically: the shift is chosen that best matches the measured input's samples, with the scope's own offset ignored. **Time shift** (scope time = ADC time + shift) and **offset** (subtracted from the trace) can then be set by hand, and **Auto align** repeats the search. The line under the plots gives the median scope-minus-ADC difference and its spread. **Save comparison CSV** writes the ADC samples next to the interpolated scope values. Alignment rests on the shape of the samples, so it fails or is ambiguous on a flat trace (scenario 1, or a sensor that is already charged). Set the shift by hand in that case.
 
-**Files.** Each scenario is saved automatically in `CapTest/Results/<board id>/GUI_Scope_Tests/<YYYY-MM-DD>/` as `<date>_<time>_<scenario>_A<adc>CH<ch>_spi<kHz>kHz_lag<us>us.json` and `.csv`. The scenario part is `vmid-only`, `channel-held` or `vmid-switch`, and the decimal point in the lag is written `p`, for example `lag0p2us`. The JSON holds the metadata, the samples, the differences and the raw packet, so **Open saved run...** can show it again. The CSV has one row per frame, then the tail rows, the first marked `V_inf`.
+**Files.** Each scenario is saved automatically in `CapTest/Results/<board id>/GUI_Scope_Tests/<YYYY-MM-DD>/` as `<date>_<time>_<scenario>_A<adc>CH<ch>_spi<kHz>kHz_lag<us>us.json` and `.csv`. The scenario part is `vmid-only`, `channel-held` or `vmid-switch`, and the decimal point in the lag is written `p`, for example `lag0p2us`. The JSON holds the metadata, the samples, the differences and the raw packet, so **Open saved run...** can show it again. The CSV has one row per burst frame, then one row per baseline-group frame (`vinf0`, `vinf1`, ...; time from the first group frame). The JSON also holds the group as `vinf_group`.
 
 ## Settings
 
-The Settings tab shows the settings of the selected board (descriptor `settings_fields`); hovering shows what each does. Common ones: samples per burst (auto: 6 tau of a guessed 100 pF), park time, SPI clock (board range), bursts per channel, discharge time, discard first K, VREF, sensor start `V_s0`, parasitic C, `R_bias` tolerance and table (editable per channel), fit model. 7953 only: frame gap, first-clock delay. ADC124 only: pre-connect frames, ADC hold instant, mux turn-on delay, frame-stamp latency, V_D baseline samples, one burst per address. **Save / Load settings** use a JSON file (`--settings`, `--save-settings` on the CLI).
+The Settings tab shows the settings of the selected board (descriptor `settings_fields`); hovering shows what each does. Common ones: samples per burst (auto: 6 tau of a guessed 100 pF), park time, SPI clock (board range; the clock that actually runs, 240 MHz / divider, is shown next to it), bursts per channel, discharge time, discard first K, VREF, sensor start `V_s0`, parasitic C, `R_bias` tolerance and table (editable per channel), fit model. 7953 only: frame gap, first-clock delay. ADC124 only: pre-connect frames, ADC hold instant, mux turn-on delay, frame-stamp latency, V_D baseline samples, one burst per address. **Save / Load settings** use a JSON file (`--settings`, `--save-settings` on the CLI).
 
 ## Command line
 
