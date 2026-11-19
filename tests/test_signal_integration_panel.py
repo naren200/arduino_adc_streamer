@@ -22,6 +22,7 @@ from constants.pressure_map import (
     DEFAULT_PRESSURE_PIXELS_PER_MM,
     DEFAULT_PRESSURE_SHOW_MARKER,
     DEFAULT_HPF_CUTOFF_HZ,
+    DEFAULT_SIGNAL_INTEGRATION_BASELINE_REMOVAL,
     DEFAULT_INTEGRATION_WINDOW_SAMPLES,
     DEFAULT_SIGNAL_INTEGRATION_SHOW_GRAPH,
     SIGNAL_INTEGRATION_DISABLED_HPF_CUTOFF_HZ,
@@ -118,7 +119,7 @@ class SignalIntegrationPanelHarness(PressureMapPanelMixin):
         self.active_sensor_configuration = {"array_layout": {"cells": []}}
         self.signal_integration_display_enabled = True
         self.signal_integration_show_graph = DEFAULT_SIGNAL_INTEGRATION_SHOW_GRAPH
-        self.signal_integration_use_median_baseline = False
+        self.signal_integration_baseline_removal = "none"
         self.pressure_map_pzt_rs_mode = False
         self.signal_integration_timeline_mode = "PZT"
         self.signal_integration_rosette_rs1_enabled = True
@@ -188,7 +189,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness.signal_integration_rosette_y_min_spin = DummySpinBox(100.0)
         harness.signal_integration_rosette_y_max_spin = DummySpinBox(2500.0)
         harness.signal_integration_show_graph_check = DummyCheckBox(True)
-        harness.signal_integration_use_median_baseline_check = DummyCheckBox(True)
+        harness.signal_integration_baseline_removal_combo = DummyComboBox("Time Series median")
         harness.shear_noise_threshold_spin = DummySpinBox(0.75)
         harness._pressure_package_sensor_gains = {
             "PZT3": {position: float(index + 1.25) for index, position in enumerate(SHEAR_SENSOR_POSITIONS)}
@@ -361,6 +362,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
     def test_hpf_removes_constant_dc_bias_without_integration(self):
         harness = SignalIntegrationPanelHarness()
         harness.signal_integration_hpf_cutoff_hz = DEFAULT_HPF_CUTOFF_HZ
+        harness.signal_integration_baseline_removal = "hpf"
         sample_times = np.arange(self.SAMPLE_COUNT, dtype=np.float64) / self.SAMPLE_RATE_HZ
         biased_signal = np.full(self.SAMPLE_COUNT, harness.VREF_VOLTS / 2.0, dtype=np.float64)
 
@@ -368,6 +370,81 @@ class SignalIntegrationPanelTests(unittest.TestCase):
 
         self.assertEqual(filtered.shape, biased_signal.shape)
         self.assertLess(float(np.max(np.abs(filtered))), DEFAULT_HPF_CUTOFF_HZ / self.SAMPLE_RATE_HZ)
+
+    def test_baseline_removal_default_is_median_and_hpf_default_is_two_hz(self):
+        self.assertEqual(DEFAULT_SIGNAL_INTEGRATION_BASELINE_REMOVAL, "median")
+        self.assertEqual(DEFAULT_HPF_CUTOFF_HZ, 2.0)
+
+    def test_hpf_is_skipped_unless_hpf_baseline_removal_is_selected(self):
+        harness = SignalIntegrationPanelHarness()
+        harness.signal_integration_hpf_cutoff_hz = DEFAULT_HPF_CUTOFF_HZ
+        sample_times = np.arange(self.SAMPLE_COUNT, dtype=np.float64) / self.SAMPLE_RATE_HZ
+        biased_signal = np.full(self.SAMPLE_COUNT, 1.5, dtype=np.float64)
+
+        for mode in ("median", "none"):
+            harness.signal_integration_baseline_removal = mode
+            np.testing.assert_array_equal(
+                harness._remove_signal_integration_dc_bias(biased_signal, sample_times), biased_signal
+            )
+        harness.signal_integration_baseline_removal = "hpf"
+        filtered = harness._remove_signal_integration_dc_bias(biased_signal, sample_times)
+        self.assertLess(float(np.max(np.abs(filtered))), 1e-2)
+
+    def test_median_baseline_is_not_subtracted_in_hpf_mode(self):
+        harness = SignalIntegrationPanelHarness()
+        harness.signal_integration_window_samples = 1
+        harness.signal_integration_baseline_removal = "hpf"
+        harness.signal_integration_hpf_cutoff_hz = SIGNAL_INTEGRATION_DISABLED_HPF_CUTOFF_HZ
+        one_volt_count = ((2 ** IADC_RESOLUTION_BITS) - 1) / harness.VREF_VOLTS
+        data = np.asarray([[one_volt_count], [2.0 * one_volt_count]], dtype=np.float32)
+        spec = {"key": ("adc", 3), "sample_indices": [0]}
+        harness.plot_baselines[("adc", 3)] = float(one_volt_count)
+
+        integrated_data, _times, _latest = harness._prepare_signal_integration_integrated_series(
+            spec, data, np.asarray([0.0, 0.001]), avg_sample_time_sec=0.001, max_samples_per_series=self.SAMPLE_COUNT
+        )
+
+        np.testing.assert_allclose(integrated_data, [1.0, 2.0], rtol=1e-6, atol=1e-6)
+
+    def test_legacy_median_checkbox_settings_migrate_to_baseline_removal(self):
+        cases = [
+            ({"use_time_series_median_baseline": True, "hpf_cutoff_hz": 2.0}, "Time Series median"),
+            ({"use_time_series_median_baseline": False, "hpf_cutoff_hz": 2.0}, "High-pass filter"),
+            ({"use_time_series_median_baseline": False, "hpf_cutoff_hz": 0.0}, "None"),
+            ({"baseline_removal": "hpf", "use_time_series_median_baseline": True}, "High-pass filter"),
+            ({"baseline_removal": "none"}, "None"),
+        ]
+        for saved, expected in cases:
+            with self.subTest(saved=saved):
+                harness = SignalIntegrationPanelHarness()
+                harness.signal_integration_baseline_removal_combo = DummyComboBox("Time Series median")
+                self.assertTrue(harness._apply_signal_integration_baseline_removal_setting(saved))
+                self.assertEqual(harness.signal_integration_baseline_removal_combo.currentText(), expected)
+        harness = SignalIntegrationPanelHarness()
+        harness.signal_integration_baseline_removal_combo = DummyComboBox("None")
+        self.assertFalse(harness._apply_signal_integration_baseline_removal_setting({"hpf_cutoff_hz": 2.0}))
+        self.assertEqual(harness.signal_integration_baseline_removal_combo.currentText(), "None")
+
+    def test_baseline_removal_combo_gates_hpf_spin_in_real_tab(self):
+        harness = SignalIntegrationPanelHarness()
+        harness.signal_integration_baseline_removal = DEFAULT_SIGNAL_INTEGRATION_BASELINE_REMOVAL
+        harness.signal_integration_hpf_cutoff_hz = DEFAULT_HPF_CUTOFF_HZ
+        harness._shear_autosave_enabled = False
+        tab = harness.create_signal_integration_tab()
+        try:
+            combo = harness.signal_integration_baseline_removal_combo
+            self.assertEqual(combo.currentText(), "Time Series median")
+            self.assertFalse(harness.signal_integration_hpf_spin.isEnabled())
+            self.assertEqual(harness.signal_integration_hpf_spin.value(), 2.0)
+            self.assertIn("baseline", combo.toolTip().lower())
+            combo.setCurrentText("High-pass filter")
+            self.assertEqual(harness.signal_integration_baseline_removal, "hpf")
+            self.assertTrue(harness.signal_integration_hpf_spin.isEnabled())
+            combo.setCurrentText("None")
+            self.assertEqual(harness.signal_integration_baseline_removal, "none")
+            self.assertFalse(harness.signal_integration_hpf_spin.isEnabled())
+        finally:
+            tab.deleteLater()
 
     def test_integration_window_produces_moving_sum(self):
         harness = SignalIntegrationPanelHarness()
@@ -441,7 +518,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness = SignalIntegrationPanelHarness()
         harness.signal_integration_window_samples = 1
         harness.signal_integration_hpf_cutoff_hz = SIGNAL_INTEGRATION_DISABLED_HPF_CUTOFF_HZ
-        harness.signal_integration_use_median_baseline_check = DummyCheckBox(True)
+        harness.signal_integration_baseline_removal = "median"
         max_adc_value = (2 ** IADC_RESOLUTION_BITS) - 1
         one_volt_count = max_adc_value / harness.VREF_VOLTS
         data = np.asarray(
@@ -819,7 +896,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         self.assertEqual(engine._packages["PZT1"].applied_load_n, 0.0)
         self.assertIsNone(harness.pressure_map_widget.last_pressure_result)
 
-    def test_baseline_change_reset_rebuilds_engine_and_renders_immediately(self):
+    def test_baseline_change_preserves_force_engine_and_layers(self):
         harness = SignalIntegrationPanelHarness()
         harness.pressure_map_geometry = PressureMapGeometry()
         harness.normal_force_calculator = NormalForceCalculator()
@@ -838,12 +915,10 @@ class SignalIntegrationPanelTests(unittest.TestCase):
 
         harness.reset_pressure_force_display_for_baseline_change()
 
-        # An integrated Force history is meaningless against a replaced
-        # baseline: the engine must be rebuilt and the zero state rendered
-        # without waiting for another ADC block.
-        self.assertIsNot(harness.pressure_force_engine, engine)
-        self.assertEqual(render_calls, [True])
-        self.assertIn("baseline changed", harness.force_display_status_label.text())
+        self.assertIs(harness.pressure_force_engine,engine)
+        self.assertEqual(render_calls,[])
+        self.assertEqual(engine._packages["PZT1"].normal_force_n,.5)
+        np.testing.assert_array_equal(engine._packages["PZT1"].accumulated_force_grid_n,.3)
 
     def test_baseline_change_reset_is_noop_before_engine_exists(self):
         harness = SignalIntegrationPanelHarness()
@@ -873,90 +948,28 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness._is_pressure_map_force_display_visible = lambda: True
         return harness, engine
 
-    def test_missing_baseline_resets_force_state_once_per_transition(self):
-        harness, _engine = self._force_block_harness()
-        reset_calls = []
-        harness.reset_pressure_force_display_for_baseline_change = (
-            lambda: reset_calls.append(True)
-        )
-        block = np.zeros((1, len(SHEAR_SENSOR_POSITIONS)), dtype=np.float64)
-        times = np.asarray([0.0], dtype=np.float64)
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=1, avg_sample_time_us=100.0
-        )
-        # Stale force state is cleared once when the baseline goes missing,
-        # not on every subsequent block.
-        self.assertEqual(reset_calls, [True])
-
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): 0.0 for position in SHEAR_SENSOR_POSITIONS
-        }
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=2, avg_sample_time_us=100.0
-        )
-        self.assertFalse(harness._pressure_force_waiting_for_baseline)
-
+    def test_force_block_does_not_require_time_series_baseline(self):
+        harness,engine = self._force_block_harness()
         harness.plot_baselines = {}
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=3, avg_sample_time_us=100.0
-        )
-        self.assertEqual(reset_calls, [True, True])
-
-    def test_ghost_net_centered_block_skips_plot_baseline_subtraction(self):
-        # PZT ghost removal writes net-space data (already ~0-centred); the
-        # captured ``plot_baselines`` are raw-equivalent mid-scale ADC
-        # counts. Subtracting them again would fabricate a huge standing
-        # offset (data_processing/pzt_ghost_removal.py double-subtraction).
-        harness, engine = self._force_block_harness()
-        harness.is_pzt_ghost_block_net_centered = lambda: True
-        mid_scale_counts = float((2 ** IADC_RESOLUTION_BITS - 1) / 2.0)
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): mid_scale_counts for position in SHEAR_SENSOR_POSITIONS
-        }
-        rng = np.random.default_rng(0)
-        # Net-space noise counts small enough to stay under the 10 mV
-        # noise_threshold_v default at this harness's 3.3 V / 12-bit scale.
-        block = rng.uniform(-3.0, 3.0, size=(20, len(SHEAR_SENSOR_POSITIONS)))
-        times = np.arange(20, dtype=np.float64) * 1e-4
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+        harness.process_pressure_force_block(np.ones((3,5))*2000,np.arange(3)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
+        self.assertIsNotNone(engine._packages["PZT1"].last_result)
 
-        package = engine._packages["PZT1"]
-        self.assertFalse(any(state.active for state in package.channel_states.values()))
-        self.assertTrue(all(state.accumulated_force_n == 0.0 for state in package.channel_states.values()))
-        self.assertEqual(package.normal_force_n, 0.0)
-
-    def test_raw_block_still_applies_plot_baseline_subtraction(self):
-        # Regression: when the block is not ghost-net-centered, the existing
-        # plot_baselines subtraction must still happen exactly as before.
-        harness, engine = self._force_block_harness()
-        harness.is_pzt_ghost_block_net_centered = lambda: False
-        mid_scale_counts = float((2 ** IADC_RESOLUTION_BITS - 1) / 2.0)
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): mid_scale_counts for position in SHEAR_SENSOR_POSITIONS
-        }
-        rng = np.random.default_rng(1)
-        # Raw counts centred on the baseline itself; small deviations stay
-        # under the noise threshold once the baseline is subtracted.
-        block = mid_scale_counts + rng.uniform(-3.0, 3.0, size=(20, len(SHEAR_SENSOR_POSITIONS)))
-        times = np.arange(20, dtype=np.float64) * 1e-4
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+    def test_engine_receives_raw_electrical_samples_without_display_baseline(self):
+        harness,engine = self._force_block_harness()
+        harness.plot_baselines = {("sensor","PZT1",p):999999. for p in SHEAR_SENSOR_POSITIONS}
+        harness.process_pressure_force_block(np.ones((20,5))*2000,np.arange(20)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
+        result = engine._packages["PZT1"].last_result
+        np.testing.assert_array_equal(result.raw_channel_force_n,0.)
 
-        package = engine._packages["PZT1"]
-        self.assertFalse(any(state.active for state in package.channel_states.values()))
-        self.assertTrue(all(state.accumulated_force_n == 0.0 for state in package.channel_states.values()))
-        self.assertEqual(package.normal_force_n, 0.0)
+    def test_time_series_zero_does_not_replace_force_session(self):
+        harness,engine = self._force_block_harness()
+        session = engine._packages["PZT1"].session
+        harness.reset_pressure_force_display_for_baseline_change()
+        self.assertIs(engine._packages["PZT1"].session,session)
 
     def _run_force_block_with_center_gain(self, gain):
         """Process an identical flipped-center press with the given C factor."""
@@ -979,68 +992,32 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         harness._force_worker.drain_synchronous()
         return engine._packages["PZT1"]
 
-    def test_center_polarity_flip_yields_consistent_sign_normal_force_and_compression(self):
-        package = self._run_force_block_with_center_gain(-1.0)
-
-        forces = {
-            position: package.channel_states[position].accumulated_force_n
-            for position in SHEAR_SENSOR_POSITIONS
-        }
-        # The raw center accumulator still carries the opposite sign from the
-        # outers (it saw a physically flipped voltage); the sign-only
-        # calibration corrects that in the derived Normal/Shear numbers only.
-        self.assertLess(forces["C"], 0.0)
-        for position in ("L", "R", "T", "B"):
-            self.assertGreater(forces[position], 0.0)
-        self.assertGreater(package.normal_force_n, 0.0)
-
-        normal_result = NormalForceCalculator().compute(package.shear_result.residual)
-        self.assertEqual(normal_result.force_type, "compression")
+    def test_center_polarity_flip_is_applied_before_electrical_conversion(self):
+        negative = self._run_force_block_with_center_gain(-1.)
+        positive = self._run_force_block_with_center_gain(1.)
+        # A constant voltage starts at the engine's causal median, so no
+        # artificial press is created merely by a mounting-polarity correction.
+        np.testing.assert_array_equal(negative.last_result.raw_channel_force_n,0.)
+        np.testing.assert_array_equal(positive.last_result.raw_channel_force_n,0.)
 
     def test_sign_only_calibration_ignores_magnitude(self):
-        negative_one = self._run_force_block_with_center_gain(-1.0)
-        negative_point_seven = self._run_force_block_with_center_gain(-0.7)
-        self.assertAlmostEqual(negative_one.normal_force_n, negative_point_seven.normal_force_n)
-        self.assertAlmostEqual(
-            negative_one.channel_states["C"].accumulated_force_n,
-            negative_point_seven.channel_states["C"].accumulated_force_n,
-        )
+        negative_one = self._run_force_block_with_center_gain(-1.)
+        negative_point_seven = self._run_force_block_with_center_gain(-.7)
+        np.testing.assert_array_equal(negative_one.last_result.delta_force_n,negative_point_seven.last_result.delta_force_n)
 
-        positive_one = self._run_force_block_with_center_gain(1.0)
-        positive_point_seven = self._run_force_block_with_center_gain(0.7)
-        no_override = self._run_force_block_with_center_gain(None)
-        self.assertAlmostEqual(positive_one.normal_force_n, positive_point_seven.normal_force_n)
-        self.assertAlmostEqual(positive_one.normal_force_n, no_override.normal_force_n)
-
-    def test_no_sensor_gains_configured_calibration_is_sign_only_identity(self):
-        # Regression: with no _pressure_package_sensor_gains overrides at
-        # all, every position's calibration factor must resolve to +1.0 -
-        # mathematically identical to the previous ``channel_calibration={}``
-        # behavior, since the engine also defaults missing entries to 1.0.
-        harness, engine = self._force_block_harness()
-        harness.plot_baselines = {
-            ("sensor", "PZT1", position): 0.0 for position in SHEAR_SENSOR_POSITIONS
-        }
-        captured_calibration = []
-        original_process_sample = engine.process_sample
-
-        def capture(*args, **kwargs):
-            captured_calibration.append(kwargs.get("channel_calibration"))
-            return original_process_sample(*args, **kwargs)
-
-        engine.process_sample = capture
-        block = np.zeros((1, len(SHEAR_SENSOR_POSITIONS)), dtype=np.float64)
-        times = np.asarray([0.0], dtype=np.float64)
-
-        harness.process_pressure_force_block(
-            block, times, first_sweep_id=0, avg_sample_time_us=100.0
-        )
+    def test_worker_uses_one_batch_call_per_package(self):
+        harness,engine = self._force_block_harness()
+        captured=[]
+        original=engine.process_package_batch
+        def capture(*args,**kwargs):
+            captured.append(args[1].copy())
+            return original(*args,**kwargs)
+        engine.process_package_batch=capture
+        harness.process_pressure_force_block(np.ones((20,5))*2000,np.arange(20)*.01,
+                                             first_sweep_id=0,avg_sample_time_us=100.)
         harness._force_worker.drain_synchronous()
-
-        self.assertEqual(
-            captured_calibration[0],
-            {"PZT1": {position: 1.0 for position in SHEAR_SENSOR_POSITIONS}},
-        )
+        self.assertEqual(len(captured),1)
+        self.assertEqual(captured[0].shape,(20,5))
 
     def test_no_package_display_uses_the_single_result_compatibility_path(self):
         harness = SignalIntegrationPanelHarness()
@@ -1146,7 +1123,8 @@ class SignalIntegrationPanelTests(unittest.TestCase):
             self.assertEqual(settings["signal_integration"]["rosette_y_min_ohms"], 100.0)
             self.assertEqual(settings["signal_integration"]["rosette_y_max_ohms"], 2500.0)
             self.assertTrue(settings["signal_integration"]["show_graph"])
-            self.assertTrue(settings["signal_integration"]["use_time_series_median_baseline"])
+            self.assertEqual(settings["signal_integration"]["baseline_removal"], "median")
+            self.assertNotIn("use_time_series_median_baseline", settings["signal_integration"])
             self.assertEqual(settings["processing"]["noise_threshold"], 0.75)
             self.assertEqual(settings["processing"]["package_sensor_gains"]["PZT3"]["C"], 1.25)
             self.assertFalse(settings["visualization"]["arrow_width_scales"])
@@ -1182,7 +1160,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
             harness.signal_integration_rosette_y_min_spin.setValue(-10.0)
             harness.signal_integration_rosette_y_max_spin.setValue(10.0)
             harness.signal_integration_show_graph_check.setChecked(False)
-            harness.signal_integration_use_median_baseline_check.setChecked(False)
+            harness.signal_integration_baseline_removal_combo.setCurrentText("None")
             harness.shear_noise_threshold_spin.setValue(3.0)
             harness.shear_arrow_width_scales_check.setChecked(True)
             harness.pressure_sensor_spacing_spin.setValue(2.0)
@@ -1209,7 +1187,7 @@ class SignalIntegrationPanelTests(unittest.TestCase):
             self.assertEqual(harness.signal_integration_rosette_y_min_spin.value(), 100.0)
             self.assertEqual(harness.signal_integration_rosette_y_max_spin.value(), 2500.0)
             self.assertTrue(harness.signal_integration_show_graph_check.isChecked())
-            self.assertTrue(harness.signal_integration_use_median_baseline_check.isChecked())
+            self.assertEqual(harness.signal_integration_baseline_removal_combo.currentText(), "Time Series median")
             self.assertEqual(harness.shear_noise_threshold_spin.value(), 0.75)
             self.assertFalse(harness.shear_arrow_width_scales_check.isChecked())
             self.assertEqual(harness.pressure_sensor_spacing_spin.value(), 1.75)

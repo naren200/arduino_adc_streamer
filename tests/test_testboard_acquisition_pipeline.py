@@ -195,16 +195,17 @@ def test_force_receives_every_sweep_and_resets_at_gap(monkeypatch):
     for spec in desc['channel_specs']:
         packages.setdefault('A1_' + spec['sensor_id'], {})[spec['placement']] = spec
     calls, resets, observed_times = [], [], []
-    original_process = PressureForceDisplayEngine.process_sample
+    original_process = PressureForceDisplayEngine.process_package_batch
     original_reset = PressureForceDisplayEngine.reset
-    def process(engine, sample_id, *args, **kwargs):
-        calls.append(sample_id)
-        observed_times.append(args[1])
-        return original_process(engine, sample_id, *args, **kwargs)
+    def process(engine, package_id, values, times, **kwargs):
+        calls.append((package_id,len(values)))
+        if package_id == "A1_PZT7":
+            observed_times.append(times[:,3])
+        return original_process(engine,package_id,values,times,**kwargs)
     def reset(engine):
         resets.append(True)
         original_reset(engine)
-    monkeypatch.setattr(PressureForceDisplayEngine, 'process_sample', process)
+    monkeypatch.setattr(PressureForceDisplayEngine, 'process_package_batch', process)
     monkeypatch.setattr(PressureForceDisplayEngine, 'reset', reset)
     worker = AcquisitionWorker(desc, 1, threading.Lock(), 1000, None)
     worker.set_options({'force': dict(revision=1, geometry=PressureMapGeometry(), settings={},
@@ -219,9 +220,9 @@ def test_force_receives_every_sweep_and_resets_at_gap(monkeypatch):
             starts=starts[start:end], ends=starts[start:end]+9*averages[start:end], avg_us=averages[start:end],
             arrival=time.perf_counter(), decoded=time.perf_counter()))
     worker.finish_pending()
-    assert calls == [(i,0) for i in range(500)]
+    assert {p:sum(n for key,n in calls if key == p) for p in packages} == {p:500 for p in packages}
     assert len(resets) == 1 and worker.count == 500
-    np.testing.assert_allclose([t['A1_PZT7']['T'] for t in observed_times],
+    np.testing.assert_allclose(np.concatenate(observed_times),
         (starts-starts[0])/1e6 + 9*averages/1e6, rtol=0, atol=1e-12)
 
 

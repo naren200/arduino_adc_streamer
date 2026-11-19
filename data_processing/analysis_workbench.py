@@ -10,7 +10,6 @@ live acquisition buffers or filter runtime.
 from __future__ import annotations
 
 import csv
-import heapq
 import json
 from dataclasses import dataclass, field, replace
 from dataclasses import asdict, is_dataclass
@@ -31,6 +30,13 @@ from data_processing.pzt_force_calculation import (
 )
 from data_processing.shear_detector import ShearDetector
 from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.integration.jerk_overlays import integrate_voltage_series_causal_median
+from pzt_force_engine.conditioning.baseline import IncrementalMedian
+from pzt_force_engine.decomposition.batch import compute_shear_normal_batch
+
+def _expanding_median(values):
+    return IncrementalMedian().push_many(values)
+
 
 
 ANALYSIS_TIMESTAMP_COLUMNS = {"timestamp", "timestamp_s"}
@@ -363,8 +369,9 @@ def prepare_analysis_data(
             status_parts.append(pzt_timing_status)
     except Exception as exc:
         status_parts.append(f"PZT force skipped: {exc}")
+    overlay_snapshot = replace(snapshot,metadata={**snapshot.metadata,"pzt_shear_reference":(pzt_force_settings or {}).get("shear_reference","zero_reference")})
     overlays = build_overlay_traces(
-        snapshot,
+        overlay_snapshot,
         data,
         axis_mode=axis_mode,
         visible_labels=visible_set,
@@ -388,6 +395,54 @@ def build_calculated_pzt_force_traces(
 ) -> list[AnalysisTrace]:
     if not bool(settings.get("enabled", False)):
         return []
+
+    # Complete packages use the same physical observations/configuration as live.
+    package_columns = {}
+    for label,column in iter_analysis_signal_columns(snapshot):
+        if label not in voltage_by_label or _is_resistance_like_label(label):
+            continue
+        package,sep,position = label.rpartition("_")
+        if sep and position in SHEAR_SENSOR_POSITIONS:
+            package_columns.setdefault(package,{})[position] = (label,column)
+    complete = {p:columns for p,columns in package_columns.items() if set(columns) == set(SHEAR_SENSOR_POSITIONS)}
+    if complete:
+        from pzt_force_engine import EngineConfig,ForceSettings,TimingPolicy,ObservationBatch,RouteIdentity,create_engine
+        from pzt_force_engine.registry import resolve_backend
+        board = snapshot.metadata.get("configuration",{}).get("mcu",settings.get("board_id","pcb17"))
+        if snapshot.metadata.get("testboard_acquisition"):
+            board = snapshot.metadata["testboard_acquisition"].get("board_type","TestBoard_7953") if isinstance(snapshot.metadata["testboard_acquisition"],dict) else "TestBoard_7953"
+        backend = resolve_backend(board,settings.get("board_backend_version","v1"))
+        config = EngineConfig(timing=TimingPolicy("continuous"),board_id=backend.board_id,
+                              board_backend_version=settings.get("board_backend_version","v1"),
+                              force=ForceSettings.from_mapping(settings),shear_reference=settings.get("shear_reference","zero_reference"),
+                              smoothing_window_samples=int(settings.get("smoothing_window_samples",6)))
+        calibration = None
+        if settings.get("sensor_params_snapshot"):
+            from pzt_force_engine.boards.testboard_7953.v1.sensor_params import parse_sensor_params
+            calibration = parse_sensor_params(json.loads(settings["sensor_params_snapshot"]))
+        traces = []
+        from data_processing.acquisition_timing import gap_indices
+        for package,columns in complete.items():
+            labels = [columns[p][0] for p in SHEAR_SENSOR_POSITIONS]
+            cols = [columns[p][1] for p in SHEAR_SENSOR_POSITIONS]
+            array = int(package[1]) if package.startswith(("A1_","A2_")) else 1
+            routes = tuple(RouteIdentity("",array,package,p,0,i) for i,p in enumerate(SHEAR_SENSOR_POSITIONS))
+            times = np.asarray(time_base_s)[:,cols]
+            discontinuity = np.zeros(len(times),dtype=bool)
+            discontinuity[gap_indices(times[:,0])] = True
+            pre = np.array([(pre_sample_decay_dt_s_by_label or {}).get(label,0.) for label in labels])
+            # Physics reads source observations, before optional plotting filters.
+            values = np.column_stack([_signal_display_values(label,snapshot.data[:,col],source_voltage(snapshot,3.3),source_adc_bits(snapshot)) for label,col in zip(labels,cols)])
+            engine = create_engine(config,calibration=calibration,outputs=("force",))
+            result = engine.process(ObservationBatch(values,times,routes,units="volts",connected_s=leak_dt_s,
+                                   pre_sample_s=pre,discontinuity=discontinuity))
+            if result.quality_reasons:
+                raise ValueError("; ".join(result.quality_reasons))
+            for i,label in enumerate(labels):
+                traces.append(AnalysisTrace(f"Calculated Force - {label} [N]",np.asarray(x_base)[:,cols[i]],result.raw_channel_force_n[:,i],"force"))
+            for name,values in (("Normal",result.normal_force_n),("Shear L/R",result.shear_lr_n),("Shear T/B",result.shear_tb_n)):
+                traces.append(AnalysisTrace(f"{package} {name} Force [N]",np.asarray(x_base)[:,cols[0]],values[:,0],"force"))
+        return traces
 
     channel_calibration = settings.get("channel_calibration", {})
     if not isinstance(channel_calibration, Mapping):
@@ -428,6 +483,15 @@ def _pzt_sensor_position(label: str) -> str:
     """Return the PZT package position encoded by an exported channel label."""
     _prefix, _separator, suffix = str(label).rpartition("_")
     return "C" if suffix.strip().upper() == "C" else "outer"
+
+
+def resolve_analysis_timing(snapshot, settings):
+    from pzt_force_engine.boards.pcb17.v1.reference_timing import resolve_timing_policy,TimingEdgeInputs
+    if snapshot.metadata.get("testboard_acquisition"):
+        raise ValueError("TestBoard calibrated force requires verified per-route timing")
+    return resolve_timing_policy(snapshot.metadata,settings,
+                      edge=TimingEdgeInputs(block_timing_connected_time_s=_pzt_mux_connected_time_from_block_timing(snapshot),
+                                            sample_rate_hz=snapshot.sample_rate_hz))
 
 
 def resolve_analysis_pzt_mux_leak_dt_s(
@@ -657,61 +721,8 @@ def filter_offline_data(snapshot: AnalysisSourceSnapshot, filter_settings: dict)
     return filtered
 
 
-def _expanding_median(values: np.ndarray) -> np.ndarray:
-    """Causal (past-only) running median, one output per input sample.
-
-    Uses a two-heap running-median so the whole series is O(n log n) rather
-    than the O(n^2) cost of recomputing ``np.median`` at every index.
-    """
-    lower: list[float] = []  # max-heap, stored negated
-    upper: list[float] = []  # min-heap
-    out = np.empty(len(values), dtype=np.float64)
-
-    for i, value in enumerate(values):
-        value = float(value)
-        if lower and value <= -lower[0]:
-            heapq.heappush(lower, -value)
-        else:
-            heapq.heappush(upper, value)
-
-        if len(lower) > len(upper) + 1:
-            heapq.heappush(upper, -heapq.heappop(lower))
-        elif len(upper) > len(lower):
-            heapq.heappush(lower, -heapq.heappop(upper))
-
-        out[i] = -lower[0] if len(lower) > len(upper) else (-lower[0] + upper[0]) / 2.0
-
-    return out
 
 
-def integrate_voltage_series_causal_median(
-    voltage_by_key: Mapping,
-    *,
-    integration_window_samples: int,
-) -> dict:
-    """Shear/normal integration path: causal median baseline removal + a
-    moving rectangular sum, mirroring the calibration notebook's shear
-    pipeline (``_causal_median_baseline`` in ``calibration_utils.py``)
-    instead of the HPF-based ``SignalIntegrator`` used for the generic
-    "Integration" overlay trace.
-    """
-    window = max(1, int(integration_window_samples))
-    result: dict = {}
-    for key, raw_values in voltage_by_key.items():
-        raw = np.asarray(raw_values, dtype=np.float64).reshape(-1)
-        if raw.size == 0:
-            result[key] = np.empty(0, dtype=np.float64)
-            continue
-
-        baseline = _expanding_median(raw)
-        centered = raw - baseline
-
-        cumsum = np.concatenate([[0.0], np.cumsum(centered)])
-        end_idx = np.arange(len(centered))
-        start_idx = np.maximum(0, end_idx - window + 1)
-        result[key] = cumsum[end_idx + 1] - cumsum[start_idx]
-
-    return result
 
 
 def build_overlay_traces(
@@ -802,22 +813,7 @@ def build_overlay_traces(
         volts_by_position,
         integration_window_samples=integration_window_samples,
     )
-    shear_detector = ShearDetector()
-    normal_calculator = NormalForceCalculator()
-    shear_lr: list[float] = []
-    shear_tb: list[float] = []
-    normal: list[float] = []
-
-    for row_index in range(snapshot.sweep_count):
-        values = {
-            position: float(np.asarray(integrated[position], dtype=np.float64)[row_index])
-            for position in SHEAR_SENSOR_POSITIONS
-        }
-        shear = shear_detector.detect(values)
-        normal_result = normal_calculator.compute(shear.residual)
-        shear_lr.append(float(shear.b_lr))
-        shear_tb.append(float(shear.b_tb))
-        normal.append(float(normal_result.total_force))
+    shear_lr,shear_tb,normal = compute_shear_normal_batch(integrated,mode=snapshot.metadata.get("pzt_shear_reference","zero_reference"))
 
     if overlay_flags.get("shear", False):
         overlays.append(AnalysisTrace("Shear L/R [V]", x, np.asarray(shear_lr, dtype=np.float64), "derived"))
@@ -954,16 +950,9 @@ def _position_channel_map(snapshot: AnalysisSourceSnapshot) -> dict[str, tuple[i
 
 
 def _fallback_integrated(values_by_position: Mapping[str, np.ndarray], window_samples: int) -> dict[str, np.ndarray]:
-    window = max(1, int(window_samples))
-    result: dict[str, np.ndarray] = {}
-    for position, values in values_by_position.items():
-        samples = np.asarray(values, dtype=np.float64)
-        cumulative = np.cumsum(samples, dtype=np.float64)
-        integrated = cumulative.copy()
-        if samples.size > window:
-            integrated[window:] = cumulative[window:] - cumulative[:-window]
-        result[position] = integrated
-    return result
+    from pzt_force_engine.integration.force import TrailingWindowSum
+    return {p:TrailingWindowSum(max(1,int(window_samples))).push(np.asarray(values,dtype=np.float64))[0]
+            for p,values in values_by_position.items()}
 
 
 def _default_channel_labels(channels: list, repeat: int, column_count: int) -> list[str]:

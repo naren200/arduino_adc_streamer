@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import numpy as np
@@ -18,6 +19,7 @@ class WorkerState(Enum):
 
 
 _RESET_SENTINEL = object()
+_ZERO_SENTINEL = object()
 _STOP_SENTINEL = object()
 
 
@@ -39,6 +41,20 @@ class ForceBlockBatch:
     grid_positions: dict              # from _get_force_display_grid_positions()
     channel_calibration: dict         # sign-only polarity per package/position
     sample_intervals_s: np.ndarray | None = None  # individual frame footer intervals, when supplied
+    generation: int = -1
+    voltage_span_v: float | None = None
+    adc_denominator: int = 4095
+
+
+    def __post_init__(self):
+        for name in ("sweeps","timestamps","sample_intervals_s"):
+            value = getattr(self,name)
+            if value is not None:
+                array = np.array(value,copy=True)
+                array.setflags(write=False)
+                object.__setattr__(self,name,array)
+        for name in ("complete_packages","baselines","grid_positions","channel_calibration"):
+            object.__setattr__(self,name,copy.deepcopy(getattr(self,name)))
 
 
 @dataclass
@@ -47,6 +63,8 @@ class ForceRenderResult:
     array_result: object | None
     dropped_sweeps: int
     array_results: dict = field(default_factory=dict)
+    generation: int = 0
+    quality_reasons: tuple = ()
 
 
 class ForceBlockWorker(QThread):
@@ -54,8 +72,8 @@ class ForceBlockWorker(QThread):
 
     The GUI thread enqueues ``ForceBlockBatch`` objects; this worker drains
     them and emits ``result_ready`` with a ``ForceRenderResult`` after each
-    batch.  The queue is bounded to 1: a full queue drops the old batch so
-    the newest physics data is always processed.
+    batch. At most eight data batches wait for processing. Ordered lifecycle
+    commands remain in the FIFO even when data capacity is exhausted.
     """
 
     result_ready = pyqtSignal(object)
@@ -64,38 +82,42 @@ class ForceBlockWorker(QThread):
     def __init__(self, engine: PressureForceDisplayEngine) -> None:
         super().__init__()
         self._engine = engine
-        self._queue: queue.Queue[object] = queue.Queue(maxsize=1)
+        self._queue: queue.Queue[object] = queue.Queue()
         self._state = WorkerState.RUNNING
+        self.generation = 0
+        self._pending_dropped_sweeps = 0
 
     # ------------------------------------------------------------------
     # Public interface (called from GUI thread)
     # ------------------------------------------------------------------
 
     def enqueue_batch(self, batch: ForceBlockBatch) -> int:
-        """Enqueue a batch; return number of sweeps dropped from the old batch."""
+        """Report overflow and preserve queued observations and lifecycle commands."""
         if self._state is WorkerState.STOPPING:
             return int(batch.sweeps.shape[0])
-        try:
-            self._queue.put_nowait(batch)
-            return 0
-        except queue.Full:
-            pass
-        # Queue full — evict the stale batch and insert the fresh one.
-        try:
-            old = self._queue.get_nowait()
-        except queue.Empty:
-            old = None
-        dropped = int(old.sweeps.shape[0]) if isinstance(old, ForceBlockBatch) else 0
-        try:
-            self._queue.put_nowait(batch)
-        except queue.Full:
-            pass
-        return dropped
+        if self._queue.qsize() >= 8:
+            dropped = int(batch.sweeps.shape[0])
+            self._pending_dropped_sweeps += dropped
+            return dropped
+        object.__setattr__(batch, "generation", self.generation)
+        object.__setattr__(batch, "dropped_sweeps_before",
+                           batch.dropped_sweeps_before + self._pending_dropped_sweeps)
+        self._pending_dropped_sweeps = 0
+        self._queue.put_nowait(batch)
+        return 0
+
+    def send_zero(self):
+        if self._state is WorkerState.STOPPING:
+            return
+        self.generation += 1
+        # Preserve pending physical observations; the marker is ordered after them.
+        self._queue.put_nowait(_ZERO_SENTINEL)
 
     def send_reset(self) -> None:
         """Drain queue and enqueue a RESET sentinel."""
         if self._state is WorkerState.STOPPING:
             return
+        self.generation += 1
         self._drain_queue()
         try:
             self._queue.put_nowait(_RESET_SENTINEL)
@@ -106,6 +128,7 @@ class ForceBlockWorker(QThread):
         """Replace the engine atomically: drain, then enqueue an engine object."""
         if self._state is WorkerState.STOPPING:
             return
+        self.generation += 1
         self._drain_queue()
         try:
             self._queue.put_nowait(new_engine)
@@ -147,6 +170,13 @@ class ForceBlockWorker(QThread):
     # ------------------------------------------------------------------
 
     def run(self) -> None:
+        try:
+            if hasattr(self._engine,"prepare"):
+                self._engine.prepare()
+        except Exception as exc:
+            self._state = WorkerState.STOPPING
+            self.worker_error.emit(f"Force kernel preparation failed: {exc}")
+            return
         while True:
             if self._state is WorkerState.STOPPING:
                 return
@@ -161,11 +191,16 @@ class ForceBlockWorker(QThread):
             self._handle_item(item)
 
     def _handle_item(self, item: object) -> None:
+        if item is _ZERO_SENTINEL:
+            self._engine.zero()
+            self.result_ready.emit(self.build_render_result())
+            return
         if item is _RESET_SENTINEL:
             self._safe_reset()
             return
         if isinstance(item, PressureForceDisplayEngine):
             self._engine = item
+            self._engine.prepare()
             return
         if isinstance(item, ForceBlockBatch):
             self._process_batch(item)
@@ -192,16 +227,21 @@ class ForceBlockWorker(QThread):
 
     def _process_batch(self, batch: ForceBlockBatch) -> None:
         try:
+            generation = batch.generation if batch.generation >= 0 else self.generation
             self._integrate_sweeps(batch)
             if batch.jerk_shapes:
                 self._engine.apply_jerk_shapes(batch.jerk_shapes)
             result = self.build_render_result(batch.dropped_sweeps_before)
+            result.generation = generation
             self.result_ready.emit(result)
         except ValueError as exc:
             # Discontinuity (restart/buffer gap) — reset engine state and
             # continue from the next batch.  Never call back into GUI thread.
             self._safe_reset()
-            _ = exc  # discontinuity logged by caller via status label indirectly
+            self.worker_error.emit(f"Force segment interrupted: {exc}")
+        except Exception as exc:
+            self._state = WorkerState.STOPPING
+            self.worker_error.emit(f"Force worker halted: {exc}")
 
     def build_render_result(self, dropped_sweeps=0):
         """Compose each physical array separately; their grid positions overlap."""
@@ -209,131 +249,48 @@ class ForceBlockWorker(QThread):
         arrays = {array: self._engine.array_result(f'A{array}_') for array in (1, 2)
                   if any(p.sensor_id.startswith(f'A{array}_') for p in packages)}
         primary = self._engine.array_result() if not arrays else None
-        return ForceRenderResult(packages, primary, dropped_sweeps, arrays)
+        reasons = self._engine.quality_reasons()
+        return ForceRenderResult(packages, primary, dropped_sweeps, arrays,self.generation,reasons)
 
     def _integrate_sweeps(self, batch: ForceBlockBatch) -> None:
         """Integrate every sweep in batch through the force engine."""
-        for row_index in range(batch.sweeps.shape[0]):
-            self._integrate_sweep(batch, row_index)
-
-    def _integrate_sweep(self, batch: ForceBlockBatch, row_index: int) -> None:
-        """Integrate one sweep (all repeat slots) into the engine."""
-        sweep = batch.sweeps[row_index]
-        for repeat_index in range(batch.repeat_slots):
-            voltages, times, leak_times, pre_times = self._build_sample_dicts(
-                batch, sweep, row_index, repeat_index
-            )
-            self._engine.process_sample(
-                (int(batch.first_sweep_id) + row_index, repeat_index),
-                voltages,
-                times,
-                grid_positions=batch.grid_positions,
-                observations_per_sweep=batch.repeat_slots,
-                leak_dt_s=leak_times,
-                pre_sample_decay_dt_s=pre_times,
-                channel_calibration=batch.channel_calibration,
-            )
-
-    def _build_sample_dicts(
-        self,
-        batch: ForceBlockBatch,
-        sweep: np.ndarray,
-        row_index: int,
-        repeat_index: int,
-    ) -> tuple[dict, dict, dict, dict]:
-        """Build per-position voltage/timing dicts for one repeat slot."""
-        voltages: dict[str, dict[str, float]] = {}
-        times: dict[str, dict[str, float]] = {}
-        leak_times: dict[str, dict[str, float]] = {}
-        pre_times: dict[str, dict[str, float]] = {}
-        for package_id, positions in batch.complete_packages.items():
-            pkg_v, pkg_t, pkg_l, pkg_p = self._build_package_dicts(
-                batch, sweep, row_index, repeat_index, package_id, positions
-            )
-            voltages[package_id] = pkg_v
-            times[package_id] = pkg_t
-            leak_times[package_id] = pkg_l
-            pre_times[package_id] = pkg_p
-        return voltages, times, leak_times, pre_times
-
-    def _build_package_dicts(
-        self,
-        batch: ForceBlockBatch,
-        sweep: np.ndarray,
-        row_index: int,
-        repeat_index: int,
-        package_id: str,
-        positions: dict,
-    ) -> tuple[dict, dict, dict, dict]:
-        """Build per-position dicts for one package."""
         from constants.shear import SHEAR_SENSOR_POSITIONS
-        pkg_v: dict[str, float] = {}
-        pkg_t: dict[str, float] = {}
-        pkg_l: dict[str, float] = {}
-        pkg_p: dict[str, float] = {}
-        for position, spec in positions.items():
-            sample_index = int(spec["sample_indices"][repeat_index])
-            baseline = 0.0 if batch.ghost_net_centered else float(
-                batch.baselines.get(spec.get("key"), 0.0)
-            )
-            centered_counts = float(sweep[sample_index]) - baseline
-            raw_voltage = centered_counts * batch.voltage_scale * batch.polarity_multiplier
-            pkg_v[position] = raw_voltage
-            pkg_t[position] = (
-                float(batch.timestamps[row_index]) + float(sample_index) *
-                (float(batch.sample_intervals_s[row_index]) if batch.sample_intervals_s is not None else batch.dt_s)
-            )
-            self._apply_mux_timing(
-                batch, spec, repeat_index, sample_index, row_index, position, pkg_t, pkg_l, pkg_p
-            )
-        return pkg_v, pkg_t, pkg_l, pkg_p
-
-    def _apply_mux_timing(
-        self,
-        batch: ForceBlockBatch,
-        spec: dict,
-        repeat_index: int,
-        sample_index: int,
-        row_index: int,
-        position: str,
-        pkg_t: dict,
-        pkg_l: dict,
-        pkg_p: dict,
-    ) -> None:
-        """Overwrite channel time with MUX-model values when available."""
-        if batch.mux_timing is None:
-            return
-        from data_processing.pzt_decay import PztDecayTimingContext
-        key = spec.get("key")
-        adc_input = key[4] if isinstance(key, tuple) and len(key) >= 5 else None
-        try:
-            adc_input = int(adc_input)
-            if adc_input not in (1, 2):
-                return
-            timing_context = PztDecayTimingContext.from_adc_mux_timing(
-                batch.mux_timing, adc_input
-            )
-            first_index = int(spec["sample_indices"][0])
-            pkg_t[position] = (
-                float(batch.timestamps[row_index]) + float(first_index) * batch.dt_s
-                + timing_context.observation_offset_s(repeat_index)
-                - timing_context.observation_offset_s(0)
-            )
-            previous_repeat = batch.repeat_slots - 1 if repeat_index == 0 else repeat_index - 1
-            pkg_l[position] = timing_context.connected_exposure_between(
-                previous_repeat, repeat_index
-            )
-            pkg_p[position] = float(
-                batch.mux_timing.decay_before_effective_sample_s(
-                    adc_input=adc_input, repeat_index=repeat_index
-                )
-            )
-        except (TypeError, ValueError, AttributeError):
-            pass
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+        self._engine.configure_layout(batch.grid_positions)
+        n = len(batch.sweeps)
+        for package_id,positions in batch.complete_packages.items():
+            values,times,leaks,pres = [],[],[],[]
+            for position in SHEAR_SENSOR_POSITIONS:
+                spec = positions[position]
+                indices = np.asarray(spec["sample_indices"][:batch.repeat_slots],dtype=int)
+                from pzt_force_engine.boards.base import counts_to_voltage
+                raw_counts = batch.sweeps[:,indices]
+                voltage = (raw_counts * batch.voltage_scale if batch.voltage_span_v is None
+                           else counts_to_voltage(raw_counts,batch.voltage_span_v,batch.adc_denominator))
+                if not self._engine.absolute_voltage:
+                    voltage = (voltage * batch.polarity_multiplier
+                               * batch.channel_calibration.get(package_id,{}).get(position,1.))
+                values.append(voltage.reshape(-1))
+                intervals = np.full(n,batch.dt_s) if batch.sample_intervals_s is None else batch.sample_intervals_s
+                route_times = batch.timestamps[:,None]+indices[None,:]*intervals[:,None]
+                leak,pre = None,None
+                key = spec.get("key")
+                adc_input = key[4] if isinstance(key,tuple) and len(key) >= 5 else None
+                if batch.mux_timing is not None and adc_input in (1,2):
+                    from data_processing.pzt_timing_context import PztDecayTimingContext
+                    context = PztDecayTimingContext.from_adc_mux_timing(batch.mux_timing,adc_input)
+                    offsets = np.array([context.observation_offset_s(r)-context.observation_offset_s(0) for r in range(batch.repeat_slots)])
+                    route_times = batch.timestamps[:,None]+indices[0]*intervals[:,None]+offsets
+                    leak = np.tile([context.connected_exposure_between(batch.repeat_slots-1 if r==0 else r-1,r)
+                                    for r in range(batch.repeat_slots)],n)
+                    pre = np.tile([batch.mux_timing.decay_before_effective_sample_s(adc_input=adc_input,repeat_index=r)
+                                   for r in range(batch.repeat_slots)],n)
+                times.append(route_times.reshape(-1))
+                leaks.append(leak)
+                pres.append(pre)
+            self._engine.process_package_batch(package_id,np.column_stack(values),np.column_stack(times),
+                leak_dt_s=None if any(x is None for x in leaks) else np.column_stack(leaks),
+                pre_sample_decay_dt_s=None if any(x is None for x in pres) else np.column_stack(pres),
+                centered=False,sequence_start=batch.first_sweep_id*batch.repeat_slots)
 
     def _drain_queue(self) -> None:
         while True:

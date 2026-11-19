@@ -142,8 +142,6 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
                 self.processed[positions] = self.raw[positions]
         self.begin_pzt_blip_filter_capture()
         self.filter_engine.reset_runtime_states(self._filter_plan)
-        if self._force_consumer is not None:
-            self._force_consumer._engine.reset()
         self.baseline_changes.append(dict(timestamp_s=self.last_device_time, counts=baselines.tolist()))
 
     def finish_pending(self):
@@ -234,7 +232,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
                     self._force_consumer._engine.reset()
             block[start:end], archive[start:end] = self.prepare_pzt_blip_filter_blocks(block[start:end], archive[start:end])
             filtered[start:end] = self._filter(block[start:end], options)
-            self._force(block[start:end], times[start:end], self.count + start, options, sample_intervals[start:end])
+            self._force(raw[start:end], times[start:end], self.count + start, options, sample_intervals[start:end])
         archive = archive if self.should_remove_pzt_ghost() else raw
         if self.writer is not None and not self.writer.enqueue(times, archive, timing_rows=timing_rows):
             raise AcquisitionOverrun(self.writer.get_status_snapshot()['last_error'] or 'archive failed')
@@ -267,17 +265,26 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         if force['revision'] != self._force_signature:
             from data_processing.force_block_worker import ForceBlockWorker
             from data_processing.pressure_force_display import PressureForceDisplayEngine
-            self._force_consumer = ForceBlockWorker(PressureForceDisplayEngine(geometry=force['geometry'], settings=force['settings']))
+            from pzt_force_engine.registry import resolve_backend
+            from data_processing.force_block_worker import ForceRenderResult
+            try:
+                backend = resolve_backend(self.descriptor["mcu"],"v1")
+            except ValueError as exc:
+                self.latest_force_result = ForceRenderResult([],None,0,quality_reasons=(str(exc),))
+                return
+            settings = {**force["settings"],"board_id":backend.board_id,"board_backend_version":backend.version}
+            self._force_adc_denominator = backend.adc_denominator
+            self._force_consumer = ForceBlockWorker(PressureForceDisplayEngine(geometry=force['geometry'],settings=settings))
             self._force_signature = force['revision']
         from data_processing.force_block_worker import ForceBlockBatch
         baselines = force['baselines']
         if self.baselines is not None:
             baselines = {tuple(s['key']): float(self.baselines[s['sample_indices'][0]]) for s in self.descriptor['channel_specs']}
-        if any(tuple(s['key']) not in baselines for p in force['packages'].values() for s in p.values()):
-            return
         batch = ForceBlockBatch(block, times, first_id, self.avg_us / 1e6,
             force['voltage_scale'], self.should_remove_pzt_ghost(), 1, force['packages'], baselines,
-            force['polarity'], None, None, 0, force['grid_positions'], force['calibration'], sample_intervals_s=sample_intervals)
+            force['polarity'], None, None, 0, force['grid_positions'], force['calibration'], sample_intervals_s=sample_intervals,
+            voltage_span_v=float(self.descriptor.get('full_scale_volts',self.descriptor['reference'])),
+            adc_denominator=self._force_adc_denominator)
         self._force_consumer._integrate_sweeps(batch)
 
     def _publish_force_result(self, force=False):

@@ -648,6 +648,11 @@ class PressureMapWidget(ShearArrowRenderMixin, QWidget):
         self._update_force_geometry(force_result)
         self.peak_marker_item.setData([])  # Force Display never has peak markers.
         self._update_shear_arrow(getattr(force_result, "shear_result", None))
+        if not np.isfinite(force_result.normal_force_n):
+            self.readout_label.setText(f"{force_result.sensor_id} | Calibrated force unavailable")
+            self.image_item.clear()
+            self._update_shear_arrow(None)
+            return
         self.readout_label.setText(
             f"{force_result.sensor_id} | Normal Force: {force_result.normal_force_n:.3f} N | "
             f"Shear Force: {force_result.shear_force_n:.3f} N"
@@ -781,7 +786,8 @@ class PressureMapWidget(ShearArrowRenderMixin, QWidget):
             occupied_callouts.append((callout_x, callout_y))
             callout = self.force_callout_items[index]
             callout.setText(
-                f"N: {package.normal_force_n:.3f} N\nS: {package.shear_force_n:.3f} N"
+                (f"N: {package.normal_force_n:.3f} N\nS: {package.shear_force_n:.3f} N"
+                 if np.isfinite(package.normal_force_n) else "Calibrated force unavailable")
             )
             callout.setColor(color)
             callout.setPos(callout_x, callout_y)
