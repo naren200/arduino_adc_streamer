@@ -280,7 +280,7 @@ class ForceBlockWorker(QThread):
                 key = spec.get("key")
                 adc_input = key[4] if isinstance(key,tuple) and len(key) >= 5 else None
                 if batch.mux_timing is not None and adc_input in (1,2):
-                    from data_processing.pzt_timing_context import PztDecayTimingContext
+                    from pzt_force_engine.boards.pcb17.v1.timing_context import PztDecayTimingContext
                     context = PztDecayTimingContext.from_adc_mux_timing(batch.mux_timing,adc_input)
                     offsets = np.array([context.observation_offset_s(r)-context.observation_offset_s(0) for r in range(batch.repeat_slots)])
                     route_times = batch.timestamps[:,None]+indices[0]*intervals[:,None]+offsets

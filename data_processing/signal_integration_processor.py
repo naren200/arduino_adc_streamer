@@ -12,7 +12,7 @@ before reintroducing HPF processing and then moving-sum integration.
 
 Dependencies:
     numpy, config channel utilities, constants modules, and
-    data_processing.signal_integrator.
+    pzt_force_engine.integration.hpf_overlay.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from constants.pressure_map import (
     SIGNAL_INTEGRATION_PLOT_UPDATE_INTERVAL_SEC,
     SIGNAL_INTEGRATION_POSITION_ORDER,
 )
-from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
 
 
 class SignalIntegrationProcessorMixin:

@@ -7,7 +7,22 @@ import time
 
 import numpy as np
 
-from constants.plotting import PZR_AUTO_BASELINE_DELAY_SEC, PZR_ZERO_BASELINE_WINDOW_SEC
+from constants.acquisition import (
+    ACQUISITION_BASELINE_PENDING_MAX_BYTES,
+    ACQUISITION_FORCE_RENDER_INTERVAL_SEC,
+    ACQUISITION_INITIAL_TIMING_SWEEPS,
+    ACQUISITION_MIN_NOMINAL_PERIOD_SEC,
+    ACQUISITION_WORKER_QUEUE_MAX_BYTES,
+    DEVICE_TIMESTAMP_HALF_RANGE_US,
+    DEVICE_TIMESTAMP_MASK,
+)
+from constants.capture_archive import CAPTURE_TIMING_ROW_ESTIMATED_BYTES
+from constants.plotting import (
+    MICROSECONDS_PER_SECOND,
+    PZR_AUTO_BASELINE_DELAY_SEC,
+    PZR_ZERO_BASELINE_WINDOW_SEC,
+)
+from constants.pzt_ghost import PZT_GHOST_DEFAULT_ATTENUATION, PZT_GHOST_NOISE_MAD_SCALE
 from data_processing.acquisition_queue import AcquisitionQueue, AcquisitionOverrun
 from data_processing.acquisition_timing import DeviceTimeline, gap_indices
 from data_processing.adc_filter_engine import ADCFilterEngine
@@ -17,7 +32,8 @@ from data_processing.pzt_ghost_removal import PztGhostRemovalMixin
 
 
 class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMixin):
-    def __init__(self, descriptor, generation, buffer_lock, capacity, writer, *, ghost_enabled=False, attenuation=0.1):
+    def __init__(self, descriptor, generation, buffer_lock, capacity, writer, *,
+                 ghost_enabled=False, attenuation=PZT_GHOST_DEFAULT_ATTENUATION):
         super().__init__(name='ADCAcquisition', daemon=True)
         self.descriptor = deepcopy(descriptor)
         self.generation = generation
@@ -29,7 +45,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         self.processed = np.zeros_like(self.raw)
         self.times = np.zeros(capacity, dtype=np.float64)
         self.count = 0
-        self.queue = AcquisitionQueue(max_bytes=32 * 1024 * 1024, max_items=2048)
+        self.queue = AcquisitionQueue(max_bytes=ACQUISITION_WORKER_QUEUE_MAX_BYTES)
         self.timeline = DeviceTimeline()
         self.error = None
         self._closing = threading.Event()
@@ -153,13 +169,14 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
             self._consume_initial(final=True)
 
     def _consume_initial(self, final=False):
-        if not self._initial or (not final and self._initial_count < 101):
+        if not self._initial or (not final and self._initial_count < ACQUISITION_INITIAL_TIMING_SWEEPS):
             return
         raw = np.concatenate([p[0] for p in self._initial])
         times = np.concatenate([p[1] for p in self._initial])
         rows = [r for p in self._initial for r in p[2]]
-        deltas = np.diff(times[:101])
-        self.nominal_period = float(np.median(deltas)) if len(deltas) else max(1e-6, self.avg_us * self.width / 1e6)
+        deltas = np.diff(times[:ACQUISITION_INITIAL_TIMING_SWEEPS])
+        self.nominal_period = float(np.median(deltas)) if len(deltas) else max(
+            ACQUISITION_MIN_NOMINAL_PERIOD_SEC, self.avg_us * self.width / MICROSECONDS_PER_SECOND)
         self._initial = []
         self._initial_count = 0
         self._consume(raw, times, rows)
@@ -171,12 +188,12 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         if block.ndim != 2 or block.shape[1] != self.width or len(block) != len(batch['starts']):
             raise ValueError('invalid acquisition batch shape')
         times = self.timeline.extend(batch['starts'])
-        spans = (batch['ends'].astype(np.int64) - batch['starts'].astype(np.int64)) & 0xFFFFFFFF
+        spans = (batch['ends'].astype(np.int64) - batch['starts'].astype(np.int64)) & DEVICE_TIMESTAMP_MASK
         ends = np.concatenate(([batch['starts'][0] if self.last_end_us is None else self.last_end_us], batch['ends'][:-1]))
-        gap_us = (batch['starts'].astype(np.int64) - ends) & 0xFFFFFFFF
+        gap_us = (batch['starts'].astype(np.int64) - ends) & DEVICE_TIMESTAMP_MASK
         if self.last_end_us is None:
             gap_us[0] = 0
-        if np.any(gap_us >= 0x80000000):
+        if np.any(gap_us >= DEVICE_TIMESTAMP_HALF_RANGE_US):
             raise ValueError('overlapping or out-of-order device frames')
         self.last_end_us = int(batch['ends'][-1])
         self.active_duration_us += int(spans.sum())
@@ -188,8 +205,8 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         self.last_decoded = batch['decoded']
         if self._baseline_pending:
             self._pending.append((block, times, timing_rows))
-            self._pending_bytes += block.nbytes + times.nbytes + len(timing_rows) * 384
-            if self._pending_bytes > 64 * 1024 * 1024:
+            self._pending_bytes += block.nbytes + times.nbytes + len(timing_rows) * CAPTURE_TIMING_ROW_ESTIMATED_BYTES
+            if self._pending_bytes > ACQUISITION_BASELINE_PENDING_MAX_BYTES:
                 raise AcquisitionOverrun('ghost calibration queue budget exceeded')
             if times[-1] >= PZR_AUTO_BASELINE_DELAY_SEC:
                 self._finish_baseline()
@@ -202,7 +219,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         baseline_window = raw[times >= times[-1] - PZR_ZERO_BASELINE_WINDOW_SEC][-self.capacity:]
         self.baselines = np.median(baseline_window, axis=0).astype(np.float32)
         self._pzt_ghost_baselines = self.baselines
-        self._pzt_ghost_noise = (1.4826 * np.median(np.abs(baseline_window - self.baselines), axis=0)).astype(np.float32)
+        self._pzt_ghost_noise = (PZT_GHOST_NOISE_MAD_SCALE * np.median(np.abs(baseline_window - self.baselines), axis=0)).astype(np.float32)
         self._baseline_pending = False
         pending, self._pending = self._pending, []
         self._pending_bytes = 0
@@ -223,7 +240,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         block = self.prepare_pzt_ghost_block(raw.astype(np.float32))
         archive = block.copy()
         filtered = np.empty_like(block)
-        sample_intervals = np.asarray([row[3] for row in timing_rows], dtype=np.float64) / 1e6
+        sample_intervals = np.asarray([row[3] for row in timing_rows], dtype=np.float64) / MICROSECONDS_PER_SECOND
         # Each contiguous segment starts with fresh state after a missing interval.
         boundaries = np.unique(np.concatenate(([0], gaps, [len(block)])))
         for start, end in zip(boundaries[:-1], boundaries[1:]):
@@ -282,7 +299,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         baselines = force['baselines']
         if self.baselines is not None:
             baselines = {tuple(s['key']): float(self.baselines[s['sample_indices'][0]]) for s in self.descriptor['channel_specs']}
-        batch = ForceBlockBatch(block, times, first_id, self.avg_us / 1e6,
+        batch = ForceBlockBatch(block, times, first_id, self.avg_us / MICROSECONDS_PER_SECOND,
             force['voltage_scale'], self.should_remove_pzt_ghost(), 1, force['packages'], baselines,
             force['polarity'], None, None, 0, force['grid_positions'], force['calibration'], sample_intervals_s=sample_intervals,
             voltage_span_v=float(self.descriptor.get('full_scale_volts',self.descriptor['reference'])),
@@ -290,7 +307,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
         self._force_consumer._integrate_sweeps(batch)
 
     def _publish_force_result(self, force=False):
-        if self._force_consumer is None or (not force and time.perf_counter() - self._last_force_render < 0.2):
+        if self._force_consumer is None or (not force and time.perf_counter() - self._last_force_render < ACQUISITION_FORCE_RENDER_INTERVAL_SEC):
             return
         self.latest_force_result = self._force_consumer.build_render_result()
         self._last_force_render = time.perf_counter()

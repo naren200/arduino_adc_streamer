@@ -946,7 +946,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
 
     def refresh_adc_mux_timing(self):
         """Refresh supported device timing from the current plain acquisition state."""
-        from data_processing.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
+        from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 
         self.adc_mux_timing = calculate_adc_mux_timing_for_acquisition(
             getattr(self, "current_mcu", None),

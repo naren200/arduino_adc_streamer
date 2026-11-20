@@ -17,7 +17,8 @@ from PyQt6.QtWidgets import QMessageBox
 from config.boards.capture import adc_resolution_bits, attach_capture_context
 from constants.pzt_rs import extract_archive_rs_units, get_pzt_rs_ohms_per_wire_unit
 from data_processing.force_state import get_force_runtime_state
-from data_processing.adc_mux_timing import adc_mux_timing_log, calculate_adc_mux_timing_for_acquisition
+from pzt_force_engine.boards.pcb17.v1.timing import adc_mux_timing_log
+from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 from file_operations.force_export_alignment import (
     build_export_row_timestamps,
     build_force_export_series,

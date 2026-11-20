@@ -447,7 +447,7 @@ previous_voltage[channel] = measured_voltage
 previous_sample_time[channel] = sample_time
 ```
 
-This is a proposed reconstruction step. The current [force calculator](../../data_processing/pzt_force_calculation.py) corrects an RC decay and optional mux exposure, but does not yet apply this nonlinear switching model. Its event resets and display behavior are separate from the physical charge calculation.
+This is a proposed reconstruction step. The [legacy RC force calculator](../../pzt-force-engine/src/pzt_force_engine/integration/events.py) corrects an RC decay and optional mux exposure, but does not apply this nonlinear switching model. Its event resets and display behavior are separate from the physical charge calculation.
 
 To obtain relative force, accumulate `F[n] = F[n-1] + DeltaF[n]` from a known initial force. This does not recover an unknown initial static force. Keep any zeroing or display reset explicit; a quiet piezoelectric voltage alone does not establish that a held force was released.
 

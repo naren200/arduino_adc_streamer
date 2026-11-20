@@ -13,7 +13,7 @@ import math
 
 import pytest
 
-from data_processing.pzt_force_calculation import PztForceChannelIntegrator
+from pzt_force_engine.integration.events import PztForceChannelIntegrator
 
 KWARGS = dict(
     capacitance_f=150e-12,

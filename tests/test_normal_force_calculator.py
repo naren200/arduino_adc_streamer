@@ -8,7 +8,7 @@ from constants.shear import (
     SHEAR_FORCE_TYPE_NONE,
     SHEAR_FORCE_TYPE_TENSION,
 )
-from data_processing.normal_force_calculator import NormalForceCalculator
+from pzt_force_engine.decomposition.normal import NormalForceCalculator
 
 
 class NormalForceCalculatorTests(unittest.TestCase):

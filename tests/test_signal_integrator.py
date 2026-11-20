@@ -8,7 +8,7 @@ from constants.pressure_map import (
     SIGNAL_INTEGRATION_CHANNEL_COUNT,
     SIGNAL_INTEGRATION_DISABLED_HPF_CUTOFF_HZ,
 )
-from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
 
 
 class SignalIntegratorTests(unittest.TestCase):

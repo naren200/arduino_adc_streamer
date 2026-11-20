@@ -23,13 +23,13 @@ from constants.plotting import IADC_RESOLUTION_BITS
 from constants.pressure_map import DEFAULT_HPF_CUTOFF_HZ, DEFAULT_INTEGRATION_WINDOW_SAMPLES
 from constants.shear import SHEAR_SENSOR_POSITIONS
 from data_processing.adc_filter_engine import ADCFilterEngine
-from data_processing.normal_force_calculator import NormalForceCalculator
-from data_processing.pzt_force_calculation import (
+from pzt_force_engine.decomposition.normal import NormalForceCalculator
+from pzt_force_engine.integration.events import (
     calculate_pzt_force_from_settings,
     estimate_pzt_quiet_baseline,
 )
-from data_processing.shear_detector import ShearDetector
-from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.decomposition.shear import ShearDetector
+from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
 from pzt_force_engine.integration.jerk_overlays import integrate_voltage_series_causal_median
 from pzt_force_engine.conditioning.baseline import IncrementalMedian
 from pzt_force_engine.decomposition.batch import compute_shear_normal_batch
@@ -1113,10 +1113,8 @@ def _owner_analysis_timing_metadata(owner) -> dict:
     # calculator payload that is written to capture JSON so Auto timing uses the
     # physical sensor-to-MUX connected interval in either workflow.
     try:
-        from data_processing.adc_mux_timing import (
-            adc_mux_timing_log,
-            calculate_adc_mux_timing_for_acquisition,
-        )
+        from pzt_force_engine.boards.pcb17.v1.timing import adc_mux_timing_log
+        from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 
         calculated = calculate_adc_mux_timing_for_acquisition(
             getattr(owner, "current_mcu", None),

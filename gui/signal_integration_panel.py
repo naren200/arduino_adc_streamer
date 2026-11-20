@@ -62,7 +62,7 @@ from constants.sensor_config import (
     SENSOR_POLARITY_NORMAL_MULTIPLIER,
     SENSOR_POLARITY_REVERSED_MULTIPLIER,
 )
-from constants.pzt_force import (
+from pzt_force_engine.profiles import (
     PZT_FORCE_CAPACITANCE_UNITS,
     PZT_FORCE_DEFAULT_SETTINGS,
     PZT_FORCE_PIC_COULOMB_TO_COULOMB,
@@ -223,7 +223,7 @@ from constants.shear import (
     SHEAR_SETTINGS_VERSION,
 )
 from data_processing.adc_filter_engine import ADCFilterEngine, SCIPY_FILTERS_AVAILABLE
-from data_processing.normal_force_calculator import NormalForceCalculator, NormalForceResult
+from pzt_force_engine.decomposition.normal import NormalForceCalculator, NormalForceResult
 from data_processing.pressure_map_generator import PressureMapGenerator, PressureMapResult
 from data_processing.pressure_map_array_generator import (
     PressureMapArrayGenerator,
@@ -232,8 +232,8 @@ from data_processing.pressure_map_array_generator import (
 from data_processing.pressure_map_geometry import PressureMapGeometry
 from data_processing.force_block_worker import ForceBlockBatch, ForceBlockWorker, ForceRenderResult, WorkerState
 from data_processing.pressure_force_display import PressureForceDisplayEngine
-from data_processing.pzt_timing_context import PztDecayTimingContext
-from data_processing.shear_detector import ShearDetector, ShearResult
+from pzt_force_engine.boards.pcb17.v1.timing_context import PztDecayTimingContext
+from pzt_force_engine.decomposition.shear import ShearDetector, ShearResult
 from file_operations.settings_persistence import load_settings_payload, save_settings_payload
 from gui.pressure_map_widget import PressureMapPackageDisplay, PressureMapWidget
 

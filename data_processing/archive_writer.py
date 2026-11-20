@@ -23,6 +23,7 @@ import time
 import csv
 from collections import deque
 from diagnostics import diagnostic
+from constants.capture_archive import CAPTURE_TIMING_ROW_ESTIMATED_BYTES
 
 
 class ArchiveWriterThread(threading.Thread):
@@ -188,7 +189,7 @@ class ArchiveWriterThread(threading.Thread):
         with self._state_lock:
             item_bytes = sweep_timestamps.nbytes + block_array.nbytes
             if timing_rows is not None:
-                item_bytes += len(timing_rows) * 384  # conservative Python row/list overhead
+                item_bytes += len(timing_rows) * CAPTURE_TIMING_ROW_ESTIMATED_BYTES
             if not self._accepting or self._state in {self.STATE_CLOSED, self.STATE_FAILED} or self._pending_bytes + item_bytes > self.max_pending_bytes:
                 self._dropped_blocks += 1
                 self._last_error = 'archive rejected data; capture incomplete (closed, failed or queue budget exceeded)'

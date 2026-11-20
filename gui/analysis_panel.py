@@ -41,7 +41,7 @@ from PyQt6.QtWidgets import (
 from pyqtgraph.exporters import ImageExporter
 
 from constants.plotting import PLOT_COLORS, PLOT_EXPORT_WIDTH
-from constants.pzt_force import (
+from pzt_force_engine.profiles import (
     PZT_FORCE_CAPACITANCE_UNITS,
     PZT_FORCE_DEFAULT_SETTINGS,
     PZT_FORCE_MUX_TIMING_MODES,
@@ -384,13 +384,14 @@ class AnalysisPanelMixin:
 
         pzt_force_layout.addWidget(QLabel("Connected:"), 3, 2)
         self.analysis_pzt_mux_connected_ms_spin = QDoubleSpinBox()
-        self.analysis_pzt_mux_connected_ms_spin.setRange(0.001, 1e9)
+        self.analysis_pzt_mux_connected_ms_spin.setRange(0.0, 1e9)
         self.analysis_pzt_mux_connected_ms_spin.setDecimals(3)
         self.analysis_pzt_mux_connected_ms_spin.setSuffix(" ms")
+        self.analysis_pzt_mux_connected_ms_spin.setSpecialValueText("Not set")
         self.analysis_pzt_mux_connected_ms_spin.setValue(
-            float(PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"]) * 1000.0
+            float(PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"] or 0.0) * 1000.0
         )
-        self.analysis_pzt_mux_connected_ms_spin.valueChanged.connect(self.on_analysis_settings_changed)
+        self.analysis_pzt_mux_connected_ms_spin.valueChanged.connect(self.on_analysis_pzt_mux_timing_changed)
         pzt_force_layout.addWidget(self.analysis_pzt_mux_connected_ms_spin, 3, 3)
 
         self.analysis_pzt_off_mux_leak_check = QCheckBox("Off-MUX leak")
@@ -646,7 +647,7 @@ class AnalysisPanelMixin:
             self.analysis_pzt_noise_k_spin.setValue(float(pzt_force.get("noise_sigma_multiplier", PZT_FORCE_DEFAULT_SETTINGS["noise_sigma_multiplier"])))
             self._set_analysis_pzt_mux_timing_mode(str(pzt_force.get("mux_timing_mode", PZT_FORCE_DEFAULT_SETTINGS["mux_timing_mode"])))
             self.analysis_pzt_mux_connected_ms_spin.setValue(
-                float(pzt_force.get("mux_connected_time_s", PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"])) * 1000.0
+                float(pzt_force.get("mux_connected_time_s") or 0.0) * 1000.0
             )
             self.analysis_pzt_off_mux_leak_check.setChecked(bool(pzt_force.get("off_mux_leak_enabled", False)))
             off_mux_rleak = pzt_force.get("off_mux_rleak_ohm", PZT_FORCE_DEFAULT_SETTINGS["off_mux_rleak_ohm"])
@@ -733,7 +734,12 @@ class AnalysisPanelMixin:
         if mode == "continuous":
             text = "Continuous leak uses full sample-to-sample dt."
         elif mode == "manual":
-            text = f"Manual leak exposure {self.analysis_pzt_mux_connected_ms_spin.value():.3f} ms."
+            connected_ms = self.analysis_pzt_mux_connected_ms_spin.value()
+            text = (
+                f"Manual leak exposure {connected_ms:.3f} ms."
+                if connected_ms > 0.0
+                else "Enter the board's sensor-connected time for this capture."
+            )
         elif mode == "infer_from_total_sample_rate":
             text = "Infers leak exposure as 1 / total sample rate."
         else:
@@ -911,7 +917,11 @@ class AnalysisPanelMixin:
             "quiet_duration_s": float(self.analysis_pzt_quiet_duration_spin.value()),
             "noise_sigma_multiplier": float(self.analysis_pzt_noise_k_spin.value()),
             "mux_timing_mode": self._analysis_pzt_mux_timing_mode(),
-            "mux_connected_time_s": float(self.analysis_pzt_mux_connected_ms_spin.value()) / 1000.0,
+            "mux_connected_time_s": (
+                float(self.analysis_pzt_mux_connected_ms_spin.value()) / 1000.0
+                if self.analysis_pzt_mux_connected_ms_spin.value() > 0.0
+                else None
+            ),
             "mux_connected_time_source": str(self.analysis_pzt_mux_timing_status.text()),
             "off_mux_leak_enabled": bool(self.analysis_pzt_off_mux_leak_check.isChecked()),
             "off_mux_rleak_ohm": (

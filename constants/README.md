@@ -10,6 +10,14 @@ import from here freely without circular-dependency risk.
 
 ## Files
 
+### acquisition.py
+
+Host capture resource limits and processing policies: queue byte/item budgets,
+queue wait timeout, pending-baseline memory limit, initial timing window, gap
+detection thresholds, plot-envelope minimum size and force-result publication
+interval. Also names the fixed unsigned 32-bit device timestamp representation.
+These values do not define board sampling or MUX timing.
+
 ### __init__.py
 
 Package docstring only; no exports.
@@ -24,7 +32,7 @@ clear-on-exit flag, capture arm/stop/drain delays, archive writer flush/queue/jo
   `STOP_CAPTURE_ACK_RETRIES`, `STOP_CAPTURE_DRAIN_SEC`, `STOP_CAPTURE_FINAL_DRAIN_SEC`,
   `CLEAR_CAPTURE_DRAIN_SEC`, `ARCHIVE_WRITER_QUEUE_TIMEOUT_SEC`,
   `ARCHIVE_WRITER_GIL_YIELD_SEC`,
-  `ARCHIVE_WRITER_JOIN_TIMEOUT_SEC`.
+  `ARCHIVE_WRITER_JOIN_TIMEOUT_SEC`, `CAPTURE_TIMING_ROW_ESTIMATED_BYTES`.
 
 ### defaults_555.py
 

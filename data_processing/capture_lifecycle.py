@@ -21,7 +21,8 @@ from constants.force import FORCE_CALIBRATION_SAMPLES
 from constants.pzt_rs import PZT_RS_RS_UNITS_LABEL
 from data_processing.archive_writer import ArchiveWriterThread
 from data_processing.force_state import get_force_runtime_state
-from data_processing.adc_mux_timing import adc_mux_timing_log, calculate_adc_mux_timing_for_acquisition
+from pzt_force_engine.boards.pcb17.v1.timing import adc_mux_timing_log
+from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 
 
 class CaptureLifecycleMixin:
