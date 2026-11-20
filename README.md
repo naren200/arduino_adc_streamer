@@ -93,6 +93,7 @@ dependency installation includes the editable engine package and Numba.
   requested SCLK and configurable settling; see [ADC124 configuration](docs/guides/configuration/ARRAY_CONFIGURATION_GUIDE.md#testboard_adc124-external-mux-arrays)
 - `~/.adc_streamer/sensors/sensor_configurations.json`: user-edited sensor library persisted by the GUI
 - `~/.adc_streamer/spectrum/`: last-used spectrum settings
+- `~/.adc_streamer/shear/boards/`: per-board Pressure Map settings; see [board settings](pzt-force-engine/README.md#board-settings)
 
 ### Tests And Docs
 

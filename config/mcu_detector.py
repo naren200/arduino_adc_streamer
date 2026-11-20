@@ -84,6 +84,8 @@ class MCUDetectorMixin:
             self._array_pzt_pzr1_defaults_applied = False
             if hasattr(self, 'config') and hasattr(self, 'refresh_adc_mux_timing'):
                 self.refresh_adc_mux_timing()
+            if self.current_mcu and hasattr(self, 'load_board_shear_settings'):
+                self.load_board_shear_settings(self.current_mcu)
     
     def detect_mcu(self):
         """Detect MCU type by sending 'mcu' and waiting on routed ADC text lines."""

@@ -1,6 +1,8 @@
 """Explicit identities and versions; unknown boards never become PCB1.7."""
 
 from dataclasses import dataclass
+from importlib.resources import files
+
 from .boards.base import BackendError
 
 
@@ -64,3 +66,14 @@ def resolve_backend(board_id, version):
         raise BackendError(
             f"unsupported PZT board/backend: {board_id}/{version}"
         ) from None
+
+
+def board_settings_directory(board_id, version):
+    """Return the packaged settings directory for a registered backend."""
+    backend = resolve_backend(board_id, version)
+    return (
+        files("pzt_force_engine.boards")
+        .joinpath(backend.board_id)
+        .joinpath(backend.version)
+        .joinpath("settings")
+    )
