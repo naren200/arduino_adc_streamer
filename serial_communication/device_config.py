@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from diagnostics import diagnostic
 
 import serial.tools.list_ports
 
@@ -20,6 +21,7 @@ def load_device_config() -> dict:
         with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
+        diagnostic(None, 'warning', f'Could not load device discovery configuration: {_CONFIG_PATH}; using defaults')
         return {"auto_connect": True, "adc_devices": [], "force_devices": []}
 
 
@@ -41,6 +43,7 @@ def find_device_port(
             want_vid = int(dev["vid"], 16)
             want_pid = int(dev["pid"], 16)
         except (ValueError, TypeError, KeyError):
+            diagnostic(None, 'warning', 'Ignoring invalid VID/PID in device discovery configuration')
             continue
         want_sn = dev.get("serial_number")
         for p in ports:

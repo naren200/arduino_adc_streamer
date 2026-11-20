@@ -22,6 +22,7 @@ import threading
 import time
 import csv
 from collections import deque
+from diagnostics import diagnostic
 
 
 class ArchiveWriterThread(threading.Thread):
@@ -86,6 +87,7 @@ class ArchiveWriterThread(threading.Thread):
                 self._closed_event.set()
 
     def _record_failure(self, phase: str, exc: Exception) -> None:
+        diagnostic(self, 'error', f'{phase} failed path={self._archive_path}: {exc}')
         self._stop_event.set()
         self._transition_state(self.STATE_FAILED, error=f"{phase}: {exc}")
 

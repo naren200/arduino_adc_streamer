@@ -49,6 +49,32 @@ dependency installation includes the editable engine package and Numba.
 
 4. Connect the MCU, configure channels or sensors, and start capture from the GUI.
 
+## Diagnostic logs
+
+The Status panel shows basic state and operation outcomes. Warnings, errors,
+tracebacks, connection attempts, and runtime diagnostics are saved automatically
+under `~/.adc_streamer/logs/`. Use **Open Logs Folder** in the Status panel to
+find the active file. Each app instance has its own timestamped log set.
+
+Files rotate at 5 MiB with three backups. Startup keeps the newest ten completed
+sets and preserves running instances. If the normal directory is unwritable,
+the app tries the system temporary directory and displays its location. If file
+logging fails, a concise status message reports it; stderr is the final fallback.
+
+For detailed serial and configuration tracing, launch from PowerShell with:
+
+```powershell
+$env:ADC_STREAMER_LOG_LEVEL = 'DEBUG'
+uv run adc_gui.py
+```
+
+The default is `INFO`. Remove the variable or set it to `INFO` for normal use.
+When reporting a problem, include the active `.log` and its numbered backups,
+the approximate time and steps that triggered it, and any referenced files from
+`~/.adc_streamer/stall_dumps/`. Logs may contain local paths and device identifiers;
+review them before sharing. They remain local until you share them. Hard kills,
+native crashes, and power loss may prevent final queued records from being saved.
+
 ## Repository Layout
 
 ### Application

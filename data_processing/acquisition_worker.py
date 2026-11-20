@@ -1,4 +1,5 @@
 """Widget-free timed-sweep ingestion; one ordered consumer per generation."""
+from diagnostics import diagnostic
 from copy import deepcopy
 import json
 import threading
@@ -120,6 +121,7 @@ class AcquisitionWorker(threading.Thread, PztGhostRemovalMixin, PztBlipFilterMix
             self.finish_pending()
             self._publish_force_result(force=True)
         except Exception as exc:
+            diagnostic(self, 'error', 'acquisition_worker.run: caught exception')
             self.error = str(exc)
 
     def request_baselines(self, baselines, noise):

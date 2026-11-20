@@ -4,6 +4,7 @@ Configuration Management Mixin
 Handles all configuration event handlers and Arduino configuration workflow.
 """
 
+from diagnostics import diagnostic
 import math
 import numpy as np
 from PyQt6.QtCore import Qt
@@ -1278,15 +1279,15 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             from config.boards.settings import context_for
             maximum = context_for(self).mode.parameters['sweeps_per_block'].definition['maximum']
             if getattr(self, 'device_mode', 'adc') == '555' and current_buffer_size > maximum:
-                self.log_status(f"555 mode buffer limited from {current_buffer_size} to {normalized_buffer_size}")
+                diagnostic(self, 'info', f"555 mode buffer limited from {current_buffer_size} to {normalized_buffer_size}")
             elif normalized_buffer_size == DEFAULT_CONFIG_BUFFER_SIZE and current_buffer_size <= 0:
-                self.log_status(f"Invalid buffer size, using default value: {normalized_buffer_size}")
+                diagnostic(self, 'info', f"Invalid buffer size, using default value: {normalized_buffer_size}")
             else:
-                self.log_status(f"Buffer size limited to {normalized_buffer_size} sweeps (Arduino buffer capacity)")
+                diagnostic(self, 'info', f"Buffer size limited to {normalized_buffer_size} sweeps (Arduino buffer capacity)")
             self.buffer_spin.setValue(normalized_buffer_size)
 
         for message in result.messages:
-            self.log_status(message)
+            diagnostic(self, 'info', message)
 
     def _apply_555_parameter(self, command_name: str, value: str):
         result = self.adc_configuration_service.apply_555_parameter(
@@ -1298,7 +1299,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             target_array_mode=self.get_selected_array_operation_mode() if self.is_array_pzt_pzr_mode() else None,
         )
         for message in result.messages:
-            self.log_status(message)
+            diagnostic(self, 'info', message)
         if result.success:
             self.config_is_valid = False
             self.update_start_button_state()
@@ -1349,12 +1350,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                     
                     samples_per_sweep = channel_count * repeat_count
                     max_samples = validated_value * samples_per_sweep
-                    self.log_status(
-                        f"Buffer size limited to {validated_value} sweeps "
-                        f"({max_samples} samples) - Arduino buffer capacity is {MAX_SAMPLES_BUFFER} samples"
-                    )
+                    diagnostic(self, 'warning', f"Buffer size limited to {validated_value} sweeps "
+                        f"({max_samples} samples) - Arduino buffer capacity is {MAX_SAMPLES_BUFFER} samples")
         except Exception as e:
-            self.log_status(f"Buffer validation error: {e}")
+            diagnostic(self, 'error', f"Buffer validation error: {e}")
 
     def on_yaxis_range_changed(self, text: str):
         """Handle Y-axis range change."""
@@ -1389,14 +1388,14 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             try:
                 self.sync_active_sensor_config_from_editor(log_message=True, require_valid=True)
             except ValueError as exc:
-                self.log_status(f"ERROR: Sensor configuration is invalid: {exc}")
+                diagnostic(self, 'error', f"ERROR: Sensor configuration is invalid: {exc}", status='Configuration failed. See log for details.')
                 return
         
         # Validate input
         try:
             desired_channels, effective_channels_text, source, selected_sensors = self.get_effective_channels_selection(require_non_empty=True)
         except ValueError as exc:
-            self.log_status(f"ERROR: {exc}")
+            diagnostic(self, 'error', f"ERROR: {exc}", status='Configuration failed. See log for details.')
             return
 
         self.config['channels'] = desired_channels
@@ -1406,28 +1405,24 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
         if source == 'array' and (
             self.is_multi_array_mode() or not self.channels_input.text().strip()
         ):
-            self.log_status(f"Using Array sensor selection -> channels: {effective_channels_text}")
+            diagnostic(self, 'debug', f"Using Array sensor selection -> channels: {effective_channels_text}")
         if source == 'array' and self.is_array_pzt_rs_mode():
             routing_summary = self.get_pzt_rs_sensor_routing_summary()
             if routing_summary:
-                self.log_status(f"PZT_RS routing -> {routing_summary}")
-            self.log_status(
-                "PZT_RS timing -> "
+                diagnostic(self, 'debug', f"PZT_RS routing -> {routing_summary}")
+            diagnostic(self, 'debug', "PZT_RS timing -> "
                 f"pair_timeout_ms={self.get_estimated_555_pair_timeout_ms()}, "
                 f"channel_timeout_ms={self.get_estimated_pzt_rs_channel_timeout_ms()}, "
                 f"rb={float(self.config.get('rb_ohms', 0.0)):.0f}Î©, "
                 f"rk={float(self.config.get('rk_ohms', 0.0)):.0f}Î©, "
                 f"cf={float(self.config.get('cf_farads', 0.0)):.12g}F, "
-                f"rxmax={float(self.config.get('rxmax_ohms', 0.0)):.0f}Î©"
-            )
+                f"rxmax={float(self.config.get('rxmax_ohms', 0.0)):.0f}Î©")
         if self.is_multi_array_mode():
             ordered_routes = format_array_routes(self.get_array_adc_routes(), self.get_active_sensor_configuration())
-            self.log_status(
-                "TestBoard routing -> "
+            diagnostic(self, 'debug', "TestBoard routing -> "
                 f"arrays={self.get_array_selection()}, "
                 f"scanorder={self.get_array_scan_order()}, "
-                f"routes=[{ordered_routes}]"
-            )
+                f"routes=[{ordered_routes}]")
         
         self.log_status("Configuring Arduino...")
         self._apply_configure_button_state(build_configuring_state())
@@ -1442,7 +1437,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             request = self._build_adc_configuration_request()
         except ValueError as exc:
             self.config_check_timer.stop()
-            self.log_status(f"ERROR: {exc}")
+            diagnostic(self, 'error', f"ERROR: {exc}", status='Configuration failed. See log for details.')
             self._apply_configure_button_state(build_configuration_failed_state())
             return
 
@@ -1460,7 +1455,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
 
         self.config_check_timer.stop()
         if outcome.error_message:
-            self.log_status(outcome.error_message)
+            diagnostic(self, 'error', outcome.error_message)
         if outcome.result is not None:
             self._apply_configuration_result(outcome.result)
 
@@ -1472,8 +1467,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
     def on_configuration_success(self):
         """Handle successful configuration."""
         self.config_is_valid = True
-        self.log_status("âœ“ Configuration verified - Ready to start")
-        self.log_status("Configuration complete - all parameters confirmed")
+        self.log_status('Configuration applied. Ready to start.')
         self.update_start_button_state()
         self._apply_configure_button_state(build_configuration_success_state())
     
@@ -1481,7 +1475,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
         """Handle failed configuration."""
         self.config_is_valid = False
         self.update_start_button_state()
-        self.log_status("ERROR: Configuration failed after retries")
+        diagnostic(self, 'error', "ERROR: Configuration failed after retries", status='Configuration failed. See log for details.')
         self._apply_configure_button_state(build_configuration_failed_state())
     
     def verify_configuration(self) -> bool:
@@ -1493,7 +1487,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             resolved_device_mode=str(getattr(self, 'device_mode', 'adc')),
         )
         for message in result.messages:
-            self.log_status(message)
+            diagnostic(self, 'info' if result.success else 'warning', message)
         return result.success
     
     def update_start_button_state(self):

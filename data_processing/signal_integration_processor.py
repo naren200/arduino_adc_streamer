@@ -17,6 +17,8 @@ Dependencies:
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import time
 import math
 from collections import deque
@@ -208,8 +210,7 @@ class SignalIntegrationProcessorMixin:
             message = f"Signal integration unavailable: {exc}"
             if message != self._signal_integration_last_error:
                 self._signal_integration_last_error = message
-                if hasattr(self, "log_status"):
-                    self.log_status(message)
+                diagnostic(self, 'warning', message)
 
     def get_signal_integration_display_snapshot(
         self,

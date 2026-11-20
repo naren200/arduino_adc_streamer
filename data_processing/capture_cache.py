@@ -6,6 +6,8 @@ Owns clear-data behavior and cache file cleanup/teardown.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
@@ -82,7 +84,7 @@ class CaptureCacheMixin:
                     path_obj.unlink()
                     removed_files += 1
             except Exception as e:
-                self.log_status(f"WARNING: Failed to remove cache file {cache_path}: {e}")
+                diagnostic(self, 'error', f"WARNING: Failed to remove cache file {cache_path}: {e}")
 
         if cache_dir_path:
             try:
@@ -90,7 +92,7 @@ class CaptureCacheMixin:
                 if cache_dir.exists() and cache_dir.is_dir() and not any(cache_dir.iterdir()):
                     cache_dir.rmdir()
             except Exception as e:
-                self.log_status(f"WARNING: Failed to remove cache directory {cache_dir_path}: {e}")
+                diagnostic(self, 'error', f"WARNING: Failed to remove cache directory {cache_dir_path}: {e}")
 
         if removed_files > 0:
             self.log_status(f"Cache cleaned: removed {removed_files} file(s)")
@@ -114,7 +116,7 @@ class CaptureCacheMixin:
             snapshot = writer.get_status_snapshot()
             if snapshot.get("state") == "failed":
                 error_text = snapshot.get("last_error") or "unknown archive writer failure"
-                self.log_status(f"WARNING: Archive writer failed before cache cleanup: {error_text}")
+                diagnostic(self, 'error', f"WARNING: Archive writer failed before cache cleanup: {error_text}")
                 self.log_status(f"Incomplete archive retained: {archive_path}")
                 return
 
@@ -129,12 +131,12 @@ class CaptureCacheMixin:
                     final_snapshot = writer.stop()
                     if final_snapshot.get("state") == "failed":
                         error_text = final_snapshot.get("last_error") or "unknown archive writer failure"
-                        self.log_status(f"WARNING: Archive writer failed during close: {error_text}")
+                        diagnostic(self, 'error', f"WARNING: Archive writer failed during close: {error_text}")
                 else:
                     snapshot = writer.stop_nowait()
                     if snapshot.get("state") == "failed":
                         error_text = snapshot.get("last_error") or "unknown archive writer failure"
-                        self.log_status(f"WARNING: Archive writer failed before background close: {error_text}")
+                        diagnostic(self, 'error', f"WARNING: Archive writer failed before background close: {error_text}")
         finally:
             self._archive_writer = None
 

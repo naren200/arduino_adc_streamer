@@ -1,4 +1,6 @@
 """Persist board/mode preferences using the application's shared JSON helpers."""
+
+from diagnostics import diagnostic
 from pathlib import Path
 from config.boards.settings import BoardPreferences, context_for
 from file_operations.settings_persistence import load_settings_payload, save_settings_payload
@@ -18,7 +20,7 @@ def load_board_preferences(owner):
         owner.board_preferences = BoardPreferences()
     except (ValueError, TypeError):
         owner.board_preferences = BoardPreferences()
-        owner.log_status('Ignoring invalid saved board preferences')
+        diagnostic(owner, 'warning', 'Ignoring invalid saved board preferences')
 
 
 def save_board_preferences(owner):
@@ -29,4 +31,4 @@ def save_board_preferences(owner):
         preferences.save(context_for(owner), owner.config)
         save_settings_payload(preferences_path(), {'version': 1, 'boards': preferences.data})
     except (OSError, ValueError) as exc:
-        owner.log_status(f'Could not save board preferences: {exc}')
+        diagnostic(owner, 'warning', f'Could not save board preferences: {exc}')

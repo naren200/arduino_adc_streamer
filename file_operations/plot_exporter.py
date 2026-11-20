@@ -4,6 +4,8 @@ Plot Export Mixin
 Handles plot image export operations.
 """
 
+
+from diagnostics import diagnostic
 from datetime import datetime
 from pathlib import Path
 
@@ -45,5 +47,5 @@ class PlotExporterMixin:
             )
 
         except Exception as e:
-            self.log_status(f"ERROR: Failed to save plot image - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to save plot image - {e}", status='Plot save failed. See log for details.')
             QMessageBox.critical(self, "Save Error", f"Failed to save plot image:\n{e}")

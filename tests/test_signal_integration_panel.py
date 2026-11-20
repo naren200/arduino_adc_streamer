@@ -216,23 +216,24 @@ class SignalIntegrationPanelTests(unittest.TestCase):
             ))["shear_settings"]["processing"]["noise_threshold"], 0.2)
 
     def test_missing_or_invalid_board_default(self):
-        harness = SignalIntegrationPanelHarness()
-        self._stub_shear_setting_refresh(harness)
-        harness.signal_integration_window_spin = DummySpinBox(1)
-        harness._shear_code_defaults = {"signal_integration": {"integration_window_samples": 1}}
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            harness._last_shear_settings_path = root / "last.json"
-            harness._last_shear_settings_path.write_text(json.dumps({
-                "shear_settings": {"signal_integration": {"integration_window_samples": 17}}
-            }), encoding="utf-8")
-            with patch("pzt_force_engine.registry.board_settings_directory", return_value=root):
-                harness.load_board_shear_settings("TestBoard_7953")
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = SignalIntegrationPanelHarness()
+            self._stub_shear_setting_refresh(harness)
+            harness.signal_integration_window_spin = DummySpinBox(1)
+            harness._shear_code_defaults = {"signal_integration": {"integration_window_samples": 1}}
+            with tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                harness._last_shear_settings_path = root / "last.json"
+                harness._last_shear_settings_path.write_text(json.dumps({
+                    "shear_settings": {"signal_integration": {"integration_window_samples": 17}}
+                }), encoding="utf-8")
+                with patch("pzt_force_engine.registry.board_settings_directory", return_value=root):
+                    harness.load_board_shear_settings("TestBoard_7953")
+                    self.assertEqual(harness.signal_integration_window_spin.value(), 17)
+                    (root / "default.json").write_text("{", encoding="utf-8")
+                    harness.load_board_shear_settings("TestBoard_7953")
                 self.assertEqual(harness.signal_integration_window_spin.value(), 17)
-                (root / "default.json").write_text("{", encoding="utf-8")
-                harness.load_board_shear_settings("TestBoard_7953")
-            self.assertEqual(harness.signal_integration_window_spin.value(), 17)
-            self.assertTrue(any("could not load board shear defaults" in msg for msg in harness.log_messages))
+                self.assertTrue(any("could not load board shear defaults" in msg for msg in diagnostic_logs.output))
 
     def test_board_settings_and_load_default_button(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -315,29 +316,30 @@ class SignalIntegrationPanelTests(unittest.TestCase):
                         restarted_tab.close()
 
     def test_invalid_default_button_does_not_replace_saved_settings(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            settings_dir = root / "resources" / "pcb17" / "v1" / "settings"
-            settings_dir.mkdir(parents=True)
-            harness = BoardSettingsHarness()
-            harness.current_mcu = None
-            with patch("pathlib.Path.home", return_value=root), \
-                 patch("pzt_force_engine.registry.files", return_value=root / "resources"), \
-                 patch.object(harness, "_rebuild_pressure_force_engine"):
-                tab = harness.create_signal_integration_tab()
-                try:
-                    harness.current_mcu = "PCB1.7_SPI"
-                    harness.load_board_shear_settings(harness.current_mcu)
-                    harness.signal_integration_window_spin.setValue(19)
-                    saved_path = harness._get_last_shear_settings_path()
-                    saved_before = saved_path.read_text(encoding="utf-8")
-                    (settings_dir / "default.json").write_text("{", encoding="utf-8")
-                    harness.shear_load_default_btn.click()
-                    self.assertEqual(harness.signal_integration_window_spin.value(), 19)
-                    self.assertEqual(saved_path.read_text(encoding="utf-8"), saved_before)
-                    self.assertTrue(any("failed to load default" in msg for msg in harness.log_messages))
-                finally:
-                    tab.close()
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                settings_dir = root / "resources" / "pcb17" / "v1" / "settings"
+                settings_dir.mkdir(parents=True)
+                harness = BoardSettingsHarness()
+                harness.current_mcu = None
+                with patch("pathlib.Path.home", return_value=root), \
+                     patch("pzt_force_engine.registry.files", return_value=root / "resources"), \
+                     patch.object(harness, "_rebuild_pressure_force_engine"):
+                    tab = harness.create_signal_integration_tab()
+                    try:
+                        harness.current_mcu = "PCB1.7_SPI"
+                        harness.load_board_shear_settings(harness.current_mcu)
+                        harness.signal_integration_window_spin.setValue(19)
+                        saved_path = harness._get_last_shear_settings_path()
+                        saved_before = saved_path.read_text(encoding="utf-8")
+                        (settings_dir / "default.json").write_text("{", encoding="utf-8")
+                        harness.shear_load_default_btn.click()
+                        self.assertEqual(harness.signal_integration_window_spin.value(), 19)
+                        self.assertEqual(saved_path.read_text(encoding="utf-8"), saved_before)
+                        self.assertTrue(any("failed to load default" in msg for msg in diagnostic_logs.output))
+                    finally:
+                        tab.close()
 
     def test_board_default_switch_rebuilds_real_force_engine(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -958,35 +960,36 @@ class SignalIntegrationPanelTests(unittest.TestCase):
         self.assertIsNone(getattr(harness, "_latest_pressure_map_result", None))
 
     def test_pressure_map_generation_error_retains_the_last_rendered_frame(self):
-        harness = SignalIntegrationPanelHarness()
-        harness.pressure_map_widget = PressureMapWidget()
-        self.addCleanup(harness.pressure_map_widget.close)
-        harness.pressure_map_widget.configure_boundary_visibility(show_outer_boundary=True)
-        harness.shear_detector = ShearDetector()
-        harness.normal_force_calculator = NormalForceCalculator()
-        harness.pressure_map_generator = PressureMapGenerator()
-        harness._latest_shear_result = harness.shear_detector.detect(
-            {"C": 2.0, "R": 1.0, "T": 0.0, "L": 0.0, "B": 0.0}
-        )
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = SignalIntegrationPanelHarness()
+            harness.pressure_map_widget = PressureMapWidget()
+            self.addCleanup(harness.pressure_map_widget.close)
+            harness.pressure_map_widget.configure_boundary_visibility(show_outer_boundary=True)
+            harness.shear_detector = ShearDetector()
+            harness.normal_force_calculator = NormalForceCalculator()
+            harness.pressure_map_generator = PressureMapGenerator()
+            harness._latest_shear_result = harness.shear_detector.detect(
+                {"C": 2.0, "R": 1.0, "T": 0.0, "L": 0.0, "B": 0.0}
+            )
 
-        harness._update_pressure_map_from_latest()
-        previous_pressure = harness._latest_pressure_map_result
-        previous_normal = harness._latest_normal_force_result
-        self.assertIsNotNone(previous_pressure)
-        self.assertTrue(harness.pressure_map_widget.outer_boundary_item.isVisible())
+            harness._update_pressure_map_from_latest()
+            previous_pressure = harness._latest_pressure_map_result
+            previous_normal = harness._latest_normal_force_result
+            self.assertIsNotNone(previous_pressure)
+            self.assertTrue(harness.pressure_map_widget.outer_boundary_item.isVisible())
 
-        class FailingPressureMapGenerator:
-            def generate(self, _normalized):
-                raise ValueError("transient profile failure")
+            class FailingPressureMapGenerator:
+                def generate(self, _normalized):
+                    raise ValueError("transient profile failure")
 
-        harness.pressure_map_generator = FailingPressureMapGenerator()
-        harness._update_pressure_map_from_latest()
+            harness.pressure_map_generator = FailingPressureMapGenerator()
+            harness._update_pressure_map_from_latest()
 
-        self.assertIs(harness._latest_pressure_map_result, previous_pressure)
-        self.assertIs(harness._latest_normal_force_result, previous_normal)
-        self.assertIs(harness.pressure_map_widget.last_pressure_result, previous_pressure)
-        self.assertTrue(harness.pressure_map_widget.outer_boundary_item.isVisible())
-        self.assertIn("showing the previous valid frame", harness.log_messages[-1])
+            self.assertIs(harness._latest_pressure_map_result, previous_pressure)
+            self.assertIs(harness._latest_normal_force_result, previous_normal)
+            self.assertIs(harness.pressure_map_widget.last_pressure_result, previous_pressure)
+            self.assertTrue(harness.pressure_map_widget.outer_boundary_item.isVisible())
+            self.assertIn("showing the previous valid frame", diagnostic_logs.output[-1])
 
     def test_single_package_refresh_reuses_the_generated_package_display(self):
         harness = SignalIntegrationPanelHarness()

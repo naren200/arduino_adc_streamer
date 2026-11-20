@@ -4,6 +4,8 @@ Serial Data Parser Mixin
 Handles parsing of ASCII serial messages from Arduino.
 """
 
+from diagnostics import diagnostic, device_text
+
 
 class SerialParserMixin:
     """Mixin for parsing ASCII serial data."""
@@ -14,15 +16,16 @@ class SerialParserMixin:
             return
 
         if line.startswith('#'):
-            # Log all status messages
-            self.log_status(line)
+            # A session already observed this text before routing its waiters.
+            if getattr(self, 'adc_session', None) is None:
+                device_text(self, line)
             # Parse status lines when not in configuration mode
             if 'STATUS' in line or ':' in line or '=' in line or (line.startswith('#   ') and ',' in line):
                 self.parse_status_line(line)
         else:
             # Only log if it's printable ASCII (not binary data that got through)
             if line.strip() and line.isprintable():
-                self.log_status(f"Unexpected ASCII: {line}")
+                diagnostic(self, 'warning', f"Unexpected ASCII: {line}")
     
     def parse_status_line(self, line: str):
         """Parse a single line from Arduino status output."""
@@ -66,4 +69,4 @@ class SerialParserMixin:
             # Malformed firmware status output: ignore this line rather than
             # letting it break the reader. Anything else is a real defect and
             # is deliberately allowed to propagate.
-            pass
+            diagnostic(self, 'warning', f'Malformed firmware status ignored: {line[:2048]}')

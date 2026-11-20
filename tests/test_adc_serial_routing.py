@@ -91,19 +91,21 @@ class AdcSerialRoutingTests(unittest.TestCase):
         self.assertEqual(harness.adc_session._adc_line_waiters, [])
 
     def test_detect_mcu_uses_routed_adc_lines(self):
-        harness = DummyAdcRouting()
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = DummyAdcRouting()
 
-        def on_write(payload: bytes):
-            if payload.decode("utf-8") == f"mcu{COMMAND_TERMINATOR}":
-                harness._handle_adc_text_line("# Teensy4.1")
+            def on_write(payload: bytes):
+                if payload.decode("utf-8") == f"mcu{COMMAND_TERMINATOR}":
+                    harness._handle_adc_text_line("# Teensy4.1")
 
-        harness.adc_session.serial_port = FakeSerialPort(on_write=on_write)
-        harness.serial_port = harness.adc_session.serial_port
-        harness.detect_mcu()
+            harness.adc_session.serial_port = FakeSerialPort(on_write=on_write)
+            harness.serial_port = harness.adc_session.serial_port
+            harness.detect_mcu()
 
-        self.assertEqual(harness.current_mcu, "Teensy4.1")
-        self.assertEqual(harness.mcu_label.text, "MCU: Teensy4.1")
-        self.assertIn("Detected MCU: Teensy4.1", harness.logged)
+            self.assertEqual(harness.current_mcu, "Teensy4.1")
+            self.assertEqual(harness.mcu_label.text, "MCU: Teensy4.1")
+            self.assertTrue(any("Detected MCU: Teensy4.1" in msg for msg in diagnostic_logs.output))
+            self.assertNotIn("Detected MCU: Teensy4.1", harness.logged)
 
     def test_command_reports_transport_error_after_retries(self):
         harness = DummyAdcRouting()

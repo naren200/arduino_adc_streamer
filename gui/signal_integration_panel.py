@@ -18,6 +18,7 @@ Dependencies:
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import math
 import json
 import time
@@ -1407,16 +1408,14 @@ class PressureMapPanelMixin:
             self.force_display_status_label.setText(
                 "⚠ Force settings rejected — reverted to last working configuration"
             )
-        if hasattr(self, "log_status"):
-            self.log_status(f"ERROR: PZT Force settings rejected - {reason}")
+        diagnostic(self, 'error', f"ERROR: PZT Force settings rejected - {reason}")
         QMessageBox.warning(self, "Invalid PZT Force Settings", message)
 
     def _on_force_worker_error(self, message: str) -> None:
         """The force-integration worker halted itself rather than die silently."""
         if hasattr(self, "force_display_status_label"):
             self.force_display_status_label.setText(f"⚠ {message}")
-        if hasattr(self, "log_status"):
-            self.log_status(f"ERROR: {message}")
+        diagnostic(self, 'error', f"ERROR: {message}")
         QMessageBox.critical(self, "Force Display Stopped", message)
 
     def on_pzt_force_settings_changed(self, _value: object | None = None) -> None:
@@ -1430,8 +1429,7 @@ class PressureMapPanelMixin:
             self._rebuild_pressure_force_engine()
             self.save_last_shear_settings()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR updating PZT Force settings: {exc}")
+            diagnostic(self, 'error', f"ERROR updating PZT Force settings: {exc}")
 
     def on_force_display_settings_changed(self, _value: object | None = None) -> None:
         """Refresh Newton colour presentation without resetting physical state."""
@@ -1445,8 +1443,7 @@ class PressureMapPanelMixin:
             self._apply_force_arrow_settings()
             self.save_last_shear_settings()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR updating Force Display scale: {exc}")
+            diagnostic(self, 'error', f"ERROR updating Force Display scale: {exc}")
 
     def _apply_force_arrow_settings(self) -> None:
         """Give every Force widget its own newton-domain arrow gain/threshold.
@@ -1781,10 +1778,10 @@ class PressureMapPanelMixin:
             self._force_drop_window_start = now
 
     def _force_maybe_print_drop_warning(self, now: float) -> None:
-        """Print a stdout warning every 300 s when drops are high."""
+        """Record a bounded warning when force-display drops are high."""
         if now - self._force_last_print_time >= 300.0:
             if self._force_drops_per_sec > 1.0:
-                print(
+                diagnostic(self, 'warning',
                     f"WARNING: Force worker dropping {self._force_drops_per_sec:.1f} sweeps/sec; "
                     "consider reducing force refresh rate or display load."
                 )
@@ -2005,8 +2002,7 @@ class PressureMapPanelMixin:
             masks = store.load()
         except Exception as exc:
             masks = []
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not load pressure-map masks: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load pressure-map masks: {exc}")
         lookup = {}
         for mask in masks:
             lookup.setdefault(mask.name, mask)
@@ -2160,8 +2156,7 @@ class PressureMapPanelMixin:
             self._reload_pressure_map_mask_selector(imported_name)
             self.on_pressure_mask_settings_changed()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR: failed to import pressure-map mask - {exc}")
+            diagnostic(self, 'error', f"ERROR: failed to import pressure-map mask - {exc}")
             QMessageBox.critical(
                 self,
                 "Import Pressure Map Mask",
@@ -2826,8 +2821,7 @@ class PressureMapPanelMixin:
         try:
             self.save_shear_settings_to_path(self._get_last_shear_settings_path(), log_message=False)
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not save shear settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not save shear settings: {exc}")
 
     def load_last_shear_settings(self) -> bool:
         """Load the last-used shear settings file when it exists.
@@ -2848,8 +2842,7 @@ class PressureMapPanelMixin:
         try:
             return self.load_shear_settings_from_path(path, log_message=True)
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not load shear settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load shear settings: {exc}")
             return False
 
     def load_board_shear_settings(self, board_id: str) -> None:
@@ -2866,7 +2859,7 @@ class PressureMapPanelMixin:
         try:
             self._load_default_shear_settings()
         except (OSError, ValueError, TypeError) as exc:
-            self.log_status(f"Warning: could not load board shear defaults for {board_id}: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load board shear defaults for {board_id}: {exc}")
             self._apply_shear_settings_without_autosave(self._shear_code_defaults)
         self.load_last_shear_settings()
 
@@ -2897,7 +2890,7 @@ class PressureMapPanelMixin:
         try:
             self._load_default_shear_settings()
         except (OSError, ValueError, TypeError) as exc:
-            self.log_status(f"ERROR: failed to load default shear settings - {exc}")
+            diagnostic(self, 'error', f"ERROR: failed to load default shear settings - {exc}")
             return
         self.save_last_shear_settings()
 
@@ -2926,8 +2919,7 @@ class PressureMapPanelMixin:
         try:
             self.save_shear_settings_to_path(file_path, log_message=True)
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR: failed to save shear settings - {exc}")
+            diagnostic(self, 'error', f"ERROR: failed to save shear settings - {exc}")
 
     def on_load_shear_settings_clicked(self) -> None:
         """Prompt for a custom JSON file and apply its shear settings.
@@ -2956,8 +2948,7 @@ class PressureMapPanelMixin:
             if applied:
                 self.save_last_shear_settings()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR: failed to load shear settings - {exc}")
+            diagnostic(self, 'error', f"ERROR: failed to load shear settings - {exc}")
 
     def _apply_shear_settings(self, settings: dict) -> bool:
         if not settings:
@@ -3627,8 +3618,7 @@ class PressureMapPanelMixin:
             self._update_pressure_map_from_latest()
             self.save_last_shear_settings()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR updating Pressure Map settings: {exc}")
+            diagnostic(self, 'error', f"ERROR updating Pressure Map settings: {exc}")
 
     def _pressure_map_display_widgets(self) -> list[PressureMapWidget]:
         return [
@@ -3832,8 +3822,7 @@ class PressureMapPanelMixin:
                 self.signal_integration_status_label.setText("")
 
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR updating Signal Integration integrated preview: {exc}")
+            diagnostic(self, 'error', f"ERROR updating Signal Integration integrated preview: {exc}")
         finally:
             self._signal_integration_updating_plot = False
 
@@ -4291,10 +4280,8 @@ class PressureMapPanelMixin:
         previous_message = getattr(self, "_pressure_map_last_error_message", None)
         previous_time = float(getattr(self, "_pressure_map_last_error_time", float("-inf")))
         if message != previous_message or now - previous_time >= 5.0:
-            self.log_status(
-                f"ERROR updating Pressure Map visualization: {message}; "
-                "showing the previous valid frame"
-            )
+            diagnostic(self, 'error', f"ERROR updating Pressure Map visualization: {message}; "
+                "showing the previous valid frame")
             self._pressure_map_last_error_message = message
             self._pressure_map_last_error_time = now
 
@@ -4636,8 +4623,7 @@ class PressureMapPanelMixin:
         if message == self._signal_integration_filter_warning:
             return
         self._signal_integration_filter_warning = message
-        if hasattr(self, "log_status"):
-            self.log_status(message)
+        diagnostic(self, 'warning', message)
 
     def _get_or_create_signal_integration_curve(self, curve_key: Hashable, name: str, pen):
         curve = self.signal_integration_curves.get(curve_key)
@@ -4734,8 +4720,7 @@ class PressureMapPanelMixin:
 
             return True
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"ERROR: Failed to render Signal Integration repeats - {exc}")
+            diagnostic(self, 'error', f"ERROR: Failed to render Signal Integration repeats - {exc}")
             return False
 
     def _plot_signal_integration_single_or_average_series(
@@ -4765,8 +4750,7 @@ class PressureMapPanelMixin:
                 )
                 curve_key = ("signal_integration_avg", spec["key"], 0)
             except Exception as exc:
-                if hasattr(self, "log_status"):
-                    self.log_status(f"ERROR: Failed to average Signal Integration data - {exc}")
+                diagnostic(self, 'error', f"ERROR: Failed to average Signal Integration data - {exc}")
                 return False
         else:
             name = spec["label"]

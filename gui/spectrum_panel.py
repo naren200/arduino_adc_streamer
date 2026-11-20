@@ -4,6 +4,7 @@ Spectrum Panel GUI Component
 Provides UI components for real-time frequency-domain visualization.
 """
 
+from diagnostics import diagnostic
 import csv
 from datetime import datetime
 from pathlib import Path
@@ -158,7 +159,7 @@ class SpectrumPanelMixin:
         try:
             self.save_spectrum_settings_to_path(self._get_last_spectrum_settings_path(), log_message=False)
         except Exception as e:
-            self.log_status(f"Warning: could not save spectrum settings: {e}")
+            diagnostic(self, 'warning', f"Warning: could not save spectrum settings: {e}")
 
     def load_last_spectrum_settings(self):
         try:
@@ -167,7 +168,7 @@ class SpectrumPanelMixin:
                 return
             self.load_spectrum_settings_from_path(path, log_message=True)
         except Exception as e:
-            self.log_status(f"Warning: could not load spectrum settings: {e}")
+            diagnostic(self, 'warning', f"Warning: could not load spectrum settings: {e}")
 
     def _connect_spectrum_settings_autosave(self):
         controls = [
@@ -818,7 +819,7 @@ class SpectrumPanelMixin:
         if not settings.get('enabled') and has_active_filter_selection:
             settings['enabled'] = True
             self.filter_master_check.setChecked(True)
-            self.log_status('Filtering ON was enabled automatically because an active main filter or notch is selected')
+            diagnostic(self, 'debug', 'Filtering ON was enabled automatically because an active main filter or notch is selected')
         reprocess_existing = not bool(getattr(self, 'is_capturing', False))
         success, error = self.apply_filter_settings(settings, reprocess_existing=reprocess_existing)
         if success:
@@ -828,12 +829,12 @@ class SpectrumPanelMixin:
             if hasattr(self, 'reset_spectrum_averaging'):
                 self.reset_spectrum_averaging()
             if settings.get('enabled') and not reprocess_existing:
-                self.log_status('Filtering will apply to incoming live data without reprocessing the full capture buffer')
+                diagnostic(self, 'debug', 'Filtering will apply to incoming live data without reprocessing the full capture buffer')
             self.log_status(f'Filtering applied ({state})')
             self.trigger_plot_update()
             self.update_spectrum()
         else:
-            self.log_status(f'Filter apply failed: {error}')
+            diagnostic(self, 'error', f'Filter apply failed: {error}')
             QMessageBox.warning(self, 'Filter Error', error)
 
     def on_turn_off_filter_clicked(self):
@@ -851,7 +852,7 @@ class SpectrumPanelMixin:
             self.trigger_plot_update()
             self.update_spectrum()
         else:
-            self.log_status(f'Filter turn-off failed: {error}')
+            diagnostic(self, 'error', f'Filter turn-off failed: {error}')
             QMessageBox.warning(self, 'Filter Error', error)
 
     def on_reset_filter_defaults_clicked(self):
@@ -908,7 +909,7 @@ class SpectrumPanelMixin:
         self.spectrum_status_label.setVisible(True)
         if getattr(self, '_last_spectrum_status_message', None) != message:
             self._last_spectrum_status_message = message
-            self.log_status(f"Spectrum: {message}")
+            diagnostic(self, 'warning', f"Spectrum: {message}")
 
     def hide_spectrum_status(self):
         self.spectrum_status_label.setVisible(False)
@@ -1251,7 +1252,7 @@ class SpectrumPanelMixin:
             self.log_status(f"Spectrum CSV exported: {csv_path}")
             QMessageBox.information(self, 'Export Successful', f'Spectrum CSV saved:\n{csv_path}')
         except Exception as e:
-            self.log_status(f"ERROR: failed to export spectrum CSV - {e}")
+            diagnostic(self, 'error', f"ERROR: failed to export spectrum CSV - {e}")
             QMessageBox.critical(self, 'Export Error', f'Failed to export spectrum CSV:\n{e}')
 
     def save_spectrum_image(self):
@@ -1273,5 +1274,5 @@ class SpectrumPanelMixin:
             self.log_status(f"Spectrum image saved: {image_path}")
             QMessageBox.information(self, 'Save Successful', f'Spectrum image saved:\n{image_path}')
         except Exception as e:
-            self.log_status(f"ERROR: failed to save spectrum PNG - {e}")
+            diagnostic(self, 'error', f"ERROR: failed to save spectrum PNG - {e}")
             QMessageBox.critical(self, 'Save Error', f'Failed to save spectrum image:\n{e}')

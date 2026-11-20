@@ -4,6 +4,7 @@ ADC Serial Communication Mixin
 Handles ADC serial port connection and communication.
 """
 
+from diagnostics import diagnostic
 import serial
 import serial.tools.list_ports
 from PyQt6.QtWidgets import QMessageBox
@@ -114,7 +115,7 @@ class ADCSerialMixin:
             return
 
         sn = dev.get("serial_number") or "any S/N"
-        self.log_status(f"[Auto-connect ADC] Found {dev['name']} on {port} (S/N: {sn}) — connecting…")
+        diagnostic(self, 'debug', f"Auto-connect discovered {dev['name']} on {port} (S/N: {sn})")
 
         # Pre-select the port in the combo so the UI stays coherent
         for i in range(self.port_combo.count()):
@@ -125,13 +126,13 @@ class ADCSerialMixin:
         self._start_adc_connect(
             port,
             on_connected=lambda _outcome: self.log_status(f"[Auto-connect ADC] Connected to {dev['name']} on {port}"),
-            on_failed=lambda message: self.log_status(f"[Auto-connect ADC] Failed on {port}: {message}"),
+            on_failed=lambda message: diagnostic(self, 'error', f"[Auto-connect ADC] Failed on {port}: {message}", status='Connection failed. See log for details.'),
         )
 
     def connect_serial(self):
         """Connect to the selected serial port."""
         if self.port_combo.currentText() == "No ports found":
-            self.log_status("ERROR: No serial ports available")
+            diagnostic(self, 'error', "No serial ports available", status='No serial ports available.')
             return
 
         port_text = self.port_combo.currentText()
@@ -144,7 +145,7 @@ class ADCSerialMixin:
         )
 
     def _on_manual_adc_connect_failed(self, message: str):
-        self.log_status(f"ERROR: Failed to connect - {message}")
+        diagnostic(self, 'error', f"ERROR: Failed to connect - {message}", status='Connection failed. See log for details.')
         QMessageBox.critical(self, "Connection Error", f"Failed to connect:\n{message}")
 
     def _start_adc_connect(self, port_name: str, *, on_connected, on_failed):
@@ -154,11 +155,13 @@ class ADCSerialMixin:
 
         self._adc_connect_on_connected = on_connected
         self._adc_connect_on_failed = on_failed
-        self._adc_connect_controller.start(
+        started = self._adc_connect_controller.start(
             self.adc_session,
             port_name,
             mcu_detection_timeout=MCU_DETECTION_TIMEOUT_SEC,
         )
+        if started:
+            self.log_status(f'Connecting to ADC on {port_name}')
 
     def _on_adc_connect_success(self, outcome):
         self._sync_adc_transport_state()
@@ -190,13 +193,13 @@ class ADCSerialMixin:
 
     def _handle_serial_reader_error(self, message: str):
         """Handle serial-thread errors and transition to a clean disconnected state."""
-        self.log_status(message)
+        diagnostic(self, 'error', message)
 
         if str(message).startswith('Acquisition pipeline error:'):
             from data_processing.stall_watchdog import dump_all_threads
             path = dump_all_threads(message)
             if path is not None:
-                self.log_status(f'Thread stacks at pipeline error written to {path}')
+                diagnostic(self, 'error', f'Thread stacks at pipeline error written to {path}')
             if self.is_capturing:
                 self._capture_incomplete_reason = str(message)
             if str(message).startswith('Acquisition pipeline error: raw reader:'):
@@ -238,7 +241,7 @@ class ADCSerialMixin:
 
             outcome = self.adc_connection_workflow.disconnect(getattr(self, "adc_session", None))
             for warning in outcome.warnings:
-                self.log_status(f"WARNING: {warning}")
+                diagnostic(self, 'warning', f"WARNING: {warning}")
             self._sync_adc_transport_state()
             self._clear_adc_line_waiters()
             
@@ -266,7 +269,7 @@ class ADCSerialMixin:
             self.adc_session.send_command(command)
             self._sync_adc_transport_state()
         except Exception as e:
-            self.log_status(f"ERROR: Failed to send command - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to send command - {e}")
 
     def drain_serial_input(self, duration: float = 0.3):
         """Drop pending ADC bytes without competing with the reader thread."""
@@ -275,7 +278,7 @@ class ADCSerialMixin:
                 return
             self.adc_session.drain_input(duration)
         except Exception as e:
-            self.log_status(f"WARNING: Failed to drain serial input: {e}")
+            diagnostic(self, 'error', f"WARNING: Failed to drain serial input: {e}")
 
     def send_command_and_wait_ack(self, command: str, expected_value: str = None, 
                                    timeout: float = CONFIG_COMMAND_TIMEOUT, 

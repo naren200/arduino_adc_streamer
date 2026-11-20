@@ -207,15 +207,16 @@ class FilterPolicyTests(unittest.TestCase):
         self.assertIn("Filtering is available only for ADC mode data", harness.log_messages[-1])
 
     def test_apply_filter_auto_enables_master_when_notch_selected(self):
-        harness = SpectrumFilterApplyHarness()
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = SpectrumFilterApplyHarness()
 
-        harness.on_apply_filter_clicked()
+            harness.on_apply_filter_clicked()
 
-        self.assertTrue(harness.filter_master_check.isChecked())
-        self.assertTrue(harness.filter_disable_btn.enabled)
-        self.assertTrue(harness.applied_calls)
-        self.assertTrue(harness.applied_calls[-1][0]["enabled"])
-        self.assertTrue(any("enabled automatically" in message for message in harness.log_messages))
+            self.assertTrue(harness.filter_master_check.isChecked())
+            self.assertTrue(harness.filter_disable_btn.enabled)
+            self.assertTrue(harness.applied_calls)
+            self.assertTrue(harness.applied_calls[-1][0]["enabled"])
+            self.assertTrue(any("enabled automatically" in message for message in diagnostic_logs.output))
 
     def test_turn_off_filter_button_disables_filter_but_preserves_settings(self):
         harness = SpectrumFilterApplyHarness()

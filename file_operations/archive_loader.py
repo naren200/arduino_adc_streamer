@@ -4,6 +4,8 @@ Archive Loader Mixin
 Handles loading and viewing archived data.
 """
 
+
+from diagnostics import diagnostic
 import csv
 import json
 from pathlib import Path
@@ -92,16 +94,16 @@ class ArchiveLoaderMixin:
             if writer.is_alive():
                 state = snapshot.get("state", "unknown")
                 if state == "failed":
-                    self.log_status("WARNING: Archive writer failed before full-view load; archive may be incomplete")
+                    diagnostic(self, 'error', "WARNING: Archive writer failed before full-view load; archive may be incomplete")
                 else:
                     self.log_status("Waiting for archive save to finish before loading full view...")
 
             final_snapshot = writer.stop(timeout=None)
             if final_snapshot.get("state") == "failed":
                 error_text = final_snapshot.get("last_error") or "unknown archive writer failure"
-                self.log_status(f"WARNING: Archive writer failed before full-view load: {error_text}")
+                diagnostic(self, 'error', f"WARNING: Archive writer failed before full-view load: {error_text}")
         except Exception as e:
-            self.log_status(f"WARNING: Failed to finalize archive writer cleanly: {e}")
+            diagnostic(self, 'error', f"WARNING: Failed to finalize archive writer cleanly: {e}")
         finally:
             self._archive_writer = None
     
@@ -182,10 +184,8 @@ class ArchiveLoaderMixin:
                             continue
 
             if invalid_archive_lines or unknown_archive_entries:
-                self.log_status(
-                    "WARNING: Archive load skipped "
-                    f"{invalid_archive_lines} invalid line(s) and {unknown_archive_entries} unsupported entries"
-                )
+                diagnostic(self, 'warning', "WARNING: Archive load skipped "
+                    f"{invalid_archive_lines} invalid line(s) and {unknown_archive_entries} unsupported entries")
             
             # Prefer per-sweep timestamps embedded in archive (if present for all sweeps)
             if len(archive_timestamps) == len(sweeps) and all(ts is not None for ts in archive_timestamps):
@@ -229,12 +229,10 @@ class ArchiveLoaderMixin:
                             if len(timestamps) >= len(sweeps):
                                 break
                     if invalid_timing_rows:
-                        self.log_status(
-                            f"WARNING: Archive timing load skipped {invalid_timing_rows} invalid CSV row(s)"
-                        )
+                        diagnostic(self, 'warning', f"WARNING: Archive timing load skipped {invalid_timing_rows} invalid CSV row(s)")
                 except Exception:
                     # Fall back to legacy behavior if parsing fails
-                    self.log_status("WARNING: Failed to parse archive timing sidecar; using timestamp fallback")
+                    diagnostic(self, 'error', "WARNING: Failed to parse archive timing sidecar; using timestamp fallback")
             
             # Fallback: if no timing data or insufficient timestamps, use uniform spacing
             if len(timestamps) < len(sweeps):
@@ -266,7 +264,7 @@ class ArchiveLoaderMixin:
             return sweeps_array.tolist(), timestamps
             
         except Exception as e:
-            self.log_status(f"ERROR: Failed to load archive: {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to load archive: {e}")
             return None, None
     
     def full_graph_view(self):
@@ -289,7 +287,7 @@ class ArchiveLoaderMixin:
                 self._finalize_archive_if_active()
                 sweeps, timestamps = self.load_archive_data()
                 if not sweeps or not timestamps:
-                    self.log_status("WARNING: Full archive unavailable; falling back to buffered data only")
+                    diagnostic(self, 'warning', "WARNING: Full archive unavailable; falling back to buffered data only")
                 else:
                     self.raw_data = np.asarray(sweeps, dtype=np.float32)
                     self.sweep_timestamps = np.asarray(timestamps, dtype=np.float64)

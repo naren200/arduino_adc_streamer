@@ -6,6 +6,8 @@ ADC filter state and app-facing integration helpers.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import numpy as np
 
 from constants.filtering_defaults import FILTER_DEFAULT_ENABLED
@@ -533,7 +535,7 @@ class FilterProcessorMixin:
                             for notch in settings.get('notches', [])
                             if notch.get('enabled', False)
                         ) or "none"
-                        self.log_status(
+                        diagnostic(self, 'debug',
                             f"ADC filtering armed: total Fs={float(total_fs_hz):.2f} Hz | "
                             f"per-channel Fs: {channel_rates} | notches: {notch_desc}"
                         )
@@ -758,8 +760,7 @@ class FilterProcessorMixin:
     def on_adc_filter_worker_error(self, message: str):
         self.filtering_enabled = False
         self.filter_last_error = str(message)
-        if hasattr(self, 'log_status'):
-            self.log_status(f"WARNING: live ADC filtering disabled due to worker error: {message}")
+        diagnostic(self, 'error', f"WARNING: live ADC filtering disabled due to worker error: {message}")
 
     def shutdown_filter_worker(self):
         worker = getattr(self, 'adc_filter_worker', None)

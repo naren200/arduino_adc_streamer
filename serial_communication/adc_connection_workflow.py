@@ -6,6 +6,7 @@ Coordinates ADC session connect/disconnect steps without touching GUI widgets.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 from dataclasses import dataclass, field
 
 
@@ -35,6 +36,7 @@ class ADCConnectionWorkflow:
             try:
                 session.disconnect()
             except Exception:
+                diagnostic(self, 'warning', 'adc_connection_workflow.connect: caught exception')
                 pass
             raise
         return ADCConnectOutcome(port_name=port_name, mcu_name=mcu_name)

@@ -6,6 +6,8 @@ Owns ADC buffer snapshotting, baseline capture, and ADC curve rendering.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import numpy as np
 from config.boards.capture import adc_resolution_bits
 import pyqtgraph as pg
@@ -335,7 +337,7 @@ class ADCPlottingMixin:
                     np.asarray(self.sweep_timestamps, dtype=np.float64),
                 )
             except Exception as e:
-                self.log_status(f"Error converting archive data: {e}")
+                diagnostic(self, 'error', f"Error converting archive data: {e}")
                 return None
 
         if active_data_buffer is None or self.sweep_timestamps_buffer is None:
@@ -618,7 +620,7 @@ class ADCPlottingMixin:
 
             return True
         except Exception as e:
-            self.log_status(f"ERROR: Failed to reshape repeat data - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to reshape repeat data - {e}")
             return False
 
     def _plot_single_or_average_series(self, spec, color, channel_data, channel_times, repeat_count, desired_curve_keys):
@@ -637,7 +639,7 @@ class ADCPlottingMixin:
                 pen = pg.mkPen(color=color, width=3, style=Qt.PenStyle.DashLine)
                 curve_key = ("avg", spec['key'], 0)
             except Exception as e:
-                self.log_status(f"ERROR: Failed to average repeat data - {e}")
+                diagnostic(self, 'error', f"ERROR: Failed to average repeat data - {e}")
                 return False
         else:
             name = spec['label']
@@ -881,6 +883,6 @@ class ADCPlottingMixin:
             )
 
         except Exception as e:
-            self.log_status(f"ERROR updating plot: {e}")
+            diagnostic(self, 'error', f"ERROR updating plot: {e}")
         finally:
             self.is_updating_plot = False

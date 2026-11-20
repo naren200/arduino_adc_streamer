@@ -4,6 +4,8 @@ Data Export Mixin
 Handles CSV and JSON data export with metadata.
 """
 
+
+from diagnostics import diagnostic
 import csv
 import json
 from datetime import datetime
@@ -228,11 +230,9 @@ class DataExporterMixin:
                 if length < max_length
             ]
             if shorter_sources:
-                self.log_status(
-                    "Export source selection: using "
+                diagnostic(self, 'debug', "Export source selection: using "
                     f"{export_source} with {max_length} sweeps; ignoring shorter source(s): "
-                    + ", ".join(shorter_sources)
-                )
+                    + ", ".join(shorter_sources))
 
         return source_sweeps, source_timestamps, export_source
 
@@ -535,10 +535,8 @@ class DataExporterMixin:
             if archive_path is not None and archive_has_sweeps:
                 export_source = 'archive'
                 if archive_total_sweeps is not None and archive_total_sweeps < captured_sweeps:
-                    self.log_status(
-                        "WARNING: Archive contains fewer sweeps than capture counter "
-                        f"({archive_total_sweeps} of {captured_sweeps}); exporting archived sweeps only"
-                    )
+                    diagnostic(self, 'warning', "WARNING: Archive contains fewer sweeps than capture counter "
+                        f"({archive_total_sweeps} of {captured_sweeps}); exporting archived sweeps only")
             else:
                 export_source = memory_export_source
 
@@ -587,7 +585,7 @@ class DataExporterMixin:
                 save_min = min_sweep
                 save_max = max_sweep
                 sweep_range_text = f"{save_min} to {save_max - 1}"
-                self.log_status(f"Saving sweep range: {sweep_range_text} (global indices)")
+                diagnostic(self, 'debug', f"Saving sweep range: {sweep_range_text} (global indices)")
 
             # Prepare file paths
             directory = Path(self.dir_input.text())
@@ -925,7 +923,7 @@ class DataExporterMixin:
             )
 
         except Exception as e:
-            self.log_status(f"ERROR: Failed to save data - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to save data - {e}", status='Data save failed. See log for details.')
             hide_notice()
             QMessageBox.critical(self, "Save Error", f"Failed to save data:\n{e}")
         finally:

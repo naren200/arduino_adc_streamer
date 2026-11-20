@@ -8,6 +8,7 @@ and renders them on stacked, X-linked plots.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import csv
 import json
 from datetime import datetime
@@ -128,8 +129,7 @@ class AnalysisPanelMixin:
         try:
             save_settings_payload(self._get_last_analysis_settings_path(), self._serialize_analysis_settings())
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not save Analysis settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not save Analysis settings: {exc}")
 
     def load_last_analysis_settings(self):
         try:
@@ -168,8 +168,7 @@ class AnalysisPanelMixin:
                     self.analysis_state["visible_force_labels"] = visible_force
                 self._apply_analysis_settings_to_widgets()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not load Analysis settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load Analysis settings: {exc}")
 
     def create_analysis_tab(self) -> QWidget:
         tab = QWidget()
@@ -836,8 +835,7 @@ class AnalysisPanelMixin:
             self.save_last_analysis_settings()
         except Exception as exc:
             self._set_analysis_status_text(f"Analysis load failed: {exc}")
-            if hasattr(self, "log_status"):
-                self.log_status(f"Analysis load failed: {exc}")
+            diagnostic(self, 'error', f"Analysis load failed: {exc}", status='Analysis load failed. See log for details.')
             QMessageBox.warning(self, "Analysis Load Failed", str(exc))
 
     def _rebuild_analysis_channel_checks(self):
@@ -972,6 +970,7 @@ class AnalysisPanelMixin:
             self.save_last_analysis_settings()
             self._set_analysis_status_text(f"PZT baseline calculated for {len(estimates)} channels.")
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "PZT Baseline Failed", str(exc))
             self._set_analysis_status_text(f"PZT baseline failed: {exc}")
 
@@ -1056,8 +1055,7 @@ class AnalysisPanelMixin:
             return
         self._analysis_load_state = AnalysisLoadState.ERROR
         self._set_analysis_status_text(f"Analysis prepare failed: {message}")
-        if hasattr(self, "log_status"):
-            self.log_status(f"Analysis prepare failed: {message}")
+        diagnostic(self, 'error', f"Analysis prepare failed: {message}")
 
     def _apply_analysis_curve_pen(self, group, key, curve, color):
         """Reassign the curve pen only when its colour actually changed."""
@@ -1434,6 +1432,7 @@ class AnalysisPanelMixin:
                 self.log_status(f"Analysis CSV exported: {path}")
                 self.log_status(f"Analysis metadata exported: {metadata_path}")
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "Analysis Export Failed", str(exc))
             self._set_analysis_status_text(f"Analysis export failed: {exc}")
 
@@ -1484,6 +1483,7 @@ class AnalysisPanelMixin:
                     self.log_status(f"Analysis plot image saved to {path}")
             QMessageBox.information(self, "Analysis Images", message + "\n" + "\n".join(str(path) for path in saved_paths))
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "Analysis Image Export Failed", str(exc))
             self._set_analysis_status_text(f"Analysis image export failed: {exc}")
 

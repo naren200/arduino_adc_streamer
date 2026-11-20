@@ -6,6 +6,7 @@ Owns the force serial-port transport and reader-thread wiring.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import time
 
 import serial
@@ -28,6 +29,8 @@ class ForceSessionController:
         self.serial_thread = None
 
     def connect(self, port_name: str):
+        self._diagnostic_port = port_name
+        self._diagnostic_role = 'force'
         """Open the force serial port and start the reader thread."""
         port = serial.Serial(
             port=port_name,
@@ -50,11 +53,13 @@ class ForceSessionController:
                     thread.stop()
                     thread.wait(FORCE_THREAD_STOP_TIMEOUT_MS)
             except Exception:
+                diagnostic(self, 'warning', 'force_session.connect: caught exception')
                 pass
             try:
                 if port.is_open:
                     port.close()
             except Exception:
+                diagnostic(self, 'warning', 'force_session.connect: caught exception')
                 pass
             raise
 
@@ -73,6 +78,7 @@ class ForceSessionController:
                 if not thread.wait(thread_wait_ms):
                     warnings.append("Force serial thread shutdown timed out; continuing disconnect")
             except Exception as exc:
+                diagnostic(self, 'warning', 'force_session.disconnect: caught exception')
                 warnings.append(f"Force serial thread did not stop cleanly: {exc}")
             self.serial_thread = None
 
@@ -80,6 +86,7 @@ class ForceSessionController:
             try:
                 self.serial_port.close()
             except Exception as exc:
+                diagnostic(self, 'warning', 'force_session.disconnect: caught exception')
                 warnings.append(f"Failed to close force serial port cleanly: {exc}")
 
         self.serial_port = None
