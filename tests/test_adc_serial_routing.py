@@ -105,6 +105,32 @@ class AdcSerialRoutingTests(unittest.TestCase):
         self.assertEqual(harness.mcu_label.text, "MCU: Teensy4.1")
         self.assertIn("Detected MCU: Teensy4.1", harness.logged)
 
+    def test_command_reports_transport_error_after_retries(self):
+        harness = DummyAdcRouting()
+
+        def fail_write(_payload):
+            raise OSError("device write failed")
+
+        harness.adc_session.serial_port = FakeSerialPort(on_write=fail_write)
+        harness.serial_port = harness.adc_session.serial_port
+        with mock.patch.object(adc_session_module.time, "sleep", lambda *_: None):
+            with self.assertRaisesRegex(RuntimeError, "mode PZT.*device write failed"):
+                harness.send_command_and_wait_ack("mode PZT", timeout=0.01, max_retries=2)
+        self.assertEqual(harness.adc_session._adc_line_waiters, [])
+
+    def test_testboard_mode_accepts_firmware_echo_with_bare_ack_policy(self):
+        harness = DummyAdcRouting()
+        harness.adc_session.serial_port = FakeSerialPort(
+            on_write=lambda payload: harness._handle_adc_text_line("#OK PZT")
+        )
+        harness.serial_port = harness.adc_session.serial_port
+        success, value = harness.send_command_and_wait_ack(
+            "mode PZT", expected_value=None, timeout=0.05, max_retries=1
+        )
+        self.assertTrue(success)
+        self.assertEqual(value, "PZT")
+        self.assertEqual(harness.serial_port.writes, [f"mode PZT{COMMAND_TERMINATOR}".encode()])
+
 
 class FailingSerialPort:
     """Serial port that fails once the reset step is reached."""

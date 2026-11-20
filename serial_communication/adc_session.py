@@ -235,9 +235,9 @@ class ADCSessionController:
                         continue
                     return False, received_value
                 return success, received_value
-            except Exception:
+            except OSError as exc:
                 if attempt >= max_retries - 1:
-                    return False, None
+                    raise RuntimeError(f"Serial command {command!r} failed: {exc}") from exc
 
         return False, None
 

@@ -105,6 +105,33 @@ def test_configuration_aborts_on_first_failed_command():
     assert not result.success
     assert commands == ['mode PZT','ref 2.5']
 
+def test_configuration_reports_rejected_acknowledgement():
+    service = ADCConfigurationService(lambda command, expected: (False, "PZT"))
+    result = service.send_config_with_verification(request())
+    assert not result.success
+    assert any("mode PZT" in message and "#NOT_OK PZT" in message
+               for message in result.messages)
+
+def test_pressure_map_defaults_do_not_change_board_configuration(gui, tmp_path):
+    from config.boards.settings import parameter_values
+    from config.profile_configuration import command_plan
+
+    commands = command_plan(gui._build_adc_configuration_request())
+    before = copy.deepcopy(parameter_values(gui.config))
+    (tmp_path / "default.json").write_text(json.dumps({
+        "shear_settings": {"signal_integration": {"integration_window_samples": 22}}
+    }), encoding="utf-8")
+    with patch("pzt_force_engine.registry.board_settings_directory", return_value=tmp_path):
+        gui.load_board_shear_settings("TestBoard_7953")
+        assert gui.signal_integration_window_spin.value() == 22
+        gui.signal_integration_window_spin.setValue(31)
+        gui.load_board_shear_settings("TestBoard_7953")
+        assert gui.signal_integration_window_spin.value() == 31
+        gui.shear_load_default_btn.click()
+        assert gui.signal_integration_window_spin.value() == 22
+    assert parameter_values(gui.config) == before
+    assert command_plan(gui._build_adc_configuration_request()) == commands
+
 
 def test_status_routes_and_reference_are_decoded_without_colon_confusion():
     status=ArduinoStatus()
