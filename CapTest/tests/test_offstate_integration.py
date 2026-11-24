@@ -204,7 +204,9 @@ def test_capture_assembler_reports_the_off_time_of_every_visit_across_chunks():
     samples = assembler.result().samples
     toff = samples[(2, 0)]["toff"]
     assert np.isnan(toff[0])
-    np.testing.assert_allclose(toff[1:], np.array([1000 - 20, 2500 - 1020, 4000 - 2520]) * 1e-6, rtol=1e-6)
+    delta = cap.protocol.mux_select_delay_s(config.first_clock_delay_ns, config.spi_clock_hz)  # MUX reclose
+    np.testing.assert_allclose(toff[1:], np.array([1000 - 20, 2500 - 1020, 4000 - 2520]) * 1e-6 + delta, rtol=1e-6)
+    np.testing.assert_allclose(samples[(2, 0)]["tc"], 20e-6 - delta, rtol=1e-6)
     np.testing.assert_allclose(samples[(2, 1)]["toff"][1:], toff[1:], rtol=1e-6)
     live, _ = assembler.live_samples()
     np.testing.assert_allclose(live[(2, 0)]["toff"][1:], toff[1:], rtol=1e-6)

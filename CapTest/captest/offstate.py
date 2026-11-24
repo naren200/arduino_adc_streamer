@@ -269,7 +269,8 @@ def condition_from_burst(off: protocol.OffStateBurst, vref: float, *, order: int
     the frames around them; the span between the phases (which can wrap the counter many
     times) comes from the firmware's 64-bit ``gap_cycles``. Every timing convention is the
     capalt one of ``capfit.analyze_alternate``: the sensor commanded in frame j is connected
-    during frame j+1 and released during frame j+S+1, whose CS fall samples it just before."""
+    delta after the CS fall of frame j+1 (the MUX closes at the 2nd falling SCLK edge,
+    ``protocol.mux_select_delay_s``) and released at the CS fall of frame j+S+1, which samples it."""
     b = off.burst
     S, V, L = off.sensor_run, off.vmid_run, off.cycle
     lsb = vref / 4096.0
@@ -327,14 +328,15 @@ def condition_from_burst(off: protocol.OffStateBurst, vref: float, *, order: int
         flags.append(TIMING_INCONSISTENT)
     toff_cycles = (gap + _wrap32(stamps[P + 1] - stamps[P])
                    - _wrap32(stamps[P - 1] - stamps[release_frame]))
-    cond.toff_s = toff_cycles / float(b.cpu_hz)
+    delta = protocol.mux_select_delay_s(b.first_clock_delay_ns, b.spi_clock_hz)
+    cond.toff_s = toff_cycles / float(b.cpu_hz) + delta
     if cond.toff_s < off.wait_requested_us * 1e-6 * 0.999:
         flags.append(WAIT_SHORT)
 
     # First probe cycle.
     u_idx = P + 2 + S - 1
     cond.v_probe_v = float(volts[u_idx])
-    cond.tc_s = _wrap32(stamps[P + S + 1] - stamps[P + 1]) / float(b.cpu_hz)
+    cond.tc_s = _wrap32(stamps[P + S + 1] - stamps[P + 1]) / float(b.cpu_hz) - delta
     codes = (words & 0x0FFF).astype(np.int64)
     if codes[u_idx] <= CLIP_CODES or codes[u_idx] >= 4095 - CLIP_CODES or \
             codes[2 + last_start + S - 1] >= 4095 - CLIP_CODES:

@@ -27,7 +27,9 @@ FIRST_CHANNELS = {   # (adc, channel): (C_total pF, C_D/C_total) of the recorded
 def adc1_run():
     clock = VirtualClock()
     settings = Settings(method="burst")   # the recorded run used one connection per burst
-    device = SimulatedDevice(SimConfig(seed=7953), clock=clock, r_bias_table=settings.bias)
+    # Pinned to the simulator physics of the recording (MUX held through every CS fall); the gate
+    # checks the processing chain, not the later MUX-open model (mux_opens_at_cs, 2026-11-23).
+    device = SimulatedDevice(SimConfig(seed=7953, mux_opens_at_cs=False), clock=clock, r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock, simulated=True)
     session.run_auto([1])
     return session

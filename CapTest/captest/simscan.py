@@ -236,6 +236,10 @@ class ScanSimulator:
         if self.first_sweep:
             self.t_last = conn.copy()
             self.first_sweep = False
+        # The MUX closes on the sensor at the 2nd falling SCLK edge of the frame after its command
+        # and opens again at the sampling CS fall (mux_opens_at_cs; False: connected from the CS fall).
+        switch = (cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t) if cfg.mux_opens_at_cs else 0.0
+        conn = conn + switch
         off = np.maximum(conn - self.t_last, 0.0)
         if cfg.leak_tau_s < 1e5:
             keep = np.exp(-off / cfg.leak_tau_s)
@@ -260,7 +264,7 @@ class ScanSimulator:
             vmid[0] = (15 << 12) | min(4095, (int(vmid[0]) & 0x0FFF) + int(0.04 / cfg.vref * 4096))
         if f.clip_route in routes and float(rel.mean()) >= f.clip_from_s:
             sensor[routes.index(f.clip_route)] = (f.clip_route[1] << 12) | 4095
-        cycles = np.rint(np.stack([conn, rel], axis=-1) * cfg.cpu_hz).astype(np.int64) + self.cycles0
+        cycles = np.rint(np.stack([conn - switch, rel], axis=-1) * cfg.cpu_hz).astype(np.int64) + self.cycles0
         ts = (cycles & 0xFFFFFFFF).astype(np.uint32)
         self.t_dev = sweep_end
         return ts[:, 0], ts[:, 1], sensor, vmid

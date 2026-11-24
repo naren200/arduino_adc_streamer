@@ -7,7 +7,7 @@
 namespace captest {
 
 static constexpr const char kFirmwareName[] = "TestBoard_7953_CapTest";
-static constexpr const char kFirmwareVersion[] = "1.10.0";
+static constexpr const char kFirmwareVersion[] = "1.12.0";
 static constexpr uint8_t kProtocolVersion = 1;
 
 static constexpr uint8_t kPacketMagic1 = 'C';
@@ -52,6 +52,39 @@ static constexpr uint32_t kMaxScopeGapNs = 1000000UL;
 // 1.10.0: minimum number of Vmid park frames before the pattern (warmup); default as before.
 static constexpr uint16_t kMinWarmupFrames = 4;
 static constexpr uint16_t kMaxWarmupFrames = 2000;
+
+// 1.12.0: capv2 reports the LPSPI CCR and source clock, an independent 64-bit pattern duration
+// and the first release frame's timestamp; capv2timing characterises the software frame start
+// (switch-delay estimate). The disconnected wait is called lag_l (was lag_e; same position).
+// capv2 (firmware 1.11.0): one sensor alternating with Vmid, two independent added waits
+// (lag_m after a frame that connects the sensor, lag_e after a frame that leaves the MUX on
+// Vmid), every frame recorded into RAM and sent afterwards as CRC-checked 'CV' chunks (record
+// layout kV2Layout). Waits above kMaxGapNs run with interrupts enabled and are cancellable;
+// shorter ones run in masked blocks of about kV2BlockUs that end only in a disconnected wait.
+static constexpr uint8_t kV2Layout = 1;
+static constexpr uint8_t kV2Magic1 = 'C';
+static constexpr uint8_t kV2Magic2 = 'V';
+static constexpr uint8_t kV2ChunkHeaderBytes = 16;
+static constexpr uint8_t kV2RunHeaderPayloadBytes = 80;
+static constexpr uint8_t kV2KindRunHeader = 1;
+static constexpr uint8_t kV2KindFrames = 2;
+static constexpr uint16_t kV2FramesPerChunk = 336;  // 16 + 6 * 336 + 2 = 2034 bytes <= one USB frame
+static constexpr uint32_t kV2MaxFrames = 32768;
+static constexpr uint16_t kV2MinParkFrames = 16;
+static constexpr uint16_t kV2MaxParkFrames = 1024;
+static constexpr uint32_t kV2MinPatternFrames = 8;
+static constexpr uint32_t kV2MaxLagNs = 1000000000UL;  // 1 s; one period stays far below 2^31 cycles
+static constexpr uint32_t kV2BlockUs = 5000;
+static constexpr uint64_t kV2MaxRunUs = 600000000ULL;  // nominal run length limit (10 min)
+
+enum V2Flags : uint16_t {
+  V2_FLAG_PERIOD_TOO_SHORT = 1u << 0,
+  V2_FLAG_ACQUISITION_SHORT = 1u << 1,
+  V2_FLAG_INCOMPLETE = 1u << 2,
+  V2_FLAG_TAG_ERRORS = 1u << 3,
+  V2_FLAG_LONG_WAITS = 1u << 4,    // some waits ran with interrupts enabled
+  V2_FLAG_BLOCK_PAUSES = 1u << 5,  // interrupt pauses at masked-block boundaries (Vmid waits only)
+};
 
 // Continuous capture (firmware 1.4.0, capture protocol 1). Chunk layout: see ScanEngine.h.
 static constexpr uint8_t kCaptureProtocol = 1;

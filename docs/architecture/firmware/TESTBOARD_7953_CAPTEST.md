@@ -35,12 +35,13 @@ ASCII, terminated by `*`, answered by `#OK ...` / `#NOT_OK ...` as in production
 
 | Command | Reply |
 | --- | --- |
-| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.10.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000`, then `#OK`. `status*` is an alias. |
+| `capstatus*` | comment line `# capstatus firmware=TestBoard_7953_CapTest version=1.11.0 protocol=1 git=<hash> build=<date_time> boot_id=0x<hex> uptime_ms=<n> cpu_hz=<n> spi_clock_hz=<n> max_samples=2048 min_period_ns=1000 v2_layout=1` (`v2_layout` since 1.11.0), then `#OK`. `status*` is an alias. |
 | `capvmid <adc> [n]*` | `# capvmid adc=<a> n=<n> mean_code=<x> min=<c> max=<c> tag_errors=<e>` then `#OK` (average of `n` (default 16, max 64) channel-15 readings). |
 | `capburst <adc> <channel> <samples\|auto> <park_us> <gap_ns> [<first_clock_delay_ns> [<hold_mode>]]*` | `#OK capburst ...` followed immediately by one binary packet. `hold_mode` 1 (firmware 1.1.0, default 0) sends the ADS7953 "continue" command (`0x0000`, SLAS605C Table 7) on every sample frame after the connecting one, so the channel is not re-commanded; see "Same channel re-commanded every frame" below. An incomplete burst (transfer timeout) is acknowledged `#NOT_OK` but still sends its packet with `FLAG_INCOMPLETE`. `auto` covers 6 tau of a guessed 100 pF behind the ADC's bias resistor, capped at 1024 samples. `first_clock_delay_ns` (default 25) is only reported back for the analysis; the firmware does not apply it. |
 | `capalt <adc> <channel> <frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns> [<gap_long_ns>]]*` | Firmware 1.2.0; `gap_long_ns` 1.3.0. Same park, limits and binary packet as `capburst`, with `FLAG_ALTERNATE` set. After the park the commands repeat `sensor_run` (1-8) commands of the channel, then `vmid_run` (1-8) commands of Vmid (input 15), like production with Vmid between channels (`channelrepeat` 1-3, then 2 Vmid frames). `frames` (8-2048) counts command frames; the last two always release to Vmid. Returned word `j >= 2` is the input commanded in frame `j - 2`, and its tag says which. Tag errors count tags that differ from that pattern. `gap_long_ns` (0 = off, otherwise at least `gap_ns`) is the CS-high gap of the frames during which the sensor is connected (command phases 1..`sensor_run`) in every second cycle, so one burst holds two connected times; the interrupt-masked limit is checked as if every frame used it. The CapTest application uses `capalt` with 1 sensor frame, 1 Vmid frame and an automatic long gap as its default TestBoard_7953 method (`captest/capfit.py` `analyze_alternate`; report step 5). |
 | `capoff <adc> <channel> <prep_frames> <wait_us> <probe_frames> <park_us> <gap_ns> <sensor_run> <vmid_run> [<first_clock_delay_ns>]*` | Firmware 1.5.0. Off-state (`tau_off`) characterization of one channel; see "Off-state measurement (`capoff`)" below. `#NOT_OK` for an argument outside the limits listed there. |
 | `capscope <adc> <mode> <channel> <commands> <park_us> <gap_ns> <settle_us> <tail_frames> [<first_clock_delay_ns> [<warmup_frames>]]*` | Firmware 1.8.0; settling run 1.9.0; warmup and lags up to 1 ms 1.10.0. Scope test of one input (Scope Test tab): a burst in one of three patterns, the same pattern for the settling time, then the settled baseline group. See "Scope test (`capscope`)" below. |
+| `capv2 <adc> <channel> <park_frames> <pattern_frames> <lag_m_ns> <lag_l_ns> [<first_clock_delay_ns>]*`, `capv2caps*`, `capv2timing <adc> [<frames>]*` | Firmware 1.11.0 (`capv2timing`, CCR and batch duration: 1.12.0). One sensor alternating with Vmid with independent connected (`lag_m`) and disconnected (`lag_l`, formerly `lag_e`) waits, every frame recorded; reply in CRC-checked `CV` chunks. See "v2 test (`capv2`)" below. |
 | `capabort*` | parks all four ADCs on Vmid; `#OK`. `stop*` is an alias. |
 | `spiclock <hz>*` | 100 kHz .. 20 MHz (stricter than production's 30 MHz), both buses. |
 | `mcu*`, `help*` | as in production. |
@@ -174,6 +175,53 @@ A cancelled settling run answers `#NOT_OK` with `cancelled=1` and no packet. The
 
 **SPI clock.** The Teensy SPI library sets the LPSPI clock to 240 MHz and uses only the SCK divider, capped at 257, so the clock that runs is 240 MHz / d with d = ceil(240 MHz / requested): never below 933.85 kHz, and other values round down (7 MHz runs at 6.857 MHz). `spi_clock_hz` in the packet and in `capstatus` is the value that was set, not the real clock. The application computes the real clock (`protocol.actual_spi_hz`) and, in the Scope Test, sends ceil(240 MHz / d), so the firmware's nominal period uses it. The 2026-11-17 runs requested at 100 and 500 kHz ran at 933.85 kHz (18.22 us frames).
 
+## v2 test (`capv2`, firmware 1.11.0; timing additions 1.12.0)
+
+`capv2` drives the `v2_test` tab of the CapTest application (plan: [`plan-captest-testboard7953-v2.md`](../../plans/features/plan-captest-testboard7953-v2.md)). It runs one sensor alternating with Vmid, with **two independent added waits**, and records every frame from a pre-switch Vmid group through the settled tail. The legacy `CB` burst packet, its flags and the other commands are unchanged.
+
+**Naming (2026-11-24).** The disconnected interval is `T_l` (leakage), its added wait `Lag_l` / `lag_l_ns` and its CS period `T_CS,l`; they were called `T_e`, `Lag_e`, `T_CS,e` before. `R_l` is unchanged. The command is positional, so 1.11.0 and 1.12.0 accept the same command; 1.11.0 prints `lag_e_ns=` in its info line, 1.12.0 `lag_l_ns=`, and the application reads both. Saved files with the old names load unchanged.
+
+```text
+capv2 <adc> <channel> <park_frames> <pattern_frames> <lag_m_ns> <lag_l_ns> [<first_clock_delay_ns>]*
+capv2caps*
+```
+
+**Sequence.**
+
+1. The pre-switch Vmid group: `park_frames` (16-1024) Vmid frames at base timing, all recorded.
+2. The pattern: `pattern_frames` (even, at least 8) frames. Pattern frame `f` commands the sensor for even `f` and Vmid for odd `f`. Frame `f` returns the input commanded in frame `f - 2`, so pattern frames 0 and 1 return Vmid results (their timestamps are kept), sensor samples are frames 2, 4, ..., and exactly one Vmid sample lies between two sensor samples.
+3. Release to Vmid at base timing (4 frames), then every converter stays parked.
+
+**Lags.** The MUX selects a new channel on the second falling SCLK edge of the frame after the command (SLAS605C sections 8.1 and 8.4.1). The CS-high wait after a frame is therefore chosen from the command of the *previous* frame: after a frame whose previous command selected the sensor (odd `f`) the wait is `guard + lag_m` (sensor connected), otherwise `guard + lag_l` (MUX on Vmid, sensor disconnected). `guard` is the mandatory CS-high wait beyond 16 clocks that satisfies the 1 us period and the 325 ns acquisition with the firmware's integer arithmetic (`v2MandatoryGuardNs`: 200 ns at 20 MHz, 50 ns at 10 MHz, 0 at 5 MHz with a 25 ns first-clock delay). Both lags are added waits, 0 to 1 s each, and never coupled. A legacy total gap translates to `lag = max(0, gap_ns - guard)` (`v2_protocol.legacy_gap_to_lag_ns`).
+
+**MUX timing used by the v2 model.** The MUX is open from every CS fall until the second falling SCLK edge of that frame, then closes on the commanded input (scope 2026-11-18, confirmed by the user 2026-11-23; this also happens when the same channel is re-commanded). The sensor is therefore disconnected from the CS fall that samples it (A) until the second falling edge of the next frame (B + delta_mux), and connected from there until the next sample (C): `T_l = T_CS,l + delta_mux`, `T_m = T_CS,m - delta_mux`, with `delta_mux = CS-to-first-rising + T_SCLK + SCLK high time`. The 2026-11-18 scope runs put the reclose at about 2 SCLK + 0.2 us after the CS fall, somewhat later than this nominal edge.
+
+**Switch-delay estimate (1.12.0, no wiring change).** The CS-to-first-rising delay is configuration specific, not a universal 25 ns. CS is a GPIO store; then the command goes to the LPSPI transmit FIFO, the LPSPI starts the frame and waits its PCS-to-SCK delay `(PCSSCK + 1) / f_lpspi` before the first edge. Teensy's `SPI.beginTransaction` programs `SCKDIV = d - 2` and `PCSSCK = DBT = SCKDIV / 2`, so the PCS-to-SCK delay is about half an SCLK period: 25 ns at 20 MHz, 50 ns at 10 MHz, 100 ns at 5 MHz.
+
+`capv2timing <adc> [<frames 1-64>]` characterises the software part on that ADC's LPSPI at the current SPI setting, with interrupts masked. It measures the cost of one cycle-counter read (two back-to-back reads) and of one FIFO-status poll; then, per frame, the counter before and after the CS store (`cs_to_tdr_*`) and from there until the transmit FIFO is empty (`launch_*`, the frame start); and, for reference, the real `startLpspi16` path up to the frame timestamp (`start_*`). Reply: `# capv2timing layout=1 adc= cpu_hz= spi_clock_hz= lpspi_src_hz= ccr=0x frames= counter_overhead_cycles= poll_cycles= cs_to_tdr_min/med/max= launch_min/med/max= start_min/med/max=`.
+
+The application (`pzt_force_engine.boards.testboard_7953.v2.switch_delay`) computes `t_CS_to_first_rising = (cs_to_tdr_med - overhead) + (launch_med - overhead - poll/2) + (PCSSCK + 1) / f_lpspi` and `delta_mux = t_CS_to_first_rising + (1 + high fraction) * (SCKDIV + 2) / f_lpspi`, with the CCR read back. Its reported uncertainty covers the poll granularity, the spread over the frames and, for an odd divider, the duty cycle. It does **not** cover the GPIO store-to-pin latency, the LPSPI's FIFO-to-PCS-start latency or the ADS7953's own switching time after the second falling edge: these are listed as unverified, and the physical connection time stays an estimate. Without `capv2timing` (firmware 1.11.0) the PCS-to-SCK delay comes from the divider formula and the software launch is assumed (20 +- 40 ns). The `first_clock_delay_ns` argument still feeds the firmware's guard check only.
+
+**Batch duration (1.12.0).** The firmware also reads the cycle counter just before every pattern frame's CS store and sums the differences in 64 bits from pattern frame 0 to the first release frame (`pattern_cycles_hi/lo`; `pattern_intervals` = pattern frames), and reports the first release frame's timestamp (`release_ts`). The application rebuilds the same span from the recorded periods (`l` after even and `m` after odd pattern frames, the last one ending at `release_ts`) and flags `BATCH_TIMING_MISMATCH` beyond 32 cycles or for a wrong interval count; such a record is not fitted. Park, release and transfer time are outside both. Agreement checks the recorded periods, their count and their phase bookkeeping, **not** `delta_mux`: `T_m + T_l = T_CS,m + T_CS,l`, so the switch delay cancels.
+
+**Interrupts and cancellation.** A wait above 100 us (`guard + lag`) runs with interrupts enabled and ends early when a byte arrives (`capabort`); the record is then discarded (`cancelled=1`, `#NOT_OK`, no chunks). The sensor command of the last frame is already queued at that point (one-frame pipeline), so the first release frame connects the sensor for one base frame before the MUX parks on Vmid; no further measurement frame is run. Shorter waits run in interrupt-masked blocks of about 5 ms. A block ends only in a disconnected (Vmid) wait, so the few-microsecond interrupt pause between blocks lengthens a measured `T_CS,l`, never `T_m`; the longest pause is reported.
+
+**Recording and transfer.** All words and timestamps are kept in RAM (32768 frames in OCRAM, 192 KiB) and sent only after the run, so USB transfer never inserts unrecorded time. Every period is measured from the frame timestamps. Each period stays below 2^31 cycles (lag at most 1 s), so the 32-bit timestamps unwrap exactly over runs of any length (limit 600 s nominal).
+
+**Limits** (`#NOT_OK` otherwise): routed channel (not 15), park 16-1024, pattern even and at least 8, park + pattern at most 32768, each lag at most 1 000 000 000 ns, first-clock delay at most 1000 ns, SPI at most 20 MHz, nominal run at most 600 s.
+
+**Reply.** `# capv2 layout=1 run=0x<id> adc= channel= park= pattern= lag_m_ns= lag_l_ns= guard_ns= fcd_ns= spi_clock_hz= frames= chunks= frames_per_chunk= max_pause_cycles= long_waits= ccr=0x lpspi_src_hz= pattern_cycles_hi= pattern_cycles_lo= pattern_intervals= release_ts= [cancelled=1]` (the fields from `ccr` on: 1.12.0), the acknowledgement, then the record in `CV` chunks. A transfer failure is acknowledged `#NOT_OK` but still sends the frames recorded so far with the INCOMPLETE flag. `capv2caps` answers `# capv2caps layout=1 max_frames=32768 frames_per_chunk=336 min_park=16 max_park=1024 max_lag_ns=1000000000 long_wait_ns=100000 block_us=5000 max_run_s=600 lags=independent switch_edge=second_falling spi_mode=0 timing=1 batch=1` (`timing=1 batch=1`: 1.12.0); `capstatus` carries `v2_layout=1`. The application requires this capability and never substitutes a common gap for two requested lags.
+
+### CV record (layout 1, little-endian)
+
+Every chunk: 16-byte header (magic `CV`, layout u8 = 1, kind u8 (1 run header, 2 frames), total bytes u16 including the CRC, sequence u16 (0 for the run header, then 1, 2, ...), run id u32, and a u32 that is the frame count in the run header and the index of the first frame in a frame chunk), the payload, then CRC-16/CCITT-FALSE over everything before it. A frame chunk holds up to 336 frames: their u16 words, then their u32 timestamps (2034 bytes at most, one USB frame).
+
+Run header payload (80 bytes): adc u8, channel u8, flags u16 (bit0 period < 1 us, bit1 acquisition short, bit2 incomplete, bit3 tag errors, bit4 long (interrupt-enabled) waits, bit5 block pauses), cpu_hz u32, spi_clock_hz u32 (value set), first_clock_delay_ns u32, guard_ns u32, lag_m_ns u32, lag_l_ns u32, boot_id u32, park_frames u16, frames_per_chunk u16, pattern_frames u32, frames recorded u32, frame chunks u16, timeout errors u16, tag errors u32, min/max cycles of the periods after disconnected frames (u32, u32), min/max cycles after connected frames (u32, u32), longest block pause in cycles u32, block_us u32, interrupt-enabled waits u32.
+
+The host (`captest/v2_protocol.py`) checks every CRC, the run id, sequence and first-frame continuity and the frame count. The analysis additionally breaks the prediction chain at a tag error, a clipped code, an invalid period or a period far above its class median (unrecorded time), so a spliced or partial record is never fitted across its gap.
+
+**Verification status.** The user flashed 1.11.0 (2026-11-23). 1.12.0 builds from a clean tree (`pio run -e teensy41_captest`, Teensy 4.1, no warnings) and has **not been flashed**. `capv2timing`, the CCR report and the batch duration are simulator-tested only (`captest/simv2.py`). The simulator reproduces the bookkeeping, not the board, so these tests are no evidence about the real MUX switching instant. The hardware timing of `Lag_m` and `Lag_l` (which MUX state spans each wait) still needs a scope check.
+
 ## Continuous capture (capture protocol 1, firmware 1.4.0)
 
 Added for the Force Calibration tab. Older firmware answers `capcaps` with `#NOT_OK`; the burst
@@ -196,9 +244,10 @@ A sweep visits every configured route once, ADC block by ADC block, in the produ
 sequence. Per block of `n` routes the frames are: sensor command, Vmid command (route 0), sensor
 command, Vmid command (route 1), ..., then two flush Vmid commands (`2n + 2` frames), so the
 converter is parked on Vmid when its block ends. Response `j` is the conversion of command `j - 2`.
-For the route commanded in frame `k = 2r`: the mux connects it at CS fall of frame `k + 1`, the Vmid
-command releases it at frame `k + 2` (the sample is returned in that frame), and the Vmid reset
-reading is returned in frame `k + 3`. Interrupts are masked for one ADC block only (tens of
+For the route commanded in frame `k = 2r`: the MUX connects it at the second falling SCLK edge of
+frame `k + 1` (delta after that CS fall; the MUX is open from every CS fall until that edge) and
+releases it at the CS fall of frame `k + 2`, which samples it (the sample is returned in that frame);
+the Vmid reset reading is returned in frame `k + 3`. Interrupts are masked for one ADC block only (tens of
 microseconds), never across a hold.
 
 Chunk (little-endian, at most 2048 bytes: one USB frame of the patched core, written with the
@@ -216,7 +265,13 @@ non-blocking `tryWriteBinaryBlock`):
 Flags: 0 overrun (sweeps dropped before this chunk), 1 final, 2 tag errors seen, 3 reserved,
 4 stopped by `capstop`, 5 transfer error. Time stamps are 32-bit DWT cycle counters (they wrap
 every 7 s at 600 MHz); the host extends them. The connected time of a visit is
-`Tc = ts_rel - ts_conn` and the sampling instant `ts_rel` (the convention of `analyze_alternate`).
+`Tc = ts_rel - ts_conn - delta` and the off time before it `Toff = ts_conn + delta - previous ts_rel`,
+with `delta = first_clock_delay + 1.5 / actual SPI clock` (`protocol.mux_select_delay_s`); the sampling
+instant is `ts_rel`. capalt (`analyze_alternate`) and capoff use the same convention, so the fitted v1
+models apply to capture data. In capalt the MUX also opens for delta at the CS falls inside a sensor
+run; R_bias keeps charging the drain meanwhile and it shares again at reclose, so to first order that
+time still counts as connected. Since 2026-11-24 (before: CS fall to CS fall, delta longer); v1
+calibrations made before that are not interchangeable with newer captures and must be redone.
 
 Nothing is hidden: a full ring drops the new sweep, the sweep number still advances and the next
 chunk reports the dropped total, so the host sees a gap. If no chunk is accepted for 10 s the

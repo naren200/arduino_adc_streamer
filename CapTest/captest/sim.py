@@ -19,6 +19,7 @@ import numpy as np
 from . import protocol
 from .link import VirtualClock
 from .simscan import ScanSimulator
+from .simv2 import V2Simulator
 from .simbase import SimBase, SimLink  # noqa: F401  (SimLink is re-exported)
 from .settings import ADC_NUMBERS, default_bias_table, key, routed_channels
 
@@ -40,6 +41,11 @@ class SimConfig:
     frame_jitter_ns: float = 3.0
     overhead_ns: float = 100.0         # per-frame software overhead beyond 16T + gap
     true_first_clock_delay_ns: float = 25.0
+    # The ADS7953 MUX is open from every CS fall to the 2nd falling SCLK edge, even when the same
+    # channel is commanded again (board, confirmed 2026-11-23): a connected sensor floats during
+    # that window while the drain charges alone through R_bias, then they share charge again.
+    # False: the older model, connected straight through the CS fall (kept for comparison).
+    mux_opens_at_cs: bool = True
     cpu_hz: int = 600_000_000
     spi_clock_hz: int = 20_000_000
     kind: str = "captest"              # captest | production | silent
@@ -51,7 +57,7 @@ class SimConfig:
     fast_tau_ratio: float = 0.4        # tau_fast / tau_slow
     v_s_overrides: Dict[str, float] = field(default_factory=dict)     # "adc:ch" -> sensor start voltage
     max_samples: int = protocol.MAX_SAMPLES
-    firmware_version: str = "1.10.0"
+    firmware_version: str = "1.12.0"
     off_gap_overhead_s: float = 30e-6     # capoff: end/begin of the SPI session around the wait
     off_wait_jitter_s: float = 4e-6       # capoff: spread of the actual wait
     off_target_v: float = 0.0             # voltage a floating sensor discharges toward
@@ -59,6 +65,27 @@ class SimConfig:
     off_stretch: float = 1.0              # 1: exponential; <1: stretched (non-single-exponential) discharge
     alt_off_extra_ns: int = 0             # TEST HOOK: capalt keeps the sensor disconnected this much longer
                                           # per cycle (the real firmware cannot; used to test long-Toff fits)
+    # capv2 (firmware 1.11.0, captest/simv2.py)
+    v2_r_l_ohm: float = 10e9              # sensor leakage resistance while disconnected
+    v2_injection_v: float = -0.004        # charge per sensor selection, as volts on C_tot (V_inf != V_vmid)
+    v2_sclk_high_fraction: float = 0.5
+    v2_pause_us: tuple = (1.0, 3.0)       # interrupt pause at a masked-block boundary
+    v2_long_wait_overrun_ns: float = 500.0
+    v2_timestamp_start: Optional[int] = None
+    v2_real_time_cap_s: float = 5.0       # RealClock: reply after the run time (capped)
+    v2_block_until_cancel: bool = False   # TEST HOOK: capv2 never finishes until a byte arrives
+    # capv2 switch timing (1.12.0): the LPSPI frame start as the firmware sees it. The true CS-to-
+    # first-rising delay is software launch + (PCSSCK + 1) / f_lpspi + a hidden latency software
+    # cannot see (v2_unverified_delay_ns), unless v2_true_cs_to_first_rising_ns overrides it.
+    v2_lpspi_src_hz: int = 240_000_000
+    v2_cs_store_cycles: int = 3           # CS store -> TDR store issue (CPU cycles)
+    v2_launch_cycles: int = 14            # TDR store -> word leaves the TX FIFO
+    v2_counter_overhead_cycles: int = 2   # one cycle-counter read
+    v2_poll_cycles: int = 9               # one FSR poll
+    v2_unverified_delay_ns: float = 0.0
+    v2_true_cs_to_first_rising_ns: Optional[float] = None
+    v2_batch_fault_cycles: int = 0        # TEST HOOK: added to the independent pattern duration
+    v2_drop_interval: bool = False        # TEST HOOK: the independent duration misses one interval
 
     def create_device(self, clock=None, r_bias_table=None) -> "SimulatedDevice":
         return SimulatedDevice(self, clock=clock, r_bias_table=r_bias_table)
@@ -74,6 +101,7 @@ class SimulatedDevice(SimBase):
         self.last_adc = 0
         self.spi_clock_hz = self.config.spi_clock_hz
         self.scan = ScanSimulator(self)
+        self.v2 = V2Simulator(self)
         self._draw_hardware()
         self.power_cycle()
 
@@ -122,6 +150,8 @@ class SimulatedDevice(SimBase):
         cfg = self.config
         if cfg.kind == "silent":
             return
+        if cfg.kind == "captest" and getattr(self, "v2", None) is not None and self.v2.busy():
+            self.v2.cancel()                   # any received byte ends a running capv2
         if cfg.kind == "production":
             # Production firmware: normal status reply, unknown commands #NOT_OK.
             if command == "status":
@@ -139,9 +169,10 @@ class SimulatedDevice(SimBase):
             self._say(
                 "# capstatus firmware=%s version=%s protocol=%d git=simulated "
                 "build=Oct_23_2026_00:00:00 boot_id=0x%X uptime_ms=%d cpu_hz=%d "
-                "spi_clock_hz=%d max_samples=%d min_period_ns=1000"
+                "spi_clock_hz=%d max_samples=%d min_period_ns=1000%s"
                 % (protocol.FIRMWARE_NAME, cfg.firmware_version, protocol.PROTOCOL_VERSION,
-                   self.boot_id, uptime_ms, cfg.cpu_hz, self.spi_clock_hz, cfg.max_samples))
+                   self.boot_id, uptime_ms, cfg.cpu_hz, self.spi_clock_hz, cfg.max_samples,
+                   " v2_layout=1" if self._version() >= (1, 11, 0) else ""))
             self._ack(True, arguments)
         elif command == "capvmid":
             self._cmd_vmid(arguments)
@@ -153,6 +184,13 @@ class SimulatedDevice(SimBase):
             self._cmd_offstate(arguments)
         elif command == "capscope" and self._version() >= (1, 9, 0):
             self._cmd_scope(arguments)
+        elif command == "capv2" and self._version() >= (1, 11, 0):
+            self.v2.handle(arguments)
+        elif command == "capv2caps" and self._version() >= (1, 11, 0):
+            self._say(self.v2.caps_line())
+            self._ack(True, arguments)
+        elif command == "capv2timing" and self._version() >= (1, 12, 0):
+            self.v2.handle_timing(arguments)
         elif self.scan.handle(command, arguments):
             pass
         elif command in ("capabort", "stop"):
@@ -236,6 +274,11 @@ class SimulatedDevice(SimBase):
 
     def _pump(self) -> None:
         self.scan.pump()
+        self.v2.service()
+
+    def take_line(self):
+        self.v2.service()
+        return super().take_line()
 
     def _version(self) -> Tuple[int, ...]:
         return tuple(int(part) for part in self.config.firmware_version.split("."))
@@ -370,9 +413,10 @@ class SimulatedDevice(SimBase):
             c_s, c_d = self.c_sensor[k], self.c_d(adc)
             c_tot = c_s + c_d
             tau = self.r_actual[k] * c_tot
+            r_bias = self.r_actual[k]
             v_s = self._sensor_voltage_now(k)
         else:
-            c_s = c_d = c_tot = tau = 1.0
+            c_s = c_d = c_tot = tau = r_bias = 1.0
             v_s = v_d
         state = {"v_s": v_s, "v_node": v_d, "connected": False, "prev": False}
         t_select = cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t
@@ -399,12 +443,19 @@ class SimulatedDevice(SimBase):
                 if record:
                     volts[j] = state["v_node"]
                     tags[j] = channel if state["connected"] else protocol.VMID_CHANNEL
-                evolve(t_select)
                 want = state["prev"]
-                if want and not state["connected"]:
-                    state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
-                elif state["connected"] and not want:
-                    state["v_node"] = v_d
+                if cfg.mux_opens_at_cs and sensor and state["connected"]:
+                    # MUX open from the CS fall: the sensor floats, the drain charges alone.
+                    drain = self._open_drain(state["v_node"], r_bias, c_d, t_select)
+                    state["connected"] = False
+                    evolve(t_select)
+                    state["v_node"] = (c_d * drain + c_s * state["v_s"]) / c_tot if want else v_d
+                else:
+                    evolve(t_select)
+                    if want and not state["connected"]:
+                        state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
+                    elif state["connected"] and not want:
+                        state["v_node"] = v_d
                 state["connected"] = want
                 step = (t_frames[j + 1] - t_frames[j]) if t_frames is not None and j + 1 < len(want_list) else period_s
                 evolve(step - t_select)
@@ -448,6 +499,12 @@ class SimulatedDevice(SimBase):
         return burst, settle_cycles, settle_frames, tail_first
 
     # ----------------------------------------------------------------- physics
+    def _open_drain(self, v_node: float, r_bias: float, c_d: float, dt: float) -> float:
+        """The drain alone while the MUX is open (CS fall to the 2nd falling SCLK edge): it charges
+        through R_bias toward Vmid with tau = R_bias * C_d."""
+        vmid = self.config.vmid
+        return vmid - (vmid - v_node) * math.exp(-dt / (r_bias * c_d))
+
     def off_tau(self, adc: int, channel: int) -> float:
         """Ground truth: the off-state time constant of one channel (tests compare to it)."""
         return self.config.off_leak_tau_overrides.get(key(adc, channel), self.config.leak_tau_s)
@@ -488,12 +545,17 @@ class SimulatedDevice(SimBase):
         for j in range(frames):
             volts[j] = state["v_node"]
             tags[j] = channel if connected else protocol.VMID_CHANNEL
-            evolve(t_select, connected)
             want = j >= 1 and sensor_cmd[j - 1]
-            if want and not connected:
-                state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
-            elif connected and not want:
-                state["v_node"] = v_d
+            if cfg.mux_opens_at_cs and connected:
+                drain = self._open_drain(state["v_node"], self.r_actual[k], c_d, t_select)
+                evolve(t_select, False)
+                state["v_node"] = (c_d * drain + c_s * state["v_s"]) / c_tot if want else v_d
+            else:
+                evolve(t_select, connected)
+                if want and not connected:
+                    state["v_node"] = (c_d * state["v_node"] + c_s * state["v_s"]) / c_tot
+                elif connected and not want:
+                    state["v_node"] = v_d
             connected = want
             evolve((t_frames[j + 1] - t_frames[j] if j + 1 < frames else period_s) - t_select, connected)
         return volts, tags, t_frames, period_s, state["v_s"], sensor_cmd
@@ -613,13 +675,18 @@ class SimulatedDevice(SimBase):
 
         volts = np.empty(frames)
         tags = np.empty(frames, dtype=np.int64)
-        for j in range(frames):
-            if j < protocol.LEAD_FRAMES:
-                volts[j], tags[j] = v_d, protocol.VMID_CHANNEL
-            else:
-                dt = max(t_frames[j] - t_c, 0.0)
-                volts[j] = cfg.vmid - (cfg.vmid - v0) * self._decay(dt, tau)
-                tags[j] = channel
+        if cfg.mux_opens_at_cs and cfg.fast_fraction <= 0:
+            volts, tags, v_end = self._burst_frames(k, adc, channel, n, t_frames, period_s, v_s)
+        else:
+            # Analytic: one connection held through every CS fall (also the two-exponential fault model).
+            for j in range(frames):
+                if j < protocol.LEAD_FRAMES:
+                    volts[j], tags[j] = v_d, protocol.VMID_CHANNEL
+                else:
+                    dt = max(t_frames[j] - t_c, 0.0)
+                    volts[j] = cfg.vmid - (cfg.vmid - v0) * self._decay(dt, tau)
+                    tags[j] = channel
+            v_end = cfg.vmid - (cfg.vmid - v0) * self._decay(t_frames[-1] - t_c, tau)
         codes = self._adc_noise_code(volts)
         if cfg.frame_pattern_lsb:
             codes = codes + np.where(np.arange(frames) % 2 == 0, 1, -1) * int(cfg.frame_pattern_lsb)
@@ -628,11 +695,46 @@ class SimulatedDevice(SimBase):
 
         # Leave the sensor floating at its end voltage; it leaks from release on.
         t_end = t_frames[-1]
-        v_end = cfg.vmid - (cfg.vmid - v0) * self._decay(t_end - t_c, tau)
         self._sensor_state[k] = (v_end, now + t_end + 3 * period_s)
         tag_errors = int(np.sum(tags[protocol.LEAD_FRAMES:] != channel))
         return self._burst_data(adc, channel, n, park_us, gap_ns, fcd_ns, period_s, cycles, timestamps,
                                 words, tag_errors)
+
+    def _burst_frames(self, k, adc, channel, n, t_frames, period_s, v_s):
+        """capburst frame by frame: the channel is commanded in frames 0..n-1 and connected from the
+        2nd falling SCLK edge of frame 1; the MUX opens at every CS fall and reconnects at the next
+        2nd falling edge (sensor floating, drain charging alone in between)."""
+        cfg = self.config
+        frames = n + protocol.LEAD_FRAMES
+        t_select = cfg.true_first_clock_delay_ns * 1e-9 + 1.5 / self.spi_clock_hz
+        v_d = self._v_d()
+        c_s, c_d = self.c_sensor[k], self.c_d(adc)
+        c_tot = c_s + c_d
+        r_bias = self.r_actual[k]
+        tau = r_bias * c_tot
+        node, connected = v_d, False
+        volts = np.empty(frames)
+        tags = np.empty(frames, dtype=np.int64)
+        for j in range(frames):
+            volts[j] = node
+            tags[j] = channel if connected else protocol.VMID_CHANNEL
+            want = 1 <= j <= n
+            if connected:
+                drain = self._open_drain(node, r_bias, c_d, t_select)
+                v_s = node * math.exp(-t_select / cfg.leak_tau_s)
+                node = (c_d * drain + c_s * v_s) / c_tot if want else v_d
+            else:
+                v_s *= math.exp(-t_select / cfg.leak_tau_s)
+                if want:
+                    node = (c_d * node + c_s * v_s) / c_tot
+            connected = want
+            rest = (t_frames[j + 1] - t_frames[j] if j + 1 < frames else period_s) - t_select
+            if connected:
+                node = cfg.vmid - (cfg.vmid - node) * math.exp(-rest / tau)
+                v_s = node
+            else:
+                v_s *= math.exp(-rest / cfg.leak_tau_s)
+        return volts, tags, v_s
 
     def _generate_alternate(self, adc, channel, n, park_us, gap_ns, fcd_ns,
                             sensor_run, vmid_run, gap_long_ns=0) -> protocol.BurstData:
@@ -681,12 +783,18 @@ class SimulatedDevice(SimBase):
         for j in range(frames):
             volts[j] = v_node
             tags[j] = channel if connected else protocol.VMID_CHANNEL
-            evolve(t_select)
             want = j >= 1 and sensor_cmd[j - 1]
-            if want and not connected:
-                v_node = (c_d * v_node + c_s * v_s) / c_tot
-            elif connected and not want:
-                v_node = v_d
+            if cfg.mux_opens_at_cs and connected:
+                drain = self._open_drain(v_node, self.r_actual[k], c_d, t_select)
+                connected = False
+                evolve(t_select)
+                v_node = (c_d * drain + c_s * v_s) / c_tot if want else v_d
+            else:
+                evolve(t_select)
+                if want and not connected:
+                    v_node = (c_d * v_node + c_s * v_s) / c_tot
+                elif connected and not want:
+                    v_node = v_d
             connected = want
             evolve((t_frames[j + 1] - t_frames[j] if j + 1 < frames else period_s) - t_select)
         words = ((tags << 12) | self._adc_noise_code(volts)).astype(np.uint16)

@@ -352,6 +352,83 @@ Tests: `tests/test_sensor_groups.py`, `test_force_model.py`, `test_force_export.
 `test_capture.py`, `test_force_calibration.py`, `test_force_session.py`, `test_gui_force.py`,
 `test_force_hardening.py`, `test_force_zero.py`.
 
+## v2_test (TestBoard_7953, firmware 1.11.0 / 1.12.0)
+
+The `v2_test` tab measures, per sensor, the sensor-side capacitance `C_pz` and the MUX drain
+capacitance `C_d` of the v2 voltage model (plan:
+[`plan-captest-testboard7953-v2.md`](../docs/plans/features/plan-captest-testboard7953-v2.md)):
+
+```text
+a = (C_pz / C_tot) * exp(-T_l / (R_l C_pz)) * exp(-T_m / (R_eff C_tot)),  V_next = V_inf - a (V_inf - V_t)
+```
+
+`R_l` is applied (default 10 GOhm), `R_m` comes from the CapTest R_bias table (shown read-only with
+its source). The model lives in the shared engine (`pzt_force_engine.boards.testboard_7953.v2`,
+voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`, `Lag_l` and
+`T_CS,l` (disconnected, leakage interval) were called `T_e`, `Lag_e` and `T_CS,e` before
+2026-11-24; files and firmware replies with the old names still load.
+
+* **Acquisition** (`capv2`, see the firmware document): one sensor alternating with Vmid, an
+  independent connected wait `T_m_lag` (`Lag_m`) and disconnected wait `T_l_lag` (`Lag_l`), both
+  added to the firmware's mandatory guard. Every frame from a recorded pre-switch Vmid group
+  through the settled tail is recorded, so the plot has no unrecorded gap. Each transition's two
+  CS periods are measured separately from the frame timestamps (overhead, lags and interrupt pauses
+  stay in the phase where they happened; nothing is averaged or scaled across phases), then
+  `T_m = T_CS,m - delta_mux` and `T_l = T_CS,l + delta_mux`.
+* **Switch delay** (`delta_mux`, CS fall to the second falling SCLK edge): a configuration-specific
+  estimate. With firmware 1.12.0 the tab runs `capv2timing` once per ADC and SPI setting (software
+  CS store and SPI launch, counter overhead removed) and combines it with the LPSPI CCR (PCS-to-SCK
+  delay about half an SCLK period, so 100 ns rather than 25 ns at 5 MHz). With 1.11.0 the PCS-to-SCK
+  delay comes from the divider formula and the software part is assumed. GPIO pin latency, LPSPI
+  internal latency and the ADS7953 switching time stay unverified, so the timing report never
+  calls the physical connection time verified.
+* **Batch check** (1.12.0): the firmware's independent pattern duration against the same span rebuilt
+  from the recorded periods (`BATCH_TIMING_MISMATCH` excludes the record). It checks period
+  bookkeeping only; `delta_mux` cancels in `T_m + T_l`.
+* **Order**: every timing cell and repeat of one sensor, its fit and its saved result, before the
+  next sensor. Each transient follows a configurable sensor rest; a too-small startup span repeats
+  after a longer rest, a record that does not settle is repeated with twice the frames.
+* **Baselines**: `V_vmid` is the median of the pre-switch group, `V_inf` the median of two settled
+  tail windows (settling test: medians within max(3 LSB, 3 SE) and drift within the same bound,
+  SEs from a block bootstrap). Not settled is `NOT_SETTLED`, never a baseline.
+* **Fit window**: consecutive sensor samples from the first valid one (`V_0`) until 95 % of the
+  transition is complete, `|V_i - V_inf| <= 0.05 |V_0 - V_inf|` held for 3 consecutive samples (one
+  noisy sample does not end it). Later near-baseline samples are not fitted; the full trace is still
+  recorded and plotted, the settled tail gives `V_inf`, and the fitted samples are circled.
+* **Fit** (`captest/v2_fit.py`): one positive `(C_pz, C_d)` per sensor over all valid conditions,
+  minimising the RMS of one-step errors in the transient windows; NumPy Levenberg-Marquardt in log
+  space from fixed starts. Either capacitance can be fitted, entered or loaded. "Use loaded value"
+  takes each channel's own loaded parameters (a file entry for that channel, or one mapped to it
+  explicitly); a channel without them is refused, in single- and multi-channel runs and in
+  reanalysis. Identifiability is judged on the complete model (Jacobian over `T_m` and `T_l`,
+  condition number, covariance, record bootstrap with baseline perturbation): variation in `T_m` or
+  in `T_l` can separate the capacitances. Also `R_l` sensitivity, hold-out repeat,
+  `UNDERDETERMINED` and `MODEL_MISFIT` (noise-relative RMS or residual trend). Records flagged
+  `VMID_UNSTABLE` or `VMID_RESET_OFFSET` are kept with their flags but never fitted, and a fit that
+  contains one is `VMID_INVALID`, never `ACCEPTED`.
+* **Plots**: measured samples, one-step and recursive predictions, `V_vmid` and `V_inf` as labelled
+  horizontal lines, residuals, decay and per-condition RMS versus `T_m` (or `T_l`).
+* **Measure and compare**: any supported SPI rate, `T_l_lag` and `T_m_lag`; a fresh unloaded
+  measurement predicted with a frozen parameter snapshot and its own new baselines, saved as a new
+  record linked to the snapshot (extrapolation and baseline shifts are flagged; nothing is refitted
+  unless you press Refit).
+* **Timing report** (per record, in the results text and in the record file): requested and actual
+  SPI rate, both lags and the guard, measured phase periods with their spread, the calculated
+  `delta_mux` with method, parts and uncertainty, the resulting `T_m` and `T_l`, the batch check and
+  the firmware version, each marked measured, configured, calculated or assumed.
+* **Files**: `Results/<board>/v2_test/<date>/<time>_session/` with `session.json`
+  (`captest-7953-v2-session-1`), raw records (`captest-7953-v2-record-1`, the exact CV chunks plus
+  the `capv2timing` reply, firmware version and timing method), append-only analysis revisions and
+  parameter files (`captest-7953-v2-params-1`). Saved sessions open and refit offline with the same
+  timing information. Records saved under an older timing revision keep that timing as a labelled
+  legacy estimate and are re-analysed with the current one; earlier analysis revisions stay.
+
+Status: simulator-verified only. Firmware 1.11.0 has been flashed; 1.12.0 (timing additions) is
+built but not flashed. Simulator tests check arithmetic and bookkeeping, not the physical MUX
+switching instant. Tests: `tests/test_v2_timing.py`, `test_v2_timing_improvements.py`,
+`test_v2_session.py`, `test_v2_fit.py`, `test_v2_io.py`, `test_gui_v2_test.py` and
+`pzt-force-engine/tests/test_testboard_7953_v2.py`.
+
 ## Folders
 
 Measurement-specific analysis reports belong beside their recordings in the

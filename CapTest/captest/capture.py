@@ -11,9 +11,12 @@ flush frames at the end of each ADC block so the converter is parked on Vmid)::
                    sensor word u16 (response of frame k+2), vmid word u16 (response of k+3)
     crc16          CRC-16/CCITT-FALSE over header + records
 
-Frame k is the command frame of the sensor; the mux connects it at CS fall of frame k+1 and
-the Vmid command releases it at frame k+2, so ``Tc = ts_rel - ts_conn`` is the connected
-time and ``ts_rel`` the sampling time (the convention of ``capfit.analyze_alternate``).
+Frame k is the command frame of the sensor. The ADS7953 MUX opens at every CS fall and closes on
+the commanded input at the 2nd falling SCLK edge, delta = first_clock_delay + 1.5 SCLK later
+(``protocol.mux_select_delay_s``): the sensor connects delta after the CS fall of frame k+1
+(``ts_conn``) and disconnects at the CS fall of frame k+2 (``ts_rel``), the sampling instant. So
+the connected time is ``Tc = ts_rel - ts_conn - delta`` and the off time before a visit is
+``Toff = ts_conn + delta - previous ts_rel`` (the convention of ``capfit.analyze_alternate``).
 Cycle counters are 32 bit and wrap; the host extends them monotonically.
 
 Nothing here hides a gap: a missing/corrupt chunk, dropped sweeps, a changed session or
@@ -406,12 +409,14 @@ class CaptureAssembler:
             self._origin = int(cycles[0, 0, 0])
         conn = (cycles[:, :, 0] - self._origin) / float(self.cpu_hz)
         rel = (cycles[:, :, 1] - self._origin) / float(self.cpu_hz)
-        tc = rel - conn
+        # The MUX closes on the sensor delta after the CS fall at ts_conn and opens at ts_rel.
+        delta = protocol.mux_select_delay_s(self.config.first_clock_delay_ns, self.config.spi_clock_hz)
+        tc = rel - conn - delta
         # Off time of a visit: its connection minus the previous visit's release of the same
         # route (the previous sweep, also across chunks). The very first visit has none.
         previous = np.vstack([self._last_rel if self._last_rel is not None
                               else np.full((1, n_rt), np.nan), rel[:-1]])
-        toff = conn - previous
+        toff = conn + delta - previous
         self._last_rel = rel[-1:].copy()
         sensor_code = (c.sensor & 0x0FFF).astype(np.float64)
         sensor_tag = (c.sensor >> 12).astype(np.int64)

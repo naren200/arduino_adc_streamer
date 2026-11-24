@@ -281,6 +281,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.force_panel = None
         self.force_display = None
         self.scope_panel = None
+        self.v2_panel = None
         self._build_ui()
         self.populate_board()
         self.refresh_ports()
@@ -476,6 +477,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scope_panel.workspace.deleteLater()
             self.scope_panel.deleteLater()
             self.scope_panel = None
+        if self.v2_panel is not None:
+            self.v2_panel.shutdown()
+            self.right_stack.removeWidget(self.v2_panel.workspace)
+            self.v2_panel.workspace.deleteLater()
+            self.v2_panel.deleteLater()
+            self.v2_panel = None
         self.right_stack.setCurrentIndex(0)
         if driver.supports_force_calibration:
             from .force_calibration_panel import ForceCalibrationPanel
@@ -493,6 +500,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scope_panel.apply_settings(self.settings)
             self.tabs.addTab(self.scope_panel, "Scope Test")
             self.right_stack.addWidget(self.scope_panel.workspace)
+        if driver.supports_v2_test:
+            from .v2_test_panel import TAB_TITLE, V2TestPanel
+            self.v2_panel = V2TestPanel(self)
+            self.tabs.addTab(self.v2_panel, TAB_TITLE)
+            self.right_stack.addWidget(self.v2_panel.workspace)
         self.tabs.addTab(self._build_help_tab(), "Help")
         targets = driver.descriptor["vmid_read"]
         self.vmid_adc.clear()
@@ -511,7 +523,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _tab_changed(self, _index: int) -> None:
         """Force tabs use the right-hand area for their own plot workspace."""
         panel = next((p for p in (getattr(self, "force_panel", None), getattr(self, "force_display", None),
-                                  getattr(self, "scope_panel", None))
+                                  getattr(self, "scope_panel", None), getattr(self, "v2_panel", None))
                       if p is not None and self.tabs.currentWidget() is p), None)
         if panel is not None:
             self.right_stack.setCurrentWidget(panel.workspace)
@@ -1382,6 +1394,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.force_display.refresh_state()
         if self.scope_panel is not None:
             self.scope_panel.refresh_state()
+        if self.v2_panel is not None:
+            self.v2_panel.refresh_state()
         self.update_reason(connected, captest, busy, script_busy)
 
     def update_reason(self, connected: bool, captest: bool, busy: bool, script_busy: bool) -> None:
@@ -1502,6 +1516,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_job_finished(self, value, error: str) -> None:
         from .offstate_run import BatchResult
         scope_job = self.scope_panel is not None and self.scope_panel.owns_job()
+        v2_job = self.v2_panel is not None and self.v2_panel.owns_job()
         if self.force_panel is not None and self.session is not None:
             # Only new acquisitions count: a VMID read, a repaint or offline
             # reanalysis must not supersede an explicitly loaded force file.
@@ -1536,6 +1551,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_label.setText(completion_message or ("idle" if not error else "error"))
         if scope_job:
             self.scope_panel.job_finished(value, error)
+        if v2_job:
+            self.v2_panel.job_finished(value, error)
         self.set_connected(self.session is not None)
         self.update_channel_status()
 

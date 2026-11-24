@@ -66,6 +66,14 @@ def actual_spi_hz(requested_hz: float) -> float:
     return LPSPI_CLOCK_HZ / spi_divider(requested_hz)
 
 
+def mux_select_delay_s(first_clock_delay_ns: float, spi_hz: float) -> float:
+    """ADS7953 MUX-open window: the MUX opens at every CS fall and closes on the commanded input
+    at the 2nd falling SCLK edge, first_clock_delay + 1.5 SCLK periods later (50 % duty) at the
+    clock the board actually runs. A connected time measured CS fall to CS fall is this much
+    longer than the real one; the following off time is this much shorter."""
+    return float(first_clock_delay_ns) * 1e-9 + 1.5 / actual_spi_hz(spi_hz)
+
+
 def spi_command_hz(requested_hz: float) -> int:
     """The integer to send so that the firmware's nominal period matches the real clock: the
     smallest value that still selects the same divider (ceil(240 MHz / d))."""

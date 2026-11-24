@@ -95,8 +95,10 @@ def test_a_sensor_still_charging_is_flagged_not_settled():
 
 
 def test_an_offset_of_the_settling_level_is_measured():
-    # The simulator settles at V_D; shift the tail of a recorded burst and the median follows it.
-    session, device = make_session()
+    # With the MUX held through every CS fall the simulator settles exactly at V_D (with the MUX
+    # open at each CS fall its fast simulated sensor leakage pulls it about 1 LSB lower); shift the
+    # tail of a recorded burst and the median follows it.
+    session, device = make_session(mux_opens_at_cs=False)
     burst = CapTestClient(SimLink(device)).burst(2, 5, 1200, 200, 200, 25)
     words = burst.words.copy()
     keep = words[protocol.LEAD_FRAMES:] & 0x0FFF
