@@ -172,6 +172,35 @@ def test_run_plots_compare_and_refit(win, tmp_path):
     assert panel.refit() is not None
 
 
+def test_cd_plot_and_shared_cd_button(win):
+    win.sim_check.setChecked(True)
+    win.connect_device()
+    panel = win.v2_panel
+    win.tabs.setCurrentWidget(panel)
+    configure_small(panel)
+    panel.add_route((2, 6))
+    assert not panel.shared_button.isEnabled()          # no session yet
+    assert panel.start()
+    assert wait_for(win, lambda: win.worker is None and not panel.is_busy(), steps=1200)
+    session = panel.session
+    assert {(2, 5), (2, 6)} <= set(session.fits), panel.message_label.text()
+    assert session.fits[(2, 5)].k_cd_origin == "fit"     # C_d(V) is the default model
+    # The former "Decay ratio a" plot is the C_d vs V plot: binned points plus the fitted line.
+    assert panel.cd_plot.titleLabel.text.startswith("C_d vs V")
+    assert any("fitted C_d0" in label.text for _s, label in panel.cd_plot.legend.items)
+    assert panel.shared_button.isEnabled()
+    result = panel.test_shared_cd()
+    assert result is not None and session.shared_cd[2]["status"] in (result.status,)
+    panel.view_combo.setCurrentIndex(next(i for i in range(panel.view_combo.count())
+                                          if panel.view_combo.itemData(i) == ("combined", "2:5")))
+    assert any(label.text.startswith("shared ADC 2") for _s, label in panel.cd_plot.legend.items), (
+        [label.text for _s, label in panel.cd_plot.legend.items], panel.view_combo.currentData(), result.summary())
+    assert "Shared C_d test, ADC 2" in panel.results_view.toPlainText()
+    # Constant C_d is still available.
+    panel.cd_voltage_check.setChecked(False)
+    assert panel.refit().params.k_cd_per_v == 0.0
+
+
 def test_cancel_during_a_long_vmid_wait(win):
     win.sim_check.setChecked(True)
     win.connect_device()

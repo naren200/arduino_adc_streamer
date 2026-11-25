@@ -115,8 +115,12 @@ def test_poor_timing_contrast_is_underdetermined():
 
 def test_structured_misfit_is_flagged_not_hidden():
     inputs = [make_input(t, curvature=0.6, noise_lsb=0.5) for t in TM]
-    result = vf.fit_channel(inputs, config())
+    # Constant-C_d model: the voltage-dependent sharing is a misfit.
+    result = vf.fit_channel(inputs, config(cd_voltage_dependent=False))
     assert vf.MODEL_MISFIT in result.status and vf.ACCEPTED not in result.status
+    # With C_d(V) the slope absorbs part of it but runs to its bound: still never ACCEPTED.
+    result = vf.fit_channel(inputs, config())
+    assert vf.ACCEPTED not in result.status
 
 
 def test_starts_are_reported_and_deterministic():

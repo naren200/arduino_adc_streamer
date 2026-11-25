@@ -1143,9 +1143,9 @@ class ParamSnapshot:
 
     @property
     def label(self) -> str:
-        return "%s  A%d:%d  C_pz %.2f pF (%s)  C_d %.2f pF (%s)  %s" % (
+        return "%s  A%d:%d  C_pz %.2f pF (%s)  C_d0 %.2f pF, k %.3f /V (%s)  %s" % (
             self.id[:8], self.route[0], self.route[1], self.params.c_pz_f * 1e12, self.c_pz_origin,
-            self.params.c_d_f * 1e12, self.c_d_origin, "+".join(self.status))
+            self.params.c_d_f * 1e12, self.params.k_cd_per_v, self.c_d_origin, "+".join(self.status))
 
     def as_dict(self) -> dict:
         return {"id": self.id, "route": list(self.route), "params": self.params.as_dict(),
@@ -1162,7 +1162,7 @@ class ParamSnapshot:
     @classmethod
     def from_dict(cls, d: dict) -> "ParamSnapshot":
         p = d["params"]
-        params = ElectricalParams(p["c_pz_f"], p["c_d_f"], p["r_m_ohm"], p["r_l_ohm"])
+        params = ElectricalParams.from_dict(p)      # revision-1 snapshots: k_cd = 0
         return cls(d["id"], tuple(d["route"]), params, d["c_pz_origin"], d["c_d_origin"], d.get("r_m_source", ""),
                    d.get("source", ""), list(d.get("status", [])),
                    tuple(d["t_m_range_s"]) if d.get("t_m_range_s") else None,
@@ -1196,7 +1196,7 @@ def snapshot_from_fit(route, fit, used: Sequence[V2Transient], r_m_source: str, 
         arr = np.array(values)
         se = float(np.std(arr, ddof=1) / math.sqrt(len(arr))) if len(arr) > 1 else 0.0
         v_inf_refs[key_text] = (float(np.median(arr)), se)
-    unc = {k: v for k, v in fit.bootstrap.items() if k.endswith("rel_sd")}
+    unc = {k: v for k, v in fit.bootstrap.items() if k.endswith("rel_sd") or k == "k_sd_per_v"}
     origins = (fit.c_pz_origin, fit.c_d_origin)
     snap_id = ParamSnapshot.make_id(route, fit.params, origins, source)
     return ParamSnapshot(snap_id, tuple(route), fit.params, fit.c_pz_origin, fit.c_d_origin, r_m_source, source,
@@ -1316,6 +1316,8 @@ class V2Session:
         self.notes: List[str] = []
         # Loaded parameters, one snapshot per physical route; never shared across routes.
         self.loaded: Dict[str, ParamSnapshot] = {}
+        # Shared-C_d tests per ADC (SharedCdResult.as_dict of the latest test).
+        self.shared_cd: Dict[int, dict] = {}
 
     def set_loaded(self, snap: ParamSnapshot) -> None:
         """Register loaded parameters for the route they were loaded (or explicitly mapped) to."""
@@ -1399,6 +1401,49 @@ class V2Session:
             "fit": result.as_dict(), "snapshot_id": snap.id if snap else None})
         return result, snap
 
+    def analyse_shared_cd(self, adc: int, configs: Dict[Tuple[int, int], object], *, note: str = ""):
+        """Test whether the listed channels of one ADC share C_d0 and k: one joint fit (C_pz per channel)
+        against each channel's individual fit of the same records. Appends a ``shared_cd`` revision and
+        one parameter snapshot per channel (source names the shared test); the individual fits stay."""
+        from . import v2_fit
+
+        groups, used = {}, {}
+        for route, cfg in configs.items():
+            route = tuple(route)
+            if route[0] != adc:
+                raise V2TestError("A%d:%d is not on ADC %d" % (route + (adc,)))
+            usable = [t for t in self.route_transients(route) if t.usable_for_fit()]
+            inputs = [i for i in (v2_fit.inputs_from_transient(t) for t in usable) if i is not None]
+            groups[route] = (inputs, cfg)
+            used[route] = usable
+        individual = {r: f for r, f in self.fits.items() if r in groups and f is not None and f.params is not None
+                      and f.k_cd_origin == v2_fit.k_origin(groups[r][1])}
+        result = v2_fit.fit_shared_cd(groups, individual=dict(individual))
+        revision_id = "shared_cd-%d" % (len(self.analyses) + 1)
+        snapshot_ids = {}
+        for route in result.routes:
+            key = "%d:%d" % route
+            info = self.routes_info.get(key, {})
+            source = "session %s analysis %s (C_d0 and k shared by ADC %d: %s)" % (
+                self.created.isoformat(timespec="seconds"), revision_id, adc,
+                ", ".join("A%d:%d" % r for r in result.routes))
+            fake = v2_fit.FitResult(result.params[key], groups[route][1].c_pz_mode, v2_fit.FIT, [result.status],
+                                    float("nan"), result.rms_lsb[key], 0, float("nan"), [])
+            snap = snapshot_from_fit(route, fake, used[route], info.get("r_m_source", ""), source)
+            self.snapshots[snap.id] = snap
+            snapshot_ids[key] = snap.id
+        doc = result.as_dict()
+        doc["snapshot_ids"] = snapshot_ids
+        self.shared_cd[adc] = doc
+        self.analyses.append({
+            "id": revision_id, "kind": "shared_cd", "adc": adc, "routes": [list(r) for r in result.routes],
+            "created": datetime.now().isoformat(timespec="seconds"), "note": note,
+            "config": {"%d:%d" % r: {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(c).items()}
+                       for r, c in configs.items()},
+            "records_used": {"%d:%d" % r: [t.fingerprint for t in used[r]] for r in used},
+            "shared": doc, "fit": None, "snapshot_id": None})
+        return result
+
     def add_snapshot(self, snap: ParamSnapshot, *, kind: str, note: str = "") -> None:
         self.snapshots[snap.id] = snap
         self.analyses.append({"id": "%s-%d" % (kind, len(self.analyses) + 1), "kind": kind,
@@ -1407,20 +1452,29 @@ class V2Session:
 
 
 def fit_config_for(session: V2Session, route, *, c_pz_mode="fit", c_pz_value_f=None, c_d_mode="fit",
-                   c_d_value_f=None):
+                   c_d_value_f=None, cd_voltage_dependent: bool = True, k_cd_per_v: Optional[float] = None):
     """Fit configuration of one route. A 'loaded' capacitance always comes from the parameters loaded
     for this route (``V2Session.loaded_for``); a value passed in for it is ignored, so values loaded
-    for one channel are never applied to another."""
+    for one channel are never applied to another. A loaded C_d brings its own slope k and reference
+    voltage. An entered C_d uses ``k_cd_per_v`` (0 when not given); a fitted C_d fits k unless
+    ``k_cd_per_v`` fixes it or ``cd_voltage_dependent`` is off (constant C_d)."""
     from . import v2_fit
+    v_ref = session.vref / 2.0
     if v2_fit.LOADED in (c_pz_mode, c_d_mode):
         snap = session.loaded_for(route)
         if c_pz_mode == v2_fit.LOADED:
             c_pz_value_f = snap.params.c_pz_f
         if c_d_mode == v2_fit.LOADED:
             c_d_value_f = snap.params.c_d_f
+            k_cd_per_v = snap.params.k_cd_per_v
+            v_ref = snap.params.v_cd_ref_v
+            cd_voltage_dependent = True
+    if c_d_mode == v2_fit.ENTERED and k_cd_per_v is None:
+        k_cd_per_v = 0.0
     info = session.routes_info.get("%d:%d" % tuple(route), {})
     return v2_fit.FitConfig(r_m_ohm=float(info["r_m_ohm"]), r_l_ohm=session.setup.r_l_ohm, c_pz_mode=c_pz_mode,
-                            c_pz_value_f=c_pz_value_f, c_d_mode=c_d_mode, c_d_value_f=c_d_value_f)
+                            c_pz_value_f=c_pz_value_f, c_d_mode=c_d_mode, c_d_value_f=c_d_value_f,
+                            cd_voltage_dependent=cd_voltage_dependent, k_cd_per_v=k_cd_per_v, v_cd_ref_v=v_ref)
 
 
 def _park_and_restore(client, restore_spi_hz, log) -> None:

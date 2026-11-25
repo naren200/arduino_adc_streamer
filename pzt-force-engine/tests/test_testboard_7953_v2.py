@@ -276,3 +276,61 @@ def test_odd_divider_duty_uncertainty():
     even = sd.estimate(sd.LpspiClock.from_divider_formula(20e6))
     assert odd.components["sclk_high_s"]["uncertainty_s"] == pytest.approx(0.5 / 240e6)
     assert even.components["sclk_high_s"]["uncertainty_s"] == 0.0
+
+
+# ----------------------------------------------------------------- voltage-dependent C_d (rev 2)
+
+PK = ElectricalParams(c_pz_f=100e-12, c_d_f=6.6e-12, r_m_ohm=1e6, r_l_ohm=1e9, k_cd_per_v=0.65)
+
+
+def test_voltage_dependent_c_d_algebra():
+    v_t, t_l, t_m, v_inf = 0.2, 4.4e-6, 3.0e-6, 1.24
+    c_d = 6.6e-12 * (1 + 0.65 * (1.25 - v_t))
+    c_tot = 100e-12 + c_d
+    r_eff = 1e9 * 1e6 / (1e9 + 1e6)
+    a = 100e-12 / c_tot * math.exp(-t_l / (1e9 * 100e-12)) * math.exp(-t_m / (r_eff * c_tot))
+    assert PK.c_d_at(v_t) == pytest.approx(c_d, rel=1e-14)
+    assert PK.gamma_at(v_t) == pytest.approx(100e-12 / c_tot, rel=1e-14)
+    assert decay_factor(PK, t_l, t_m, v_t) == pytest.approx(a, rel=1e-13)
+    assert predict_next(PK, v_t, t_l, t_m, v_inf) == pytest.approx(v_inf - a * (v_inf - v_t), rel=1e-13)
+    # At V_ref the constant-C_d values apply; the reported c_tot_f / gamma are those at V_ref.
+    assert PK.c_d_at(1.25) == pytest.approx(PK.c_d_f) and PK.gamma == pytest.approx(PK.gamma_at(1.25))
+
+
+def test_k_zero_is_revision_1_exactly():
+    p0 = ElectricalParams(80e-12, 15e-12, 470e3)
+    assert p0.k_cd_per_v == 0.0 and not p0.voltage_dependent
+    v = np.linspace(0.05, 2.4, 9)
+    assert np.array_equal(predict_next(p0, v, 1e-6, 2e-6, 1.25), predict_next(P, v, 1e-6, 2e-6, 1.25))
+    assert decay_factor(p0, 1e-6, 2e-6) == decay_factor(P, 1e-6, 2e-6)
+
+
+def test_voltage_dependent_decay_needs_v_t_and_positive_c_d():
+    with pytest.raises(ModelError, match="pass v_t"):
+        decay_factor(PK, 1e-6, 2e-6)
+    steep = ElectricalParams(100e-12, 6.6e-12, 1e6, k_cd_per_v=-2.0)     # C_d(0.5 V) < 0
+    with pytest.raises(ModelError, match="not positive"):
+        predict_next(steep, 0.5, 1e-6, 2e-6, 1.25)
+    with pytest.raises(ModelError):
+        ElectricalParams(100e-12, 6.6e-12, 1e6, k_cd_per_v=float("nan"))
+
+
+def test_recursive_with_voltage_dependent_c_d_steps_from_predictions():
+    tl, tm = np.full(30, 4e-6), np.full(30, 3e-6)
+    rec = predict_recursive(PK, 0.1, tl, tm, 1.24)
+    for k in range(30):
+        assert rec[k + 1] == pytest.approx(predict_next(PK, rec[k], tl[k], tm[k], 1.24), rel=1e-14)
+
+
+def test_params_k_round_trip_and_revision_1_files_load(tmp_path):
+    entry = sp.build_route_entry(2, 5, PK, r_m_source="bias", c_pz_origin="fit", c_d_origin="fit")
+    record = sp.build_v2_params_record({"2:5": entry})
+    assert record["voltage_model_revision"] == v2.MODEL_REVISION
+    assert sp.parse_v2_params(record).route(2, 5).electrical == PK
+    old = json.loads(json.dumps(_record()))
+    old["voltage_model_revision"] = "testboard7953-v2-redistribution-rc-1"
+    for key in ("k_cd_per_v", "v_cd_ref_v"):
+        old["routes"]["2:5"].pop(key)
+    loaded = sp.parse_v2_params(old).route(2, 5).electrical
+    assert loaded.k_cd_per_v == 0.0 and loaded == P
+    assert ElectricalParams.from_dict({"c_pz_f": 80e-12, "c_d_f": 15e-12, "r_m_ohm": 470e3}) == P

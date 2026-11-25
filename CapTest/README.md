@@ -359,8 +359,20 @@ capacitance `C_d` of the v2 voltage model (plan:
 [`plan-captest-testboard7953-v2.md`](../docs/plans/features/plan-captest-testboard7953-v2.md)):
 
 ```text
+C_d(V) = C_d0 (1 + k (V_ref - V_t)),  C_tot = C_pz + C_d(V_t),  V_ref = Vref/2 = 1.25 V
 a = (C_pz / C_tot) * exp(-T_l / (R_l C_pz)) * exp(-T_m / (R_eff C_tot)),  V_next = V_inf - a (V_inf - V_t)
 ```
+
+`C_d` depends on the sensor voltage just before each reconnection (model revision
+`testboard7953-v2-redistribution-rc-2`, 2026-11-24). With a constant `C_d` the board's transients
+(about 0.1 V up to Vmid) left residuals of 7 to 24 LSB that grew with `|V - V_inf|`: early steps
+settled faster and late steps slower than one constant gamma allows. A linear `C_d(V)` brought A1:0
+and A1:2 of the 2026-11-24 session to 1.5 and 1.0 LSB (noise expectation 1.2 and 0.8 LSB), with
+the same slope on both channels (k about 0.66 /V, `C_d0` about 6.5 pF), which points to the MUX/ADC
+input rather than the sensors. `k = 0` is the constant-`C_d` model; revision-1 parameter files and
+sessions load as `k = 0`. The data so far cannot tell a dependence on `V_t` from one on
+`V_inf - V_t` (all transients start near 0 V and `V_inf` barely moves); records started from other
+voltages would.
 
 `R_l` is applied (default 10 GOhm), `R_m` comes from the CapTest R_bias table (shown read-only with
 its source). The model lives in the shared engine (`pzt_force_engine.boards.testboard_7953.v2`,
@@ -395,9 +407,12 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
   transition is complete, `|V_i - V_inf| <= 0.05 |V_0 - V_inf|` held for 3 consecutive samples (one
   noisy sample does not end it). Later near-baseline samples are not fitted; the full trace is still
   recorded and plotted, the settled tail gives `V_inf`, and the fitted samples are circled.
-* **Fit** (`captest/v2_fit.py`): one positive `(C_pz, C_d)` per sensor over all valid conditions,
-  minimising the RMS of one-step errors in the transient windows; NumPy Levenberg-Marquardt in log
-  space from fixed starts. Either capacitance can be fitted, entered or loaded. "Use loaded value"
+* **Fit** (`captest/v2_fit.py`): one positive `C_pz`, `C_d0` and a slope `k` per sensor over all
+  valid conditions, minimising the RMS of one-step errors in the transient windows; NumPy
+  Levenberg-Marquardt (log capacitances, linear `k`, active-set bounds) from fixed starts. Either
+  capacitance can be fitted, entered or loaded; `k` goes with `C_d` (fitted with it, entered next to
+  it, or loaded from the file), and unchecking "C_d depends on V" fits the constant-`C_d` model. A
+  fitted `k` with a standard error above 0.25 /V is `UNDERDETERMINED`. "Use loaded value"
   takes each channel's own loaded parameters (a file entry for that channel, or one mapped to it
   explicitly); a channel without them is refused, in single- and multi-channel runs and in
   reanalysis. Identifiability is judged on the complete model (Jacobian over `T_m` and `T_l`,
@@ -406,8 +421,17 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
   `UNDERDETERMINED` and `MODEL_MISFIT` (noise-relative RMS or residual trend). Records flagged
   `VMID_UNSTABLE` or `VMID_RESET_OFFSET` are kept with their flags but never fitted, and a fit that
   contains one is `VMID_INVALID`, never `ACCEPTED`.
+* **Shared C_d** ("Test shared C_d (ADC)"): one `C_d0` and `k` for every channel of the selected
+  sensor's ADC in the session, one `C_pz` per channel, against each channel's individual fit of the
+  same records. `SHARED_CONSISTENT` when every channel's RMS stays within 5 % + 0.1 LSB of its
+  individual fit, else `SHARED_REJECTED`; the F statistic and individual-vs-shared z values are
+  reported but do not decide (structured residuals make them over-sensitive). The test is a
+  `shared_cd` analysis revision with one parameter snapshot per channel; the individual fits stay.
 * **Plots**: measured samples, one-step and recursive predictions, `V_vmid` and `V_inf` as labelled
-  horizontal lines, residuals, decay and per-condition RMS versus `T_m` (or `T_l`).
+  horizontal lines, residuals, **C_d vs V** and per-condition RMS versus `T_m` (or `T_l`). The C_d
+  plot shows, per condition, the C_d that reproduces each measured step exactly (fitted `C_pz`,
+  steps at least 20 LSB from `V_inf`, binned by 50 mV), the fitted `C_d(V)` line and, after a shared
+  test, the ADC's shared line (dashed).
 * **Measure and compare**: any supported SPI rate, `T_l_lag` and `T_m_lag`; a fresh unloaded
   measurement predicted with a frozen parameter snapshot and its own new baselines, saved as a new
   record linked to the snapshot (extrapolation and baseline shifts are flagged; nothing is refitted

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from .forward import MODEL_REVISION, ElectricalParams, ModelError
+from .forward import DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPORTED_MODEL_REVISIONS, ElectricalParams, ModelError
 from .timing import TIMING_REVISION
 
 FORMAT = "captest-7953-v2-params-1"
@@ -114,7 +114,7 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
         raise ModelError("unsupported v2 parameter format/schema (%r)" % (fmt,))
     if data.get("board_backend_version") != BACKEND_VERSION:
         raise ModelError("v2 parameters require board_backend_version 'v2'")
-    if data.get("voltage_model_revision") != MODEL_REVISION:
+    if data.get("voltage_model_revision") not in SUPPORTED_MODEL_REVISIONS:
         raise ModelError("unsupported voltage model revision %r" % data.get("voltage_model_revision"))
     if data.get("timing_revision") != TIMING_REVISION:
         raise ModelError("unsupported timing revision %r" % data.get("timing_revision"))
@@ -141,7 +141,10 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
                 _number(item.get("c_pz_f"), "C_pz", positive=True),
                 _number(item.get("c_d_f"), "C_d", positive=True),
                 _number(item.get("r_m_ohm"), "R_m", positive=True),
-                _number(item.get("r_l_ohm"), "R_l", positive=True))
+                _number(item.get("r_l_ohm"), "R_l", positive=True),
+                # Revision-1 files (constant C_d) have no slope: k_cd = 0.
+                _number(item.get("k_cd_per_v", 0.0), "k_cd"),
+                _number(item.get("v_cd_ref_v", DEFAULT_V_CD_REF_V), "V_ref of C_d"))
         except ModelError as error:
             raise ModelError("route %s: %s" % (name, error)) from error
         uncertainty = {str(k): _number(v, "uncertainty " + k) for k, v in (item.get("uncertainty") or {}).items()
@@ -164,7 +167,8 @@ def build_route_entry(adc: int, input_: int, electrical: ElectricalParams, *, r_
                       t_m_range_s=None, t_l_range_s=None, spi_hz_range=None,
                       uncertainty: Optional[Dict[str, float]] = None, extra: Optional[dict] = None) -> dict:
     entry = {"adc": int(adc), "input": int(input_), "c_pz_f": electrical.c_pz_f, "c_d_f": electrical.c_d_f,
-             "r_l_ohm": electrical.r_l_ohm, "r_m_ohm": electrical.r_m_ohm, "r_m_source": r_m_source,
+             "r_l_ohm": electrical.r_l_ohm, "r_m_ohm": electrical.r_m_ohm,
+             "k_cd_per_v": electrical.k_cd_per_v, "v_cd_ref_v": electrical.v_cd_ref_v, "r_m_source": r_m_source,
              "c_pz_origin": c_pz_origin, "c_d_origin": c_d_origin, "status": status,
              "t_m_range_s": list(t_m_range_s) if t_m_range_s else None,
              "t_l_range_s": list(t_l_range_s) if t_l_range_s else None,

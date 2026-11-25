@@ -179,6 +179,12 @@ A cancelled settling run answers `#NOT_OK` with `cancelled=1` and no packet. The
 
 `capv2` drives the `v2_test` tab of the CapTest application (plan: [`plan-captest-testboard7953-v2.md`](../../plans/features/plan-captest-testboard7953-v2.md)). It runs one sensor alternating with Vmid, with **two independent added waits**, and records every frame from a pre-switch Vmid group through the settled tail. The legacy `CB` burst packet, its flags and the other commands are unchanged.
 
+**Voltage model (application side).** Since 2026-11-24 the application's v2 model has a
+voltage-dependent drain capacitance, `C_d(V) = C_d0 (1 + k (V_ref - V_t))`, evaluated at the sensor
+voltage before each reconnection (`pzt_force_engine.boards.testboard_7953.v2.forward`, revision
+`testboard7953-v2-redistribution-rc-2`; `k = 0` is revision 1). The firmware is unchanged by this;
+see `CapTest/README.md` for the evidence and the shared-C_d test per ADC.
+
 **Naming (2026-11-24).** The disconnected interval is `T_l` (leakage), its added wait `Lag_l` / `lag_l_ns` and its CS period `T_CS,l`; they were called `T_e`, `Lag_e`, `T_CS,e` before. `R_l` is unchanged. The command is positional, so 1.11.0 and 1.12.0 accept the same command; 1.11.0 prints `lag_e_ns=` in its info line, 1.12.0 `lag_l_ns=`, and the application reads both. Saved files with the old names load unchanged.
 
 ```text

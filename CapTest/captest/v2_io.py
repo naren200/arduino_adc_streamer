@@ -260,6 +260,9 @@ def load_session(path) -> "vt.V2Session":
     for item in doc.get("snapshots", []):
         snap = vt.ParamSnapshot.from_dict(item)
         session.snapshots[snap.id] = snap
+    for revision in session.analyses:
+        if revision.get("kind") == "shared_cd" and revision.get("shared"):
+            session.shared_cd[int(revision["adc"])] = revision["shared"]
     for route_key, snap_id in (doc.get("loaded") or {}).items():
         snap = session.snapshots.get(snap_id)
         if snap is not None and "%d:%d" % tuple(snap.route) == route_key:

@@ -218,9 +218,25 @@ class V2TestPanel(QtWidgets.QWidget):
         c_d_row = QtWidgets.QHBoxLayout()
         c_d_row.addWidget(self.c_d_mode)
         c_d_row.addWidget(self.c_d_value)
+        self.cd_voltage_check = QtWidgets.QCheckBox("C_d depends on V")
+        self.cd_voltage_check.setChecked(True)
+        self.cd_voltage_check.setToolTip(
+            "C_d(V) = C_d0 (1 + k (V_ref - V)), V_ref = Vref/2, evaluated at the sensor voltage before each "
+            "reconnection. Fitted C_d: k is fitted with C_d0. Entered C_d: k is the value on the right. Loaded "
+            "C_d: k comes from the file. Unchecked: constant C_d (k = 0).")
+        self.k_value = QtWidgets.QDoubleSpinBox()
+        self.k_value.setRange(-5.0, 5.0)
+        self.k_value.setDecimals(4)
+        self.k_value.setSingleStep(0.05)
+        self.k_value.setSuffix(" /V")
+        self.k_value.setToolTip("Entered C_d slope k (used with 'Use entered value' for C_d).")
+        k_row = QtWidgets.QHBoxLayout()
+        k_row.addWidget(self.cd_voltage_check)
+        k_row.addWidget(self.k_value)
         form.addRow("R_l (applied)", self.r_l_spin)
         form.addRow("C_pz", c_pz_row)
-        form.addRow("C_d", c_d_row)
+        form.addRow("C_d (C_d0 at V_ref)", c_d_row)
+        form.addRow("C_d slope k", k_row)
         form.addRow(self.loaded_label)
         form.addRow(self.include_comparisons)
         layout.addWidget(box)
@@ -235,9 +251,12 @@ class V2TestPanel(QtWidgets.QWidget):
         self.save_params_button = QtWidgets.QPushButton("Save parameters...")
         self.open_button = QtWidgets.QPushButton("Open session...")
         self.folder_button = QtWidgets.QPushButton("Open results folder")
+        self.shared_button = QtWidgets.QPushButton("Test shared C_d (ADC)")
+        self.shared_button.setToolTip("Fit one C_d0 and slope k for every channel of the selected sensor's ADC in "
+                                      "this session (one C_pz per channel) and compare with the individual fits.")
         for index, button in enumerate((self.run_button, self.cancel_button, self.refit_button, self.load_button,
                                         self.apply_button, self.export_button, self.save_params_button,
-                                        self.open_button, self.folder_button)):
+                                        self.open_button, self.folder_button, self.shared_button)):
             buttons.addWidget(button, index // 3, index % 3)
         layout.addLayout(buttons)
         self.run_button.clicked.connect(lambda: self.start())
@@ -249,6 +268,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.save_params_button.clicked.connect(lambda: self.save_parameters())
         self.open_button.clicked.connect(lambda: self.open_session())
         self.folder_button.clicked.connect(self.open_folder)
+        self.shared_button.clicked.connect(lambda: self.test_shared_cd())
 
         box = QtWidgets.QGroupBox("Compare with fitted parameters")
         form = QtWidgets.QFormLayout(box)
@@ -489,7 +509,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.run_button.setEnabled(ready and not running and matrix_ok and bool(setup.routes))
         self.cancel_button.setEnabled(running)
         has_session = self.session is not None and bool(self.session.transients)
-        for button in (self.refit_button, self.apply_button, self.export_button):
+        for button in (self.refit_button, self.apply_button, self.export_button, self.shared_button):
             button.setEnabled(has_session and not running)
         self.save_params_button.setEnabled(self.session is not None and bool(self.session.snapshots) and not running)
         self.open_button.setEnabled(not running)
@@ -514,7 +534,10 @@ class V2TestPanel(QtWidgets.QWidget):
             return mode, None
         pz_mode, pz = value(self.c_pz_mode, self.c_pz_value)
         d_mode, d = value(self.c_d_mode, self.c_d_value)
-        return {"c_pz_mode": pz_mode, "c_pz_value_f": pz, "c_d_mode": d_mode, "c_d_value_f": d}
+        voltage = self.cd_voltage_check.isChecked()
+        k = float(self.k_value.value()) if (voltage and d_mode == v2_fit.ENTERED) else None
+        return {"c_pz_mode": pz_mode, "c_pz_value_f": pz, "c_d_mode": d_mode, "c_d_value_f": d,
+                "cd_voltage_dependent": voltage, "k_cd_per_v": k}
 
     def _uses_loaded(self, modes: dict) -> bool:
         return v2_fit.LOADED in (modes["c_pz_mode"], modes["c_d_mode"])
@@ -628,6 +651,40 @@ class V2TestPanel(QtWidgets.QWidget):
         self._show_message("%s A%d:%d: %s" % (kind.capitalize(), route[0], route[1], result.summary()))
         return result
 
+    def test_shared_cd(self) -> Optional[v2_fit.SharedCdResult]:
+        """Shared C_d0 and k for the channels of the selected sensor's ADC (fit-mode C_d only)."""
+        if not self._require_session():
+            return None
+        route = self.selected_route() or self.session.transients[0].route
+        adc = int(route[0])
+        routes = sorted({t.route for t in self.session.transients if t.route[0] == adc and t.purpose == "fit"
+                         and t.usable_for_fit()})
+        if len(routes) < 2:
+            self._show_message("The shared C_d test needs at least two channels of ADC %d with usable records "
+                               "in this session." % adc)
+            return None
+        modes = self._fit_modes()
+        modes.update(c_d_mode=v2_fit.FIT, c_d_value_f=None, k_cd_per_v=None)
+        try:
+            configs = {}
+            for r in routes:
+                cfg = vt.fit_config_for(self.session, r, **modes)
+                cfg.r_l_ohm = float(self.r_l_spin.value()) * 1e9
+                configs[r] = cfg
+            result = self.session.analyse_shared_cd(adc, configs)
+        except (ModelError, vt.V2TestError) as exc:
+            self._show_message("Cannot test a shared C_d: %s" % exc)
+            return None
+        if self.session.folder is not None:
+            try:
+                self.session.save()
+            except OSError as exc:
+                self._show_message("Shared C_d test done, but the session could not be saved: %s" % exc)
+        self._refresh_snapshots()
+        self._refresh_views()
+        self._show_message(result.summary().replace("\n", "; "))
+        return result
+
     def refit(self) -> Optional[v2_fit.FitResult]:
         """Refit saved raw data without reacquisition (a new analysis revision)."""
         return self._analyse("refit")
@@ -680,7 +737,8 @@ class V2TestPanel(QtWidgets.QWidget):
             self.session = vt.V2Session(w.driver.id, float(w.settings.vref), self.setup())
         selected = None
         for target, item, mapped_from, target_r_m, target_source in entries:
-            params = ElectricalParams(item.electrical.c_pz_f, item.electrical.c_d_f, target_r_m, item.electrical.r_l_ohm)
+            params = ElectricalParams(item.electrical.c_pz_f, item.electrical.c_d_f, target_r_m, item.electrical.r_l_ohm,
+                                      item.electrical.k_cd_per_v, item.electrical.v_cd_ref_v)
             snap = vt.snapshot_from_values(target, params, v2_fit.LOADED, v2_fit.LOADED, target_source,
                                            "file %s%s" % (Path(path).name,
                                                           (" mapped from %s" % mapped_from) if mapped_from else ""),
@@ -703,8 +761,8 @@ class V2TestPanel(QtWidgets.QWidget):
         if not self.loaded:
             self.loaded_label.setText("No parameters loaded.")
             return
-        parts = ["A%s: C_pz %.3f pF, C_d %.3f pF, R_l %.4g GOhm%s" % (
-            key, snap.params.c_pz_f * 1e12, snap.params.c_d_f * 1e12, snap.params.r_l_ohm / 1e9,
+        parts = ["A%s: C_pz %.3f pF, C_d0 %.3f pF, k %.3f /V, R_l %.4g GOhm%s" % (
+            key, snap.params.c_pz_f * 1e12, snap.params.c_d_f * 1e12, snap.params.k_cd_per_v, snap.params.r_l_ohm / 1e9,
             (" (mapped from %s)" % snap.mapped_from) if snap.mapped_from else "")
             for key, snap in sorted(self.loaded.items())]
         head = ("Loaded %s (sha %s). " % (name, sha)) if name else "Loaded parameters. "
@@ -881,7 +939,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.show_vmid_check.setChecked(True)
         self.show_vmid_check.toggled.connect(lambda _c: self.show_view())
         top.addWidget(self.show_vmid_check)
-        top.addWidget(QtWidgets.QLabel("Decay x-axis"))
+        top.addWidget(QtWidgets.QLabel("RMS x-axis"))
         self.decay_axis = QtWidgets.QComboBox()
         self.decay_axis.addItem("T_m (grouped by T_l)", "t_m")
         self.decay_axis.addItem("T_l (grouped by T_m)", "t_l")
@@ -908,9 +966,11 @@ class V2TestPanel(QtWidgets.QWidget):
         self.resid_plot.setLabel("bottom", "Time of the predicted sample", units="s")
         self.resid_plot.showGrid(x=True, y=True, alpha=0.25)
         self.resid_plot.setXLink(self.volt_plot)
-        self.decay_plot = self.graphs.addPlot(row=2, col=0, title="Decay ratio a")
-        self.decay_plot.showGrid(x=True, y=True, alpha=0.25)
-        self.decay_plot.addLegend()
+        self.cd_plot = self.graphs.addPlot(row=2, col=0, title="C_d vs V")
+        self.cd_plot.setLabel("left", "C_d", units="F")
+        self.cd_plot.setLabel("bottom", "Sensor voltage before reconnection V_t", units="V")
+        self.cd_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.cd_plot.addLegend()
         self.rms_plot = self.graphs.addPlot(row=2, col=1, title="Per-condition RMS")
         self.rms_plot.setLabel("left", "RMS", units="LSB")
         self.rms_plot.showGrid(x=True, y=True, alpha=0.25)
@@ -945,7 +1005,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.show_view()
 
     def _clear_plots(self) -> None:
-        for plot in (self.volt_plot, self.resid_plot, self.decay_plot, self.rms_plot):
+        for plot in (self.volt_plot, self.resid_plot, self.cd_plot, self.rms_plot):
             plot.clear()
         self.legend.clear()
         self.reference_items = {}
@@ -972,8 +1032,10 @@ class V2TestPanel(QtWidgets.QWidget):
         else:
             c = self.session.comparisons[ref]
             self._show_transient(c.transient, self.session.snapshots.get(c.snapshot_id), comparison=c)
-        fit = self.session.fits.get(tuple(self._view_route()))
-        self._show_decay(fit)
+        route = tuple(self._view_route())
+        fit = self.session.fits.get(route)
+        self._show_cd(route, fit)
+        self._show_rms(fit)
         self.volt_plot.enableAutoRange()
         self.resid_plot.enableAutoRange()
 
@@ -1070,8 +1132,9 @@ class V2TestPanel(QtWidgets.QWidget):
             self.resid_plot.plot(pred.one_step_t[window], pred.residual_v[window], pen=None, symbol="o", symbolSize=4,
                                  symbolBrush="#38bdf8", symbolPen=None)
             rms_text = "RMS %.3f mV (%.2f LSB) over %d window transitions" % (pred.rms_v * 1e3, pred.rms_lsb, pred.n)
-            text.append("parameters %s: C_pz %.3f pF (%s), C_d %.3f pF (%s)" % (
-                snap.id[:8], snap.params.c_pz_f * 1e12, snap.c_pz_origin, snap.params.c_d_f * 1e12, snap.c_d_origin))
+            text.append("parameters %s: C_pz %.3f pF (%s), C_d0 %.3f pF, k %.3f /V (%s)" % (
+                snap.id[:8], snap.params.c_pz_f * 1e12, snap.c_pz_origin, snap.params.c_d_f * 1e12,
+                snap.params.k_cd_per_v, snap.c_d_origin))
         self.resid_plot.setTitle("One-step residual  %s  flags: %s" % (rms_text, "+".join(a.flags) or "none"))
         self.volt_plot.setTitle(t.label)
         self.title_label.setText("  |  ".join(text))
@@ -1135,8 +1198,17 @@ class V2TestPanel(QtWidgets.QWidget):
             lines.append(fit.summary())
             p = fit.params
             if p is not None:
-                lines.append("Derived: C_tot %.3f pF, gamma %.5f, R_eff %.6g ohm, R_l %.4g ohm (applied), R_m %.6g ohm" % (
-                    p.c_tot_f * 1e12, p.gamma, p.r_eff_ohm, p.r_l_ohm, p.r_m_ohm))
+                lines.append("Derived at V_ref %.3g V: C_tot %.3f pF, gamma %.5f; R_eff %.6g ohm, R_l %.4g ohm "
+                             "(applied), R_m %.6g ohm" % (p.v_cd_ref_v, p.c_tot_f * 1e12, p.gamma, p.r_eff_ohm,
+                                                         p.r_l_ohm, p.r_m_ohm))
+                if p.voltage_dependent:
+                    try:
+                        lines.append("C_d(V) = %.3f pF x (1 + %.4f /V x (%.3g V - V)): %.3f pF at 0.1 V, %.3f pF at "
+                                     "1.25 V; k SE %.3g /V" % (
+                                         p.c_d_f * 1e12, p.k_cd_per_v, p.v_cd_ref_v, p.c_d_at(0.1) * 1e12,
+                                         p.c_d_at(1.25) * 1e12, fit.log_se.get("k", float("nan"))))
+                    except ModelError as exc:
+                        lines.append("C_d(V): %s" % exc)
             lines.append("Equal-condition RMS %.3f mV; hold-out %s; contrast %.3g; condition number %.3g; "
                          "correlation %.3f; trend r %.3f; residual lag-1 %.3f" % (
                              fit.equal_condition_rms_v * 1e3,
@@ -1150,12 +1222,55 @@ class V2TestPanel(QtWidgets.QWidget):
                 lines.append("  %s: n %d, RMS %.3f mV (%.2f LSB), a measured %.4f, model %.4f" % (
                     c.condition, c.n, c.rms_v * 1e3, c.rms_lsb, c.a_measured, c.a_model))
             lines.extend("Note: " + n for n in fit.notes)
+        shared = self.session.shared_cd.get(int(route[0]))
+        if shared and "%d:%d" % tuple(route) in shared.get("rms_lsb", {}):
+            key = "%d:%d" % tuple(route)
+            lines.append("Shared C_d test, ADC %d (%s): %s. Shared C_d0 %.3f pF, k %.4f /V; this channel C_pz "
+                         "%.3f pF, RMS %.3f LSB shared vs %.3f LSB individual; z(C_d0) %.2f, z(k) %.2f; F %.3g "
+                         "(df %s)" % (
+                             shared["adc"], ", ".join("A%d:%d" % tuple(r) for r in shared["routes"]), shared["status"],
+                             shared["c_d_f"] * 1e12, shared["k_cd_per_v"], shared["c_pz_f"][key] * 1e12,
+                             shared["rms_lsb"][key], shared["individual_rms_lsb"][key],
+                             shared["z"].get(key, {}).get("c_d", float("nan")),
+                             shared["z"].get(key, {}).get("k", float("nan")), shared["f_statistic"],
+                             "/".join(str(d) for d in shared["df"])))
         lines.append("Records: %d (%d used)" % (len(records), sum(t.usable_for_fit() for t in records)))
         self.results_view.setPlainText("\n".join(lines))
 
-    def _show_decay(self, fit) -> None:
+    def _show_cd(self, route, fit) -> None:
+        """C_d vs V: per-step C_d inverted from the measured steps (with this route's fitted C_pz),
+        binned by V_t per condition, the fitted C_d(V) line and, when tested, the ADC's shared line."""
+        params = fit.params if fit is not None and fit.params is not None else None
+        if params is None:
+            snap = self._route_snapshot(route)
+            params = snap.params if snap else None
+        if params is None or self.session is None:
+            self.cd_plot.setTitle("C_d vs V (not fitted yet)")
+            return
+        records = [t for t in self.session.route_transients(route) if t.usable_for_fit()]
+        inputs = [i for i in (v2_fit.inputs_from_transient(t) for t in records) if i is not None]
+        points = v2_fit.cd_points(inputs, params)
+        v_lo, v_hi = 0.0, params.v_cd_ref_v
+        for index, pts in enumerate(sorted(points, key=lambda q: q.condition)):
+            color = COLORS[index % len(COLORS)]
+            self.cd_plot.plot(pts.v, pts.c_d_f, pen=None, symbol="o", symbolSize=5, symbolBrush=color, symbolPen=None,
+                              name=pts.condition)
+            v_lo, v_hi = min(v_lo, float(pts.v.min())), max(v_hi, float(pts.v.max()))
+        grid = np.linspace(v_lo, v_hi, 100)
+        line = params.c_d_f * (1.0 + params.k_cd_per_v * (params.v_cd_ref_v - grid))
+        self.cd_plot.plot(grid, line, pen=pg.mkPen("#e5e7eb", width=2),
+                          name="fitted C_d0 %.2f pF, k %.3f /V" % (params.c_d_f * 1e12, params.k_cd_per_v))
+        shared = self.session.shared_cd.get(int(route[0]))
+        if shared and "%d:%d" % tuple(route) in shared.get("rms_lsb", {}):
+            line = shared["c_d_f"] * (1.0 + shared["k_cd_per_v"] * (shared["v_cd_ref_v"] - grid))
+            self.cd_plot.plot(grid, line, pen=pg.mkPen("#f87171", width=2, style=QtCore.Qt.PenStyle.DashLine),
+                              name="shared ADC %d: C_d0 %.2f pF, k %.3f /V (%s)" % (
+                                  shared["adc"], shared["c_d_f"] * 1e12, shared["k_cd_per_v"], shared["status"]))
+        self.cd_plot.setTitle("C_d vs V (points: per-step inversion with C_pz %.1f pF, binned; line: fit)"
+                              % (params.c_pz_f * 1e12))
+
+    def _show_rms(self, fit) -> None:
         axis = self.decay_axis.currentData()
-        self.decay_plot.setLabel("bottom", "T_m" if axis == "t_m" else "T_l", units="s")
         self.rms_plot.setLabel("bottom", "T_m" if axis == "t_m" else "T_l", units="s")
         if fit is None or not fit.per_condition:
             return
@@ -1168,9 +1283,6 @@ class V2TestPanel(QtWidgets.QWidget):
             rows = sorted(rows, key=lambda c: c.t_m_mean_s if axis == "t_m" else c.t_l_mean_s)
             x = np.array([c.t_m_mean_s if axis == "t_m" else c.t_l_mean_s for c in rows])
             name = ("T_l %.2f us" if axis == "t_m" else "T_m %.2f us") % other
-            self.decay_plot.plot(x, [c.a_measured for c in rows], pen=None, symbol="o", symbolSize=7,
-                                 symbolBrush=color, symbolPen=None, name="measured, " + name)
-            self.decay_plot.plot(x, [c.a_model for c in rows], pen=pg.mkPen(color, width=1.5), name="fitted, " + name)
             self.rms_plot.plot(x, [c.rms_lsb for c in rows], pen=pg.mkPen(color, width=1), symbol="s", symbolSize=6,
                                symbolBrush=color, symbolPen=None, name=name)
 

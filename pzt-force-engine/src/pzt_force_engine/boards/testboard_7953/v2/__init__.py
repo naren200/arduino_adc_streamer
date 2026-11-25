@@ -7,7 +7,8 @@ is the explicit single-route API: it predicts voltages and rejects force request
 
 from __future__ import annotations
 
-from .forward import (DEFAULT_R_L_OHM, MODEL_REVISION, ElectricalParams, ModelError, decay_factor,
+from .forward import (DEFAULT_R_L_OHM, DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPORTED_MODEL_REVISIONS,
+                      ElectricalParams, ModelError, decay_factor,
                       log_decay, predict_next, predict_recursive, sensitivity_report)
 from .sensor_params import (FORMAT as PARAMS_FORMAT, V2RouteParams, V2SensorParams, load_v2_params,
                             parse_v2_params, save_v2_params)
@@ -41,8 +42,8 @@ class VoltageRouteModel:
     def predict_recursive(self, v0, t_l, t_m, v_inf):
         return predict_recursive(self.params, v0, t_l, t_m, v_inf)
 
-    def decay_factor(self, t_l, t_m):
-        return decay_factor(self.params, t_l, t_m)
+    def decay_factor(self, t_l, t_m, v_t=None):
+        return decay_factor(self.params, t_l, t_m, v_t)
 
     def force(self, *_args, **_kwargs):
         raise NotImplementedError("the TestBoard_7953 v2 backend predicts voltages only; "
@@ -50,7 +51,8 @@ class VoltageRouteModel:
 
 
 __all__ = [
-    "BOARD_BACKEND_VERSION", "DEFAULT_R_L_OHM", "MODEL_REVISION", "PARAMS_FORMAT", "SUPPORTS_FORCE",
+    "BOARD_BACKEND_VERSION", "DEFAULT_R_L_OHM", "DEFAULT_V_CD_REF_V", "MODEL_REVISION",
+    "SUPPORTED_MODEL_REVISIONS", "PARAMS_FORMAT", "SUPPORTS_FORCE",
     "SWITCH_DELAY_REVISION", "SWITCH_EDGE_CONVENTION", "TIMING_REVISION", "LpspiClock",
     "SoftwareLaunch", "SwitchDelayEstimate", "estimate_switch_delay", "legacy_switch_delay", "ElectricalParams", "ModelError", "SclkTiming",
     "TimingError", "V2RouteParams", "V2SensorParams", "VoltageRouteModel", "decay_factor", "intervals",
