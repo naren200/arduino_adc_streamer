@@ -447,8 +447,8 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
   timing information. Records saved under an older timing revision keep that timing as a labelled
   legacy estimate and are re-analysed with the current one; earlier analysis revisions stay.
 
-Status: simulator-verified only. Firmware 1.11.0 has been flashed; 1.12.0 (timing additions) is
-built but not flashed. Simulator tests check arithmetic and bookkeeping, not the physical MUX
+Status: simulator-verified, then hardware-checked on A1:0 and A1:2 (2026-11-24). The board runs firmware
+1.12.0 (timing additions; confirmed 2026-12-04). Simulator tests check arithmetic and bookkeeping, not the physical MUX
 switching instant. Tests: `tests/test_v2_timing.py`, `test_v2_timing_improvements.py`,
 `test_v2_session.py`, `test_v2_fit.py`, `test_v2_io.py`, `test_gui_v2_test.py` and
 `pzt-force-engine/tests/test_testboard_7953_v2.py`.

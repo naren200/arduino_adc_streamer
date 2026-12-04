@@ -2,7 +2,56 @@
 
 > **Naming, 2026-11-24:** the disconnected interval is `T_l` (`Lag_l`, `T_CS,l`); it was `T_e` (`Lag_e`, `T_CS,e`) when this plan was written, and the plan text has been renamed. Timing additions of the same date (configuration-specific `delta_mux`, `capv2timing`, batch check, 95 % fit window, per-channel loaded parameters, Vmid rejection, identifiability over `T_m` and `T_l`) are described in `docs/architecture/firmware/TESTBOARD_7953_CAPTEST.md` and `CapTest/README.md`.
 
-Status: Implemented 2026-11-23 (engine v2, firmware 1.11.0 `capv2` built but not flashed, CapTest `v2_test` tab); simulator-verified only. Hardware qualification (step 5) is open.
+Status: Implemented 2026-11-23 (engine v2, firmware 1.11.0 `capv2`, CapTest `v2_test` tab).
+
+Firmware:
+
+- The user flashed 1.11.0 on 2026-11-23.
+- 1.12.0 adds `capv2timing`, the CCR report and the batch duration. The user flashed it (confirmed 2026-12-04); the board runs 1.12.0.
+
+Hardware: the 2026-11-24 session ran on A1:0 and A1:2 (R_l 1 GΩ, R_m 1 MΩ). Both were `ACCEPTED`, with RMS 1.45 and 0.95 LSB under model revision 2. Qualification across all four ADCs (step 5) is still open.
+
+> **Model revision 2 (2026-11-24), which supersedes the constant-`C_d` text below:**
+>
+> - `C_d` depends on voltage: `C_d(V) = C_d0 * (1 + k_cd * (V_ref - V_t))`, with `V_ref` = 1.25 V, evaluated at the sensor voltage `V_t` before reconnection. `C_tot`, `gamma` and the connected decay use `C_d(V_t)` (`MODEL_REVISION = testboard7953-v2-redistribution-rc-2`). Revision-1 files are obsolete under the no-compatibility decision (follow-on plan, section 8.5); the code that still loads them as `k_cd = 0` is removed in that plan's slice 0.
+> - The fit has three parameters per route: `C_pz`, `C_d0` and `k_cd`. `k_cd` is fitted with `C_d0`, or fixed (entered, loaded, or off for constant `C_d`). A shared-`C_d` test per ADC (`fit_shared_cd`) checks whether `C_d0` and `k_cd` are common to an ADC's channels.
+> - Identifiability is judged on the full Jacobian (`C_pz`, `C_d0`, `k_cd`). Variation in `T_m` or `T_l` separates `C_pz` from `C_d0`. `k_cd` additionally needs transitions over a sufficient span of `V_t`, which the start-up transient from about 0 V provides. A standard error of `k_cd` above `max_k_se_per_v` (default 0.25 /V) is `UNDERDETERMINED`.
+> - The `log(a_k)` initializer in "Fitting both capacitances" holds only for constant `C_d`. Under revision 2 it is evaluated at a representative `V_t` and serves only as a starting point.
+> - `C_d(V) <= 0` is mathematically invalid. For force use, a record must have `C_d > 0` over the whole ADC span; see the follow-on plan, section 2.5.
+> - The fitted voltage range (`v_fit_range_v`), the electrical acquisition times, and the other metadata in the follow-on plan, section 8.2, are to be added to the parameter schema (`captest-7953-v2-params-2`).
+>
+> **Follow-on phase, proposed 2026-12-03:** [V2 force calculation, shared Force Calibration, and Force Display method selection](plan-captest-v2-force-display.md) adds a force term to this voltage model, inverts it into a charge-equivalent stream, and lets the common Force Calibration (d33_eff, drift, polarity) and Force Display tabs run with either V1 or V2.
+>
+> Effect on this plan:
+>
+> - The "no force" statements below apply to this tab only.
+> - The `V_inf` fitted here is a fit-time quantity only. Force uses a `V_inf` measured in the start-up phase of each force run, at that run's scan timing. Force starts only once `V_inf` is stable.
+> - The tab is retitled **V2 Fit** (approved). The module, the results folder and the file formats keep the `v2_test` name.
+> - Every fit, refit or apply revision also merges the route into an automatic `v2_params_<instance>_latest.json`, used by **Use latest measurements**.
+> - (2026-12-04) Every session, record and parameter file records the printed label of the array on each flex connector, and a fit is bound to (connector, label); see the follow-on plan, section 8.4.
+> - (2026-12-04) No backward compatibility: sessions and records move to `captest-7953-v2-session-2` and `captest-7953-v2-record-2` (schema 2), and parameter files to `captest-7953-v2-params-2`. The `-1` files are obsolete: they are kept on disk and refused. The rev-1 (`k_cd = 0`) and `T_e`/`lag_e_ns` loading paths are removed, and the measurements are repeated (follow-on plan, section 8.5, which lists every format with its readers and writers).
+> - (2026-12-04) Fits are kept in branches per (connector, array label). Changing a label never discards the other branch; returning an array to the same connector recovers its fits, subject to compatibility checks (follow-on plan, section 8.4).
+> - A route is usable for force only with status exactly `ACCEPTED`.
+>
+> **Revision 3 (2026-12-04, user request; not implemented).** Proposal 1 is approved (Q17) and is implemented in slice 7 of the follow-on force plan; proposal 2 is decided; proposal 3 Phase A is slice 12 of that plan, and Phase B waits for a user decision.
+>
+> 1. **Clipped-mean baselines in the fit.** `V_inf`, `V_vmid` and the two settling windows currently use medians (`v2_test._settling` and `_baseline`). Replace them with the clipped mean of the follow-on plan, section 3: median `m`, spread `s = max(1.4826·MAD, 0.5 LSB)`, drop samples with `abs(v - m) > 5s`, mean of the rest, standard error by the existing moving-block bootstrap of the same statistic, and the dropped count recorded.
+>    - **Why.** A median of quantized codes is wrong by up to 0.5 LSB whenever the true level lies between codes (simulation: −0.30 LSB every time for a level 0.3 LSB above a code). The plain mean resolves fractions of a code but moves 0.2 LSB with 1 % of +20 LSB spikes. The clipped mean stayed within 0.03 LSB in both cases. The main gain is one estimator for the fit and the force start-up; the effect on fitted values is small (next item).
+>    - **Settling windows.** The tail has 2 × 64 samples. A window with more than 2 % dropped, here more than one sample, is `NOT_SETTLED` with reason `spikes`. The thresholds (`max(3 LSB, 3·SE)`) are unchanged.
+>    - **Unchanged.** Combining per-record values into `v_inf_refs` and `v_vmid_ref` keeps the median: those are continuous estimates, not codes, and the median guards against one bad record.
+>    - **One implementation.** The function lives in the engine and serves both this fit and the force start-up, with tests on quantized levels and spikes.
+>    - **Revisions.** This is a new analysis revision. Earlier sessions are obsolete for parameters (follow-on plan, section 8.5).
+>    - **Evidence (2026-12-04).** Offline refit of the five hardware sessions that reached `ACCEPTED` (2026-11-24 175024; 2026-11-25 094412, 095100, 100832 and 104847; 13 route fits on ADC 1). Each was refitted with the saved fit configuration, once with the current median code and once with the clipped mean replacing the medians in `_settling` and `_baseline`. Nothing was saved. The median run reproduced the saved values (for example A1:0 in 175024: 105.07 pF, 6.683 pF, 0.651 /V, 1.453 LSB).
+>      - `V_inf` per record moved by −0.30 to +0.08 LSB on average per route, and by up to 1.0 LSB in single records.
+>      - Fitted values changed by at most 0.17 % (`C_d0`), 0.12 % (`C_pz`) and 0.003 /V (`k_cd`). RMS changed by at most 0.02 LSB. Every status stayed `ACCEPTED`. One record that was not settled became settled (104847 A1:0, 27 → 28 records).
+>      - Conclusion: the fit is insensitive to the baseline estimator at this level, because most of its information comes from transitions far from `V_inf`. The change is still worth making for consistency with the force start-up, where the baseline error integrates.
+> 2. **Array moved to another connector (decided by the user).** It needs a new fit. Each connector feeds different ADCs, with different resistors and parasitics, and sensors are not yet consistent between arrays. Fits are bound to (connector, array label).
+> 3. **Per-ADC `C_d(V)`: evaluation first, no model change yet.**
+>    - **Observation (user, 2026-12-04).** Three sensors fitted on one ADC gave the same `C_d(V)`. The saved sessions agree. On ADC 1, over A1:0, A1:1 and A1:2, five sessions on 2026-11-24 and 2026-11-25, and `R_l` settings of 1, 6 and 10 GΩ, `C_d0` was 6.44–6.69 pF and `k_cd` 0.645–0.683 /V, while `C_pz` ranged from 102 to 236 pF. In 175024 the shared fit gave 6.60 pF and 0.663 /V, `SHARED_CONSISTENT`. So far this is one ADC and one array.
+>    - **Physical reason.** `C_d` is on the drain side of the MUX: the ADC input, the MUX output and the board. The flex traces are before the MUX, on the sensor side. So `C_d` should belong to the ADC, apart from small per-input MUX differences.
+>    - **Phase A, evidence.** Add an **ADC `C_d` survey** (format `captest-7953-v2-cd-survey-1`): fit every valid route of one ADC individually, then run `fit_shared_cd`. Append the result to `Results/<board>/v2_test/v2_cd_survey_<instance>.json`: ADC, connector, array labels, date, firmware, SPI and timing settings, per-route and shared `C_d0` and `k_cd` with standard errors, RMS and the verdict. A comparison view lists the surveys per ADC. Run it on all four ADCs, with at least two different arrays per connector, and on more than one day.
+>    - **Proposed criterion for Phase B** (to be confirmed after testing). For each ADC: every survey is `SHARED_CONSISTENT`, and the shared values agree across arrays and days within max(3 %, 2 combined SE) for `C_d0` and ±0.05 /V for `k_cd`.
+>    - **Phase B, only after a user decision.** Store one `C_d(V)` record per ADC, from the pooled surveys. Route fits then fit `C_pz` only, with `C_d` fixed from the ADC record, which needs fewer conditions per route and identifies `C_pz` better. Each route record then carries `c_d_source = "adc"`, a reference to the ADC record, and the ADC record's uncertainty. The force path reads `C_d` from the route record either way, so force code does not change.
 
 Date: 2026-11-23.
 
@@ -10,7 +59,7 @@ Revision: Independent connected/disconnected lags, datasheet SCLK edge reference
 
 Scope: TestBoard_7953 at rest, the CapTest `v2_test` tab, and a new voltage prediction model in the shared engine.
 
-Implement a separate v2 measurement workflow that alternates one sensor channel with vmid, measures its settled baseline, and jointly fits sensor-side and drain-side capacitance across sampling settings. Finish every condition and repeat for one sensor channel before selecting another sensor channel. This phase predicts voltage and evaluates the model with the sensor unloaded; it does not calculate force.
+Implement a separate v2 measurement workflow that alternates one sensor channel with vmid, measures its settled baseline, and jointly fits sensor-side and drain-side capacitance across sampling settings. Finish every condition and repeat for one sensor channel before selecting another sensor channel. This phase predicts voltage and evaluates the model with the sensor unloaded; it does not calculate force (force is the follow-on plan linked above).
 
 Here, v2 identifies the electrical model and test workflow. It does not introduce a new physical board identity or rename the firmware. Existing TestBoard_7953 v1 models, files, defaults, and workflows retain their behavior.
 
@@ -297,7 +346,7 @@ Build `Arduino_Sketches/TestBoard_7953_CapTest` with `pio run -e teensy41_captes
 - Plots show pre-switch vmid, the recorded settling transient, measured sensor values, one-step predictions, recursive predictions, and both `V_inf` and `V_vmid` as labeled horizontal reference lines.
 - After fitting, any supported user SPI rate, `T_l_lag`, and `T_m_lag` combination can trigger a fresh measurement and a comparison plot using the frozen fitted capacitances and newly measured baselines. This does not overwrite or automatically refit the original calibration.
 - Raw evidence and settings can reproduce the fit and plots offline. Cancellation and errors park the board and restore sampling configuration.
-- The v2 workflow produces voltage predictions, capacitance estimates, and quality diagnostics only. It does not produce force or alter existing force workflows.
+- The v2 workflow produces voltage predictions, capacitance estimates, and quality diagnostics only. It does not produce force or alter existing force workflows. (Force from these parameters is delivered separately by the follow-on plan, in Force Display; `v2_test` itself stays force-free.)
 
 ## Related repository references
 
@@ -306,5 +355,6 @@ Build `Arduino_Sketches/TestBoard_7953_CapTest` with `pio run -e teensy41_captes
 - [TestBoard_7953 CapTest protocol and architecture](../../architecture/firmware/TESTBOARD_7953_CAPTEST.md)
 - [Existing measurement revision plan](plan-captest-measurement-revision.md)
 - [Existing force calibration plan](plan-CapTest-Force_calibration.md)
+- [V2 force calculation, shared Force Calibration, and Force Display method selection (follow-on)](plan-captest-v2-force-display.md)
 - [7953 board descriptor](../../../CapTest/boards/TestBoard_7953.json)
 - ADS7953 datasheet, SLAS605C, supplied local copy: `c:/Users/shera/OneDrive/Documents/Circuits/ADCs/TI/ADS7953-12bit-16ch-opamp/ads7953-Datasheet.pdf`; Figures 1 and 2 on page 18, sections 8.1 and 8.4.1 on pages 28 and 29.

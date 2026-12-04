@@ -226,7 +226,7 @@ Run header payload (80 bytes): adc u8, channel u8, flags u16 (bit0 period < 1 us
 
 The host (`captest/v2_protocol.py`) checks every CRC, the run id, sequence and first-frame continuity and the frame count. The analysis additionally breaks the prediction chain at a tag error, a clipped code, an invalid period or a period far above its class median (unrecorded time), so a spliced or partial record is never fitted across its gap.
 
-**Verification status.** The user flashed 1.11.0 (2026-11-23). 1.12.0 builds from a clean tree (`pio run -e teensy41_captest`, Teensy 4.1, no warnings) and has **not been flashed**. `capv2timing`, the CCR report and the batch duration are simulator-tested only (`captest/simv2.py`). The simulator reproduces the bookkeeping, not the board, so these tests are no evidence about the real MUX switching instant. The hardware timing of `Lag_m` and `Lag_l` (which MUX state spans each wait) still needs a scope check.
+**Verification status.** The user flashed 1.11.0 (2026-11-23) and then 1.12.0, which builds from a clean tree (`pio run -e teensy41_captest`, Teensy 4.1, no warnings); the board runs 1.12.0 (confirmed by the user 2026-12-04). `capv2timing`, the CCR report and the batch duration are simulator-tested only (`captest/simv2.py`). The simulator reproduces the bookkeeping, not the board, so these tests are no evidence about the real MUX switching instant. The hardware timing of `Lag_m` and `Lag_l` (which MUX state spans each wait) still needs a scope check.
 
 ## Continuous capture (capture protocol 1, firmware 1.4.0)
 
