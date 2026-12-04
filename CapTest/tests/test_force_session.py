@@ -27,7 +27,7 @@ def gm():
 
 def make_rig(gm, noise=0.3, tmp_path=None, measure=True, **sim):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     sim.setdefault("firmware_version", "1.4.0")
     device = SimulatedDevice(SimConfig(leak_tau_s=1e6, noise_lsb=noise,
                                        **sim), clock=clock, r_bias_table=settings.bias)

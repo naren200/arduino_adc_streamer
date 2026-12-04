@@ -294,7 +294,7 @@ def test_cancel_trial_keeps_step_pending():
 
 # --------------------------------------------------------------------------- records
 def make_key(group="A1_PZT1", signature="a=1", mounting=""):
-    return fc.CalibrationKey("board-7", "h" * 64, group, signature, mounting)
+    return fc.CalibrationKey("board-7", "h" * 64, group, signature, mounting, int(group[1]), "TEST-%s" % group[1])
 
 
 def sample_events(gain=7.5e-9):

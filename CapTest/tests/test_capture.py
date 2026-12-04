@@ -15,7 +15,7 @@ GROUP = [(2, i) for i in range(5)]
 
 def make(version="1.4.0", leak=1e6, noise=1.0, **config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version=version, leak_tau_s=leak, noise_lsb=noise,
                                        **config), clock=clock, r_bias_table=settings.bias)
     return CapTestClient(SimLink(device)), device, settings
@@ -92,7 +92,7 @@ def test_scan_config_validation_and_grouping():
 
 def test_schedule_mismatches_ignore_lag_and_routes():
     from captest import force_export as fx
-    sig = fx.acquisition_signature(Settings())
+    sig = fx.acquisition_signature(Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}))
     assert cap.schedule_mismatches(sig, full_config(lag_us=900)) == []
     other = cap.ScanConfig(((2, 0),), gap_ns=300)
     msgs = cap.schedule_mismatches(sig, other)

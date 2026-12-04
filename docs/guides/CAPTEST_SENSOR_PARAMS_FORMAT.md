@@ -7,9 +7,9 @@ calibration phase outcomes replace that same companion atomically. The full file
 `sensor_params_export.file` records the name, so reopening the full file preserves it.
 Independent full files get different companion names, even within one second.
 
-The format is `captest-sensor-params-1`, schema version 3 (version 2 added measured off-state data;
-version 3 adds assumed constant-current off leakage). Version 1 files have no
-per-channel `off_state` block; a missing block means *unmeasured*, never zero leakage. It contains the latest
+The format is `captest-sensor-params-2`, schema version 3, including measured off-state
+data and assumed constant-current off leakage. Earlier formats are obsolete and
+refused. A missing `off_state` block means *unmeasured*, never zero leakage. It contains the latest
 parameters and statuses only: no raw packets, waveforms, per-burst data, or trial
 histories. Keep the full input JSON and recordings for verification and refitting.
 Adding compact-export state does not change the electrical-manifest identity.
@@ -17,12 +17,12 @@ Adding compact-export state does not change the electrical-manifest identity.
 To create it for an existing full JSON, run from `CapTest`:
 
 ```powershell
-python -m captest.sensor_params Results/TestBoard_7953/force_inputs_board_2026-11-09.json
+python -m captest.sensor_params Results/TestBoard_7953/force_inputs_board_v2_latest.json
 ```
 
 This also records the companion name in the full JSON. It preserves all electrical
-measurements and packets. Old full files do not contain the unloaded drift or trial
-history, so this conversion does not invent those values or search unrelated runs.
+measurements and packets. Only the current full force-input format is accepted;
+earlier files are preserved and refused, and their measurements must be repeated.
 
 ## Fields
 
@@ -32,6 +32,8 @@ an empty string, NaN, or the initial display sensitivity.
 | Location | Meaning |
 | --- | --- |
 | `board`, `firmware` | Board type/instance, hardware or simulation origin, and measured firmware identity. |
+| `array_labels` | Confirmed printed labels per connector (`"1"` and `"2"`), or JSON null for not connected. |
+| Package/channel `connector`, `array_label` | Physical identity of the measurement; never match a branch on the other connector. |
 | `created`, `updated` | UTC compact-export creation and update times. |
 | `source_file`, `electrical_manifest_sha256` | Full input file name and electrical identity. The source file is for provenance; raw evidence is not needed for calculation. |
 | `adc_bits`, `voltage_span_v` | Convert raw ADC codes into volts: `code * span / 2**bits`. |
@@ -161,3 +163,6 @@ analysis but does not permit a calibrated newton result. Do not substitute the
 initial display gain or rectify channel contributions.
 
 No ADC_Gui importer or force-calculation changes are included in this feature.
+
+Current 7953 exports require `array_labels` plus `connector`/`array_label` on each
+package and channel. Earlier format versions are obsolete and are not migrated.

@@ -51,6 +51,34 @@ python -m pytest tests                     # QT_QPA_PLATFORM=offscreen is set by
 
 Needs Python 3.10+, `PyQt6`, `pyqtgraph`, `numpy`, `pyserial` (project dependencies; `scipy` is optional and only polishes the fits). Without `--board` the GUI opens on the last used board (its settings are in `settings/<board id>.json`), the CLI on the first board of `boards.json` (or the board of `--settings`). New results go to `results/<board id>/` when only a file name is given. Both folders are ignored by git.
 
+## Connected arrays (TestBoard_7953)
+
+Enter the printed label for each flex connector in **Settings → Connected arrays**,
+or mark it **Not connected**. Labels are trimmed, 1–32 letters/digits or `.`, `_`, `-`,
+and must differ. Confirm them on every connection. The box also appears in fit and
+force tabs; editing locks during acquisition, fitting and force runs. Changing labels
+clears both force package selections. Select the package again before starting.
+
+`A1`/`A2` identify connectors, while labels identify physical arrays. ADCs 1/2 serve
+connector 1; ADCs 3/4 serve connector 2. New files record `array_labels`, and each
+route/package records `connector` and `array_label`. Fits and calibrations are kept
+per connector and label. Returning an array restores its compatible branch; moving
+it to the other connector requires fresh measurements there. Board, layout, model
+and capture compatibility checks still apply. Disconnected routes cannot be fitted
+or used for force.
+
+For CLI hardware runs pass `--array-labels PZA-07 PZA-12` (use `none` for a disconnected
+connector), or supply labels in settings. Simulation uses `SIM-1`/`SIM-2` if unspecified.
+
+Earlier 7953 result formats are **obsolete**: they are refused and preserved unchanged.
+Repeat those measurements. Result browsers show obsolete files disabled in grey.
+ADC124 keeps its existing raw/results/baseline formats. Current 7953 formats are raw
+`-3`; results/baseline/SensorParams/force-inputs/offstate/calibration/trial/display `-2`;
+offstate-comparison/press-polarity `-3`; V2 session/record/params format 2, schema 2.
+Scope Test JSON uses version 2 for 7953 (ADC124 remains version 1).
+Automatic V1 snapshots now use `force_inputs_*_v2_latest.json`, preserving old latest
+files. Force Display CSV begins with a `# array_labels:` JSON metadata line.
+
 ## Force export and Force Calibration
 
 TestBoard_7953 only (`supports_force_calibration` in its driver; other boards do not show the tab):
@@ -67,8 +95,7 @@ a new snapshot rather than mixing incompatible measurements.
 **Load file** explicitly chooses another source. That choice remains active until the
 next electrical acquisition or **Use latest measurements**. Both tabs show the selected
 source, electrical acquisition time/range in UTC and revision; channel times are in
-the tooltip. Export/save time does not replace acquisition time, and legacy records
-without packet times are labelled unverified. New electrical inputs invalidate old
+the tooltip. Export/save time does not replace acquisition time, and records without packet times show acquisition time as unavailable. New electrical inputs invalidate old
 drift/gain fits; repeat those calibrations before using corrections. If automatic
 saving fails, force calculation is blocked with an error; Use latest measurements
 retries the save. Saved recordings retain their original parameters and time labels.
@@ -81,7 +108,7 @@ both force tabs. Simulated exports are identified in that message. A rejected lo
 keeps any previously selected source and says so; loading a valid file clears the error.
 
 - `captest/sensor_groups.py` resolves the PZT packages from the sensor library.
-- `captest/force_export.py` writes/updates `captest-force-inputs-1` files (partial files allowed).
+- `captest/force_export.py` writes/updates `captest-force-inputs-2` files (partial files allowed).
 - `captest/capture.py` + `client.py` + `simscan.py` implement the continuous-capture protocol
   (firmware 1.4.0, off-state `capoff` in 1.5.0; documented in `docs/architecture/firmware/TESTBOARD_7953_CAPTEST.md`).
 - `captest/force_model.py` (residuals, charge proxy, bias, event step, d33_eff fit, leakage),
@@ -369,8 +396,8 @@ a = (C_pz / C_tot) * exp(-T_l / (R_l C_pz)) * exp(-T_m / (R_eff C_tot)),  V_next
 settled faster and late steps slower than one constant gamma allows. A linear `C_d(V)` brought A1:0
 and A1:2 of the 2026-11-24 session to 1.5 and 1.0 LSB (noise expectation 1.2 and 0.8 LSB), with
 the same slope on both channels (k about 0.66 /V, `C_d0` about 6.5 pF), which points to the MUX/ADC
-input rather than the sensors. `k = 0` is the constant-`C_d` model; revision-1 parameter files and
-sessions load as `k = 0`. The data so far cannot tell a dependence on `V_t` from one on
+input rather than the sensors. `k = 0` is the constant-`C_d` model. Earlier parameter files and
+sessions are obsolete and must be measured again. The data so far cannot tell a dependence on `V_t` from one on
 `V_inf - V_t` (all transients start near 0 V and `V_inf` barely moves); records started from other
 voltages would.
 
@@ -378,7 +405,7 @@ voltages would.
 its source). The model lives in the shared engine (`pzt_force_engine.boards.testboard_7953.v2`,
 voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`, `Lag_l` and
 `T_CS,l` (disconnected, leakage interval) were called `T_e`, `Lag_e` and `T_CS,e` before
-2026-11-24; files and firmware replies with the old names still load.
+2026-11-24. Files and firmware replies with the old names are refused; use firmware 1.12.0.
 
 * **Acquisition** (`capv2`, see the firmware document): one sensor alternating with Vmid, an
   independent connected wait `T_m_lag` (`Lag_m`) and disconnected wait `T_l_lag` (`Lag_l`), both
@@ -441,11 +468,11 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
   `delta_mux` with method, parts and uncertainty, the resulting `T_m` and `T_l`, the batch check and
   the firmware version, each marked measured, configured, calculated or assumed.
 * **Files**: `Results/<board>/v2_test/<date>/<time>_session/` with `session.json`
-  (`captest-7953-v2-session-1`), raw records (`captest-7953-v2-record-1`, the exact CV chunks plus
+  (`captest-7953-v2-session-2`), raw records (`captest-7953-v2-record-2`, the exact CV chunks plus
   the `capv2timing` reply, firmware version and timing method), append-only analysis revisions and
-  parameter files (`captest-7953-v2-params-1`). Saved sessions open and refit offline with the same
-  timing information. Records saved under an older timing revision keep that timing as a labelled
-  legacy estimate and are re-analysed with the current one; earlier analysis revisions stay.
+  parameter files (`captest-7953-v2-params-2`). Saved sessions open and refit offline with the same
+  timing information. Earlier formats or model/timing revisions are reported obsolete, preserved
+  unchanged and refused. Repeat those measurements.
 
 Status: simulator-verified, then hardware-checked on A1:0 and A1:2 (2026-11-24). The board runs firmware
 1.12.0 (timing additions; confirmed 2026-12-04). Simulator tests check arithmetic and bookkeeping, not the physical MUX

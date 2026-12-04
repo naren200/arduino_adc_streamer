@@ -1,4 +1,4 @@
-"""Force-calculation input export: ``captest-force-inputs-1``.
+"""Force-calculation input export: ``captest-force-inputs-2``.
 
 A manifest holds the electrical inputs and raw evidence needed to rebuild the force model of
 the PZT packages the user measured. It may be partial (some packages) and is updated later by
@@ -11,6 +11,8 @@ null with a reason, never NaN/Infinity and never zero.
 """
 
 from __future__ import annotations
+
+from . import array_labels as arrays
 
 import base64
 import csv
@@ -29,9 +31,9 @@ import numpy as np
 from . import __version__, capfit, force_model, sensor_groups
 from .settings import Settings
 
-FORMAT = "captest-force-inputs-1"
-SCHEMA_VERSION = 4          # 4: assumed constant-current off leakage; older files still load
-ACCEPTED_SCHEMAS = (1, 2, 3, 4)
+FORMAT = "captest-force-inputs-2"
+SCHEMA_VERSION = 4          # 4: assumed constant-current off leakage; format 2 requires array identity
+ACCEPTED_SCHEMAS = (4,)
 
 Channel = Tuple[int, ...]
 
@@ -45,7 +47,7 @@ NOT_ESTABLISHED = "not established by CapTest"
 
 
 def route_quality(route: dict) -> List[str]:
-    """Quality is independent of coverage; also checks legacy manifests on use."""
+    """Quality is independent of coverage; also checks model quality on use."""
     reasons = []
     if route.get("status") != "usable":
         reasons.append(route.get("reason") or "no usable electrical fit")
@@ -277,6 +279,7 @@ class ForceInputs:
             run_id: str = "") -> "ForceInputs":
         data = {
             "format": FORMAT, "schema_version": SCHEMA_VERSION,
+            "array_labels": arrays.labels(settings.array_labels), "branches": {},
             "charge_conversion_model": force_model.CHARGE_MODEL,
             "created": _now(), "updated": _now(),
             "provenance": {
@@ -309,6 +312,60 @@ class ForceInputs:
         self._refresh()
         return self
 
+    def activate_labels(self, value):
+        """Select connector-local branches, preserving all inactive measurements and corrections."""
+        value = arrays.labels(value)
+        old = self.data["array_labels"]
+        if old == value:
+            return
+        self._store_branches()
+        for connector in (1, 2):
+            if old[str(connector)] == value[str(connector)]:
+                continue
+            branch = self.data["branches"].get(arrays.branch_key(connector, value[str(connector)]), {})
+            context = self._branch_context()
+            compatible = branch.get("context") == context
+            for gid, group in self.data["mapping"]["groups"].items():
+                if group["array"] != connector:
+                    continue
+                self.data["packages"].pop(gid, None)
+                if compatible and gid in branch.get("packages", {}):
+                    self.data["packages"][gid] = copy.deepcopy(branch["packages"][gid])
+                for field in ("off_state", "sensor_params_state"):
+                    self.data.setdefault(field, {}).pop(gid, None)
+                    if compatible and gid in branch.get(field, {}):
+                        self.data[field][gid] = copy.deepcopy(branch[field][gid])
+                for name, entries in self.data["force_inputs"].items():
+                    if isinstance(entries, dict):
+                        entries.pop(gid, None)
+                        saved = branch.get("force_inputs", {}).get(name, {})
+                        if compatible and gid in saved:
+                            entries[gid] = copy.deepcopy(saved[gid])
+        self.data["array_labels"] = value
+        self._refresh()
+
+    def _branch_context(self):
+        return {"board_instance": self.data["provenance"]["board_instance"],
+                "origin": self.data["provenance"]["origin"],
+                "layout_hash": self.data["mapping"]["layout_hash"],
+                "model": self.data["charge_conversion_model"],
+                "acquisition": self.data["acquisition"]["signature"]}
+
+    def _store_branches(self):
+        for connector, label in self.data["array_labels"].items():
+            if label is None:
+                continue
+            gids = {gid for gid, group in self.data["mapping"]["groups"].items()
+                    if group["array"] == int(connector)}
+            branch = {**arrays.entry_identity(self.data["array_labels"], connector),
+                      "context": self._branch_context(),
+                      "packages": {gid: copy.deepcopy(revs) for gid, revs in self.data["packages"].items() if gid in gids},
+                      "force_inputs": {name: {gid: copy.deepcopy(entry) for gid, entry in entries.items() if gid in gids}
+                                       for name, entries in self.data["force_inputs"].items() if isinstance(entries, dict)}}
+            for field in ("off_state", "sensor_params_state"):
+                branch[field] = {gid: copy.deepcopy(entry) for gid, entry in self.data.get(field, {}).items() if gid in gids}
+            self.data["branches"][arrays.branch_key(connector, label)] = branch
+
     # --------------------------------------------------------------- properties
     @property
     def group_ids(self) -> List[str]:
@@ -330,6 +387,11 @@ class ForceInputs:
         return [g for g in self.group_ids if not self.quality_issues(g)]
 
     def quality_issues(self, group_id: str) -> List[str]:
+        if group_id not in self.data["mapping"]["groups"]:
+            return ["select an Array and PZT package"]
+        connector = self.data["mapping"]["groups"][group_id]["array"]
+        if self.data["array_labels"][str(connector)] is None:
+            return ["connector %d is not connected" % connector]
         rev = self.latest(group_id)
         if rev is None or len(rev["routes"]) != len(self.data["mapping"]["groups"][group_id]["routes"]):
             return ["incomplete electrical coverage"]
@@ -377,6 +439,8 @@ class ForceInputs:
                     merge_latest: bool = False) -> dict:
         """Record a measurement pass of one package. Raises ForceExportError when the file's
         board/layout/acquisition context does not match (nothing is changed then)."""
+        identity = arrays.require_connected(settings.array_labels, group.array)
+        self.activate_labels(settings.array_labels)
         problems = self.mismatches(group_map, settings, board_instance)
         origin = "simulated" if simulated else "hardware"
         if origin != self.data["provenance"]["origin"]:
@@ -406,7 +470,7 @@ class ForceInputs:
             result = results.get(route.ref)
             if result is None:
                 continue
-            routes.append(route_record(result, route.position, settings, raw_ids))
+            routes.append({**route_record(result, route.position, settings, raw_ids), **identity})
         if merge_latest and self.latest(group.group_id):
             # A manual remeasurement replaces only those channels. Failed new
             # measurements replace old successes too, so stale fits cannot win.
@@ -421,7 +485,7 @@ class ForceInputs:
         revision = (max((r["revision"] for r in revs), default=0)) + 1
         starts = [r["measurement_started_at"] for r in routes if r.get("measurement_started_at")]
         ends = [r["measured_at"] for r in routes if r.get("measured_at")]
-        entry = {"revision": revision, "measured_at": max(ends) if ends else None,
+        entry = {**identity, "revision": revision, "measured_at": max(ends) if ends else None,
                  "measurement_started_at": min(starts) if starts else None,
                  "recorded_at": _now(), "status": status,
                  "superseded": False, "routes": routes, "source": source,
@@ -493,6 +557,9 @@ class ForceInputs:
                 for r in self.data["mapping"]["groups"][group_id]["routes"]}
 
     def set_relative_polarity(self, group_id: str, values: dict, *, press_check=None):
+        if press_check is not None:
+            arrays.reject_obsolete_tree(press_check, error=ForceExportError)
+            arrays.stamp(press_check, self.data["array_labels"], self.data["mapping"]["groups"][group_id]["array"])
         previous = self.relative_polarity(group_id)
         if set(values) != set(previous) or any(v not in (-1, 1) for v in values.values()):
             raise ForceExportError("provide +1 or -1 for every position in " + group_id)
@@ -621,8 +688,22 @@ class ForceInputs:
         """Hash of the electrical inputs only (mapping, acquisition, packages with their raw
         evidence). Calibration records refer to this, so embedding a fitted sensitivity or
         merge bookkeeping later does not make a record look stale; re-measuring does."""
+        packet_ids = set()
+
+        def collect(value):
+            if isinstance(value, dict):
+                if value.get("raw_packet_id"):
+                    packet_ids.add(value["raw_packet_id"])
+                for item in value.values():
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        collect(self.data["packages"])
         body = sanitize({"mapping": self.data["mapping"], "acquisition": self.data["acquisition"],
-                         "packages": self.data["packages"], "raw_packets": self.data["raw_packets"],
+                         "packages": self.data["packages"],
+                         "raw_packets": {key: self.data["raw_packets"][key] for key in sorted(packet_ids)},
                          "provenance": {k: self.data["provenance"][k]
                                         for k in ("board_type", "board_instance", "origin")}})
         text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -632,9 +713,11 @@ class ForceInputs:
         """Save the full evidence manifest and its compact SensorParams companion."""
         from . import sensor_params
         path = Path(path)
+        arrays.protect_obsolete(path, FORMAT)
         companion = sensor_params.companion_path(self, path)
         self.data["schema_version"] = SCHEMA_VERSION
         self._refresh()  # upgrade legacy derived readiness and stale-gain status on explicit save
+        self._store_branches()
         body = self._body()
         body["content_sha256"] = self.content_hash()
         text = json.dumps(body, indent=1, allow_nan=False)
@@ -702,7 +785,8 @@ class ForceInputs:
             if isinstance(exc, ForceExportError):
                 raise
             raise ForceExportError("%s is not valid JSON: %s" % (path, exc)) from exc
-        if isinstance(data, dict) and data.get("format") == "captest-sensor-params-1":
+        if isinstance(data, dict) and str(data.get("format", "")).startswith("captest-sensor-params-"):
+            arrays.check_format(data, "captest-sensor-params-2", Path(path).name, error=ForceExportError)
             source = data.get("source_file")
             detail = " (%s)" % source if isinstance(source, str) and source else " (force_inputs_*.json)"
             simulated = (" This export contains simulated test data." if
@@ -710,8 +794,31 @@ class ForceInputs:
             raise ForceExportError("this is a compact SensorParams export. Force Calibration and Force Display "
                                    "require the full force-input JSON%s, which includes electrical fit evidence.%s"
                                    % (detail, simulated))
-        if not isinstance(data, dict) or data.get("format") != FORMAT:
-            raise ForceExportError("not a %s file" % FORMAT)
+        arrays.reject_obsolete_tree(data, Path(path).name, error=ForceExportError)
+        arrays.check_format(data, FORMAT, Path(path).name, error=ForceExportError)
+        try:
+            arrays.labels(data.get("array_labels"))
+            if not isinstance(data.get("branches"), dict):
+                raise ValueError("Force inputs require connector/label branches")
+            for gid, revisions in data.get("packages", {}).items():
+                connector = data["mapping"]["groups"][gid]["array"]
+                for revision in revisions:
+                    arrays.check_entry(revision, data["array_labels"], connector)
+                    for route in revision["routes"]:
+                        arrays.check_entry(route, data["array_labels"], connector)
+            for key, branch in data["branches"].items():
+                connector, label = branch.get("connector"), branch.get("array_label")
+                if connector not in (1, 2) or key != arrays.branch_key(connector, label):
+                    raise ValueError("Invalid connector/label branch")
+                identity = {str(c): label if c == connector else None for c in (1, 2)}
+                arrays.require_connected(identity, connector)
+                for revisions in branch.get("packages", {}).values():
+                    for revision in revisions:
+                        arrays.check_entry(revision, identity, connector)
+                        for route in revision["routes"]:
+                            arrays.check_entry(route, identity, connector)
+        except ValueError as exc:
+            raise ForceExportError(str(exc)) from exc
         if data.get("schema_version") not in ACCEPTED_SCHEMAS:
             raise ForceExportError("unsupported schema version %r" % data.get("schema_version"))
         stored = data.get("content_sha256")
@@ -770,6 +877,7 @@ class ForceInputs:
                 continue
             for r in rev["routes"]:
                 rows.append({
+                    **arrays.entry_identity(self.data["array_labels"], self.data["mapping"]["groups"][gid]["array"]),
                     "group": gid, "revision": rev["revision"], "package_status": rev["status"],
                     "adc": r["ref"][0], "input": r["ref"][1], "position": r["position"],
                     "status": r["status"], "reason": r.get("reason", ""),
@@ -808,8 +916,7 @@ def results_for_group(results: Dict[Channel, object], group: sensor_groups.PztGr
 def from_raw_file(path, group_map: sensor_groups.GroupMap, group: sensor_groups.PztGroup,
                   forces: Optional["ForceInputs"] = None, *, board_instance: str = "",
                   settings: Optional[Settings] = None) -> "ForceInputs":
-    """Rebuild (or update) a manifest from a saved CapTest raw file: legacy raw files carry the
-    packets, so the required coefficients are recomputed (result-only files cannot be used)."""
+    """Rebuild a manifest from current raw packets; obsolete files are refused."""
     from . import runner
 
     saved, _ = runner.load_raw(path)

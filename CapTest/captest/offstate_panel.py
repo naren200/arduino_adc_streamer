@@ -263,6 +263,19 @@ class OffStatePanel(QtWidgets.QWidget):
 
     def display_results(self, output):
         w, panel = self.window, self.window.force_panel
+        from .array_labels import reject_obsolete_tree
+        for record in output.records.values():
+            try:
+                if record.fit:
+                    reject_obsolete_tree(record.fit.comparison)
+            except ValueError as exc:
+                self._displayed_records = []
+                self.table.setRowCount(0)
+                self.summary.setText(str(exc))
+                self.details.setText(str(exc))
+                self.exp_residuals.setData([], [])
+                self.linear_residuals.setData([], [])
+                return
         self._displayed_records = list(output.records.items())
         self.table.blockSignals(True)
         self.table.setRowCount(len(output.records))
@@ -283,7 +296,7 @@ class OffStatePanel(QtWidgets.QWidget):
                         capacitance = offstate_compare.sensor_capacitance_from_route(route)
                         record.settings["sensor_capacitance"] = capacitance
                     break
-            needs_comparison = fit and (fit.comparison.get("format") != offstate_compare.FORMAT or
+            needs_comparison = fit and (not fit.comparison or
                 fit.comparison.get("sensor_capacitance_f") != capacitance.get("value_f"))
             if needs_comparison and record.read_map:
                 try:

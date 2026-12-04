@@ -13,7 +13,7 @@ from .forward import (DEFAULT_R_L_OHM, DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPO
 from .sensor_params import (FORMAT as PARAMS_FORMAT, V2RouteParams, V2SensorParams, load_v2_params,
                             parse_v2_params, save_v2_params)
 from .switch_delay import (SWITCH_DELAY_REVISION, LpspiClock, SoftwareLaunch, SwitchDelayEstimate,
-                           estimate as estimate_switch_delay, legacy_estimate as legacy_switch_delay)
+                           estimate as estimate_switch_delay)
 from .timing import (SWITCH_EDGE_CONVENTION, TIMING_REVISION, SclkTiming, TimingError, intervals,
                      intervals_checked)
 
@@ -54,7 +54,7 @@ __all__ = [
     "BOARD_BACKEND_VERSION", "DEFAULT_R_L_OHM", "DEFAULT_V_CD_REF_V", "MODEL_REVISION",
     "SUPPORTED_MODEL_REVISIONS", "PARAMS_FORMAT", "SUPPORTS_FORCE",
     "SWITCH_DELAY_REVISION", "SWITCH_EDGE_CONVENTION", "TIMING_REVISION", "LpspiClock",
-    "SoftwareLaunch", "SwitchDelayEstimate", "estimate_switch_delay", "legacy_switch_delay", "ElectricalParams", "ModelError", "SclkTiming",
+    "SoftwareLaunch", "SwitchDelayEstimate", "estimate_switch_delay", "ElectricalParams", "ModelError", "SclkTiming",
     "TimingError", "V2RouteParams", "V2SensorParams", "VoltageRouteModel", "decay_factor", "intervals",
     "intervals_checked", "load_v2_params", "log_decay", "parse_v2_params", "predict_next",
     "predict_recursive", "save_v2_params", "sensitivity_report",

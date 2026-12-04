@@ -13,7 +13,7 @@ from captest.sim import SimConfig, SimLink, SimulatedDevice
 
 def make_session(**config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(**config), clock=clock, r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock,
                                         simulated=True)
@@ -172,7 +172,7 @@ def test_save_and_reload_raw_for_offline_reanalysis(tmp_path):
         assert r.aggregate.mean["c_total"] == pytest.approx(
             live[(r.adc, r.channel)].aggregate.mean["c_total"], rel=1e-9)
     # New settings (a different R_bias) change C_total offline.
-    other = Settings()
+    other = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     other.bias["2:0"] = 940e3
     changed = runner.reanalyze(raw, other)
     c0 = [r for r in changed if (r.adc, r.channel) == (2, 0)][0]

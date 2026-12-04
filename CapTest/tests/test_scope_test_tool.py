@@ -37,6 +37,7 @@ class Recording(SimLink):
 
 def make_guide(tmp_path, answers, version="1.1.0"):
     settings = Settings.for_board("TestBoard_7953")
+    settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
     driver = load_driver("TestBoard_7953")
     device = driver.create_simulator(VirtualClock(), settings.bias, driver.sim_config(firmware_version=version))
     link = Recording(device)
@@ -145,6 +146,7 @@ def test_prediction_matches_the_measured_curve():
 
 def test_sim_accepts_and_rejects_hold_mode():
     settings = Settings.for_board("TestBoard_7953")
+    settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
     driver = load_driver("TestBoard_7953")
     client = CapTestClient(SimLink(driver.create_simulator(VirtualClock(), settings.bias, driver.sim_config())))
     client.set_spi_clock(20_000_000)
@@ -158,6 +160,7 @@ def test_sim_accepts_and_rejects_hold_mode():
 
 def make_alternate_guide(tmp_path, answers, version="1.2.0"):
     settings = Settings.for_board("TestBoard_7953")
+    settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
     driver = load_driver("TestBoard_7953")
     clock = VirtualClock()
     device = driver.create_simulator(clock, settings.bias, driver.sim_config(firmware_version=version))
@@ -201,6 +204,7 @@ def test_alternate_command_and_its_limits():
     assert protocol.format_alternate_command(2, 5, 384, 200, 200, 1, 2, 25) == "capalt 2 5 384 200 200 1 2 25*"
     assert list(protocol.alternate_commands_sensor(7, 1, 2)) == [True, False, False, True, False, False, True]
     settings = Settings.for_board("TestBoard_7953")
+    settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
     driver = load_driver("TestBoard_7953")
     client = CapTestClient(SimLink(driver.create_simulator(VirtualClock(), settings.bias,
                                                            driver.sim_config(firmware_version="1.2.0"))))

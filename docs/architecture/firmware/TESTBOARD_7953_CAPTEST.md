@@ -134,7 +134,7 @@ The settling time from the last burst frame to the first group frame is between 
 
 A recorded word is the input of the pattern command two frames earlier, as in every burst. The application takes the median of the tail words of the measured input as `V_inf`, and their standard deviation as the noise level. In mode 2 the tail alternates channel and Vmid words, so `tail_frames` is twice the number of channel samples.
 
-1.8.0 held the input with no frames instead of running the pattern, and read only the first sample after the hold. The application still opens 1.8.0 and 1.9.0 files (1.8.0 labelled as legacy), but needs 1.10.0 to run the test.
+1.8.0 held the input with no frames instead of running the pattern, and read only the first sample after the hold. The application needs firmware 1.10.0 to run this test. Earlier host files without array labels are obsolete; current host Scope Test JSON uses version 2 for 7953 and preserves the raw packet.
 
 **Long-lag mode (1.10.0).** With `gap_ns` above 100 000 (100 us) the frames run with interrupts masked only during each SPI transfer. The lag wait follows with interrupts enabled. It is measured from the end of the transfer, as in every frame, so an interrupt changes the timing only if it runs past the end of the lag; the burst's period min/max shows it. The 20 ms masked-time checks do not apply in this mode, so a 1 ms lag is possible. Up to 100 us `capscope` behaves exactly as in 1.9.0. Other commands keep their 100 us limit.
 
@@ -185,7 +185,7 @@ voltage before each reconnection (`pzt_force_engine.boards.testboard_7953.v2.for
 `testboard7953-v2-redistribution-rc-2`; `k = 0` is revision 1). The firmware is unchanged by this;
 see `CapTest/README.md` for the evidence and the shared-C_d test per ADC.
 
-**Naming (2026-11-24).** The disconnected interval is `T_l` (leakage), its added wait `Lag_l` / `lag_l_ns` and its CS period `T_CS,l`; they were called `T_e`, `Lag_e`, `T_CS,e` before. `R_l` is unchanged. The command is positional, so 1.11.0 and 1.12.0 accept the same command; 1.11.0 prints `lag_e_ns=` in its info line, 1.12.0 `lag_l_ns=`, and the application reads both. Saved files with the old names load unchanged.
+**Naming (2026-11-24).** The disconnected interval is `T_l` (leakage), its added wait `Lag_l` / `lag_l_ns` and its CS period `T_CS,l`; they were called `T_e`, `Lag_e`, `T_CS,e` before. `R_l` is unchanged. The command is positional, so 1.11.0 and 1.12.0 accept the same command; 1.11.0 prints `lag_e_ns=` in its info line, 1.12.0 `lag_l_ns=`, and the current application requires the `lag_l_ns` reply. Files with old names or earlier model/timing revisions are obsolete and refused. Repeat the measurement with firmware 1.12.0.
 
 ```text
 capv2 <adc> <channel> <park_frames> <pattern_frames> <lag_m_ns> <lag_l_ns> [<first_clock_delay_ns>]*
@@ -311,6 +311,27 @@ CRC or overruns, compare measured Tc/Toff/rates, and replay the file. The 11 Nov
 lost 87 chunks/97 sweeps after a valid drift prefix, without a recorded overrun or CRC error; the
 recording alone does not identify the layer that lost the bytes. Filtering reduces transport and
 host processing load; a hardware retest must establish whether it eliminates that failure.
+
+## Host array identity and result formats (2026-12-04)
+
+The host confirms printed array labels on every connection and locks them during
+runs. New 7953 measurements/results carry `array_labels`, with `connector` and
+`array_label` per route/package. Connector 1 feeds ADCs 1/2; connector 2 feeds ADCs
+3/4. Results and calibration keys branch by connector and label. Returning an array
+restores compatible results; moving it requires fresh fits at the new connector.
+Firmware and continuous capture protocol 1 are unchanged by this host metadata.
+
+Earlier 7953 formats are **obsolete**, refused and preserved unchanged. Raw is now
+`captest-raw-3`; results/baseline/SensorParams/force-inputs/offstate/calibration/trial/
+display use version 2; offstate-comparison/press-polarity use version 3. V2 session,
+record and parameter files use format/schema 2 and current model/timing revisions.
+There is no rev-1-to-`k_cd=0`, old interval-name or old force recording migration.
+ADC124 retains raw 2, results 1 and baseline 1. See the CapTest README for UI/CLI use.
+
+Hardware validation remains pending: confirm labels, acquire both arrays, swap them
+while stopped, verify fresh fits are needed on the new connectors, then return them
+and verify compatible results reappear. Inspect JSON labels and the Force Display
+CSV metadata line. Automated tests exercise this identity path on simulators.
 
 ## Burst packet (protocol version 1, little-endian)
 

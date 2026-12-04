@@ -20,7 +20,7 @@ MODEL = off.OffStateModel(off.KIND_ZERO_TARGET, off.QUAL_QUALIFIED, TAU)
 
 def alt_burst(extra_ns, leak=TAU, n=400, ref=REF, gap_long=7500, seed=5):
     cfg = SimConfig(leak_tau_s=leak, noise_lsb=1.0, seed=seed, alt_off_extra_ns=extra_ns)
-    device = SimulatedDevice(cfg, r_bias_table=Settings().bias)
+    device = SimulatedDevice(cfg, r_bias_table=Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).bias)
     burst = device._generate_alternate(ref[0], ref[1], n, 200, 200, 25, 1, 1, gap_long)
     burst = protocol.decode_burst_packet(protocol.encode_burst_packet(burst))
     return device, burst
@@ -72,7 +72,7 @@ def test_an_independent_bound_can_make_the_neglected_loss_negligible_or_not():
 
 
 def test_settings_carry_applied_models_per_channel_and_only_when_set():
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     assert "off_states" not in settings.to_json()
     settings.off_states["2:0"] = MODEL.to_json()
     analysis = settings.analysis()

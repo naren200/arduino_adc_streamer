@@ -150,7 +150,7 @@ def test_simulator_end_to_end_recovery():
     client = CapTestClient(SimLink(device))
     setup = vt.V2TestSetup(routes=[(2, 5)], repeats=2, pilot=False,
                            conditions=vt.build_matrix(vt.preset_conditions("production", [20_000_000])))
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     vt.run_session(client, session, clock=clock, store=False,
                    bias_lookup=lambda a, c: (device.r_actual["%d:%d" % (a, c)], "sim"))
     fit = session.fits[(2, 5)]

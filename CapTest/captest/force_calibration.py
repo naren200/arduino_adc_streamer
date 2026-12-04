@@ -5,7 +5,7 @@ a whole sequence: unloaded baseline, placement of one known mass, hold, removal,
 settle. The same accumulator runs through all of it; the explicit marks (placement, hand
 clear, removal, hand clear) decide the windows, never an automatic reset.
 
-Records are ``captest-force-calibration-1``: one file per (board instance, layout hash, group,
+Records are ``captest-force-calibration-2``: one file per (board instance, layout hash, group,
 capture signature, mounting), so saving PZT1 never overwrites PZT3, the other array's PZT1,
 or the same package at another sampling rate.
 """
@@ -27,8 +27,9 @@ import numpy as np
 
 from . import force_model as fm
 from .force_export import ForceExportError, ForceInputs, sanitize
+from . import array_labels as arrays
 
-SCHEMA = "captest-force-calibration-1"
+SCHEMA = "captest-force-calibration-2"
 RANGE_POLICY = "analysis_window_v2"
 LEGACY_RANGE_POLICY = "full_capture_v1"
 MASSES_G = (20, 50, 100, 200)
@@ -74,6 +75,7 @@ class Capture:
     samples: Dict[Channel, dict]                  # ref -> {t, volts, tc, valid(optional)}
     span_volts: float = 2.5
     source: str = ""                              # capture id / raw file this came from
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
 
     def routes(self) -> List[Channel]:
         return list(self.samples)
@@ -100,6 +102,7 @@ class Capture:
                 if name in d:
                     arrays[name + "_" + tag] = np.asarray(d[name])
         arrays["meta"] = np.array(json.dumps({"span_volts": self.span_volts, "source": self.source,
+                                              "array_labels": self.array_labels,
                                               "routes": [list(r) for r in self.samples]}))
         path = Path(path)
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -135,7 +138,7 @@ class Capture:
                 for name in ("generation", "vmid_volts"):
                     if name + "_" + tag in z:
                         samples[tuple(ref)][name] = z[name + "_" + tag]
-        return cls(samples, meta["span_volts"], meta["source"])
+        return cls(samples, meta["span_volts"], meta["source"], meta.get("array_labels", {"1": None, "2": None}))
 
 
 @dataclass
@@ -717,10 +720,16 @@ class CalibrationKey:
     group_id: str
     capture_signature: str
     mounting: str = ""
+    connector: int = 0
+    array_label: str = ""
+
+    def __post_init__(self):
+        if not self.connector:
+            self.connector = int(self.group_id[1])
 
     def digest(self) -> str:
         text = "|".join([self.board_instance, self.layout_hash, self.group_id,
-                         self.capture_signature, self.mounting])
+                         self.capture_signature, self.mounting, str(self.connector), self.array_label])
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
     def filename(self) -> str:
@@ -730,7 +739,7 @@ class CalibrationKey:
     def to_json(self) -> dict:
         return {"board_instance": self.board_instance, "layout_hash": self.layout_hash,
                 "group_id": self.group_id, "capture_signature": self.capture_signature,
-                "mounting": self.mounting}
+                "mounting": self.mounting, "connector": self.connector, "array_label": self.array_label}
 
 
 def build_record(key: CalibrationKey, *, array: int, pzt: str, d33_initial: float,
@@ -785,7 +794,7 @@ def build_record(key: CalibrationKey, *, array: int, pzt: str, d33_initial: floa
                     "reason": s.reason, "attempts": s.attempts} for s in wizard.steps]
                   if wizard else []),
     }
-    return record
+    return arrays.stamp(record, {str(a): key.array_label if a == array else None for a in (1, 2)}, array)
 
 
 def _fit_json(fit: fm.D33Fit) -> dict:
@@ -838,13 +847,15 @@ class CalibrationStore:
         for p in sorted(self.directory.glob("force_cal_*.json")) if self.directory.exists() else []:
             try:
                 out.append(read_record(p))
-            except CalibrationError:
-                continue
+            except CalibrationError as exc:
+                if str(exc).startswith("Obsolete"):
+                    out.append({"status": "obsolete", "file": p.name, "reason": str(exc)})
         return out
 
 
 def write_record(record: dict, path, *, exclusive=False) -> Path:
     path = Path(path)
+    arrays.protect_obsolete(path, SCHEMA)
     body = sanitize(record)
     body.pop("content_sha256", None)
     text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -882,9 +893,10 @@ def read_record(path) -> dict:
         if isinstance(exc, CalibrationError):
             raise
         raise CalibrationError("%s is not valid JSON: %s" % (path, exc)) from exc
-    if not isinstance(data, dict) or data.get("format") != SCHEMA:
-        raise CalibrationError("not a %s file" % SCHEMA)
-    if data.get("schema_version", 1) not in (1, 2, 3):
+    arrays.reject_obsolete_tree(data, Path(path).name, error=CalibrationError)
+    arrays.check_format(data, SCHEMA, Path(path).name, error=CalibrationError)
+    arrays.labels(data.get("array_labels"))
+    if data.get("schema_version") != 3:
         raise CalibrationError("unsupported calibration schema version")
     stored = data.pop("content_sha256", None)
     text = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -898,11 +910,14 @@ def read_record(path) -> dict:
 
 
 def compatibility(record: dict, *, board_instance: str, layout_hash: str, capture_signature: str,
-                  manifest_sha256: Optional[str] = None) -> List[str]:
+                  manifest_sha256: Optional[str] = None, array_labels=None) -> List[str]:
     """Why a saved record may not be applied as-is (empty = applicable). Stale or unsupported
     records are shown for review and never applied silently."""
     key = record["key"]
     problems = []
+    if array_labels is not None:
+        if arrays.labels(array_labels)[str(key["connector"])] != key["array_label"]:
+            problems.append("array label differs on connector %s" % key["connector"])
     if key["board_instance"] != board_instance:
         problems.append("board instance %r differs from %r" % (key["board_instance"], board_instance))
     if key["layout_hash"] != layout_hash:

@@ -192,7 +192,7 @@ def test_background_capture_uses_real_client_framing_and_can_restart(tmp_path):
     from captest.settings import Settings
     from captest.sim import SimConfig, SimLink, SimulatedDevice
 
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version="1.4.0"), clock=VirtualClock(),
                              r_bias_table=settings.bias)
     client = CapTestClient(SimLink(device))

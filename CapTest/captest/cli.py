@@ -49,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="TestBoard_7953: alternate = Vmid between samples (default, firmware 1.3.0), "
                         "burst = one connection per burst")
     p.add_argument("--settings", help="settings JSON to load")
+    p.add_argument("--array-labels", nargs=2, metavar=("CONNECTOR_1", "CONNECTOR_2"),
+                   help="7953: confirmed printed labels; use 'none' for not connected")
     p.add_argument("--save-settings", help="write the effective settings JSON")
     p.add_argument("--out", help="results JSON path")
     p.add_argument("--csv", help="results CSV path")
@@ -188,6 +190,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settings = Settings.for_board(board_id)
     if args.bursts:
         settings.bursts = args.bursts
+    if args.array_labels and board_id == DEFAULT_BOARD_ID:
+        from .array_labels import labels
+        try:
+            settings.array_labels = labels({str(c): None if label.lower() == "none" else label
+                                            for c, label in enumerate(args.array_labels, 1)})
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    elif args.simulate and board_id == DEFAULT_BOARD_ID and not any(settings.array_labels.values()):
+        settings.array_labels = {"1": "SIM-1", "2": "SIM-2"}
     if args.discharge_ms is not None:
         settings.discharge_ms = args.discharge_ms
     if args.samples:
@@ -272,7 +283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(_vinf_table(readings, driver))
         if args.csv:
             path = resolve_output(args.csv, settings.board_id)
-            runner.write_vinf_csv(readings, driver, path)
+            runner.write_vinf_csv(readings, driver, path, array_labels=settings.array_labels)
             print("Wrote", path, file=sys.stderr)
             args.csv = None
         if any(not (r.alt_bursts or r.bursts) for r in readings):

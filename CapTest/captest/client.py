@@ -308,14 +308,14 @@ class CapTestClient:
         return values
 
     def v2_record(self, adc: int, channel: int, park_frames: int, pattern_frames: int, lag_m_ns: int,
-                  lag_e_ns: int, first_clock_delay_ns: Optional[int] = None, expected_s: float = 1.0,
+                  lag_l_ns: int, first_clock_delay_ns: Optional[int] = None, expected_s: float = 1.0,
                   should_cancel=None, poll_s: float = 0.25):
         """Run one capv2 transient and return (V2Record, chunks, info line). Cancelling raises
         V2Cancelled (the board parks, no record is sent). A failed transfer is acknowledged
         #NOT_OK but still returns the frames recorded so far (flag INCOMPLETE)."""
         from . import v2_protocol
 
-        text = v2_protocol.format_v2_command(adc, channel, park_frames, pattern_frames, lag_m_ns, lag_e_ns,
+        text = v2_protocol.format_v2_command(adc, channel, park_frames, pattern_frames, lag_m_ns, lag_l_ns,
                                              first_clock_delay_ns)
         ok, comments = self._await_long_reply(text, expected_s, should_cancel, poll_s, "capv2",
                                               V2Cancelled, "v2 measurement cancelled")

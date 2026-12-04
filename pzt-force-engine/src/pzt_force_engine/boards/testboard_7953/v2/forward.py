@@ -17,7 +17,7 @@ from about 0.1 V to Vmid settle faster far from V_inf than a constant gamma allo
 grows linearly towards 0 V (junction-like MUX/ADC capacitance) removes that structure. It is
 evaluated at the sensor voltage V_t just before the reconnection (first order: one capacitance
 per step, no integral over the charge-sharing swing). ``k_cd = 0`` is the constant-C_d model of
-revision 1 exactly, so revision-1 parameters load as k_cd = 0. ``a`` is evaluated
+revision 1 exactly. Earlier parameter files are obsolete and refused. ``a`` is evaluated
 as exp(log a), so extreme exponents never overflow; an exponent beyond the float64 range
 underflows to a = 0 and is reported by :func:`sensitivity_report` because the parameters
 no longer influence the prediction there.
@@ -35,8 +35,8 @@ from typing import Dict, Tuple, Union
 import numpy as np
 
 MODEL_REVISION = "testboard7953-v2-redistribution-rc-2"
-# Revision 1 is the constant-C_d model (k_cd = 0); its parameter files load unchanged.
-SUPPORTED_MODEL_REVISIONS = ("testboard7953-v2-redistribution-rc-1", MODEL_REVISION)
+# Earlier voltage model records are obsolete.
+SUPPORTED_MODEL_REVISIONS = (MODEL_REVISION,)
 DEFAULT_R_L_OHM = 10e9
 DEFAULT_V_CD_REF_V = 1.25          # nominal Vmid (Vref / 2) of TestBoard_7953
 # exp(-x) is 0.0 in float64 once x exceeds about 745.13; below it the factor is a

@@ -451,10 +451,17 @@ class MeasurementSession:
         return apply_start_voltage(self.results, self.driver.shared_node, self.driver.vmid_volts)
 
     # --------------------------------------------------------------- run modes
+    def _require_array_routes(self, channels):
+        if self.settings.board_id == DEFAULT_BOARD_ID:
+            from .array_labels import require_connected, connector_for_adc
+            for ref in channels:
+                require_connected(self.settings.array_labels, connector_for_adc(ref[0]))
+
     def measure_channel(self, channel: Channel, bursts: Optional[int] = None,
                         enforce_discharge: bool = False) -> ChannelResult:
         """Measure one channel M times (manual 'Measure this channel now')."""
         channel = tuple(channel)
+        self._require_array_routes([channel])
         count = bursts or self.settings.bursts
         self.refresh_boot()                    # freshness needs the boot id (and its saved record)
         since_first = self.since_last_s(channel)
@@ -595,6 +602,7 @@ class MeasurementSession:
                 if ref not in channels:
                     channels.append(ref)
         per_channel: Dict[Channel, List[capfit.Measurement]] = {c: [] for c in channels}
+        self._require_array_routes(channels)
         since_first: Dict[Channel, Optional[float]] = {}
         fresh_first: Dict[Channel, bool] = {}
         done = 0
@@ -780,10 +788,16 @@ def vinf_rows(readings: Sequence[capfit.VinfReading], driver: BoardDriver) -> Li
     return rows
 
 
-def write_vinf_csv(readings: Sequence[capfit.VinfReading], driver: BoardDriver, path) -> None:
+def write_vinf_csv(readings: Sequence[capfit.VinfReading], driver: BoardDriver, path, *, array_labels=None) -> None:
     import csv
 
     rows = vinf_rows(readings, driver)
+    if driver.id == DEFAULT_BOARD_ID:
+        from .array_labels import labels, route_identity
+        array_labels = labels(array_labels or {"1": None, "2": None})
+        for row, reading in zip(rows, readings):
+            row.update(route_identity(array_labels, reading.ref))
+            row.update(array_1_label=array_labels["1"], array_2_label=array_labels["2"])
     with open(path, "w", newline="", encoding="utf-8") as handle:
         if not rows:
             return
@@ -794,11 +808,13 @@ def write_vinf_csv(readings: Sequence[capfit.VinfReading], driver: BoardDriver, 
 
 def write_raw(bursts: Sequence[RawBurst], settings: Settings, path) -> None:
     """Raw packets for offline re-analysis. TestBoard_7953 files keep the first format
-    (`captest-raw-1`, one packet per entry); other boards store each packet once
+    (`captest-raw-3`, one packet per entry plus array identity); other boards store each packet once
     (`captest-raw-2`, packets shared by the channels read from them)."""
     if settings.board_id == DEFAULT_BOARD_ID:
-        payload = {"format": "captest-raw-1", "settings": json.loads(settings.to_json()),
-                   "bursts": [b.to_json() for b in bursts]}
+        from .array_labels import file_identity, route_identity
+        payload = {"format": "captest-raw-3", "board": settings.board_id,
+                   **file_identity(settings), "settings": json.loads(settings.to_json()),
+                   "bursts": [{**b.to_json(), **route_identity(settings.array_labels, b.ref)} for b in bursts]}
     else:
         packets: Dict[str, str] = {}
         entries = []
@@ -813,6 +829,9 @@ def write_raw(bursts: Sequence[RawBurst], settings: Settings, path) -> None:
         payload = {"format": "captest-raw-2", "board": settings.board_id,
                    "settings": json.loads(settings.to_json()), "packets": packets,
                    "bursts": entries}
+    if settings.board_id == DEFAULT_BOARD_ID:
+        from .array_labels import protect_obsolete
+        protect_obsolete(path, "captest-raw-3")
     Path(path).write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -820,8 +839,16 @@ def write_results_json(results: Sequence[ChannelResult], settings: Settings, pat
     rows = [r.row(settings.bias_tolerance) for r in results]
     payload = {"format": "captest-results-1", "settings": json.loads(settings.to_json()),
                "rows": rows}
+    if settings.board_id == DEFAULT_BOARD_ID:
+        from .array_labels import file_identity, route_identity
+        payload.update(format="captest-results-2", board=settings.board_id, **file_identity(settings))
+        for row, result in zip(rows, results):
+            row.update(route_identity(settings.array_labels, result.ref))
     if settings.board_id != DEFAULT_BOARD_ID:
         payload["board"] = settings.board_id
+    if settings.board_id == DEFAULT_BOARD_ID:
+        from .array_labels import protect_obsolete
+        protect_obsolete(path, "captest-results-2")
     Path(path).write_text(json.dumps(payload, indent=2, default=_json_default), encoding="utf-8")
 
 
@@ -829,6 +856,10 @@ def write_results_csv(results: Sequence[ChannelResult], settings: Settings, path
     import csv
 
     rows = [r.row(settings.bias_tolerance) for r in results]
+    if settings.board_id == DEFAULT_BOARD_ID:
+        from .array_labels import route_identity
+        for row, result in zip(rows, results):
+            row.update(route_identity(settings.array_labels, result.ref))
     with open(path, "w", newline="", encoding="utf-8") as handle:
         if not rows:
             return
@@ -848,7 +879,14 @@ def _json_default(value):
 def load_raw(path) -> Tuple[Settings, List[RawBurst]]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     fmt = data.get("format")
-    if fmt == "captest-raw-1":
+    from .array_labels import check_format, labels, check_entry, connector_for_adc
+    board = data.get("board", data.get("settings", {}).get("board_id", DEFAULT_BOARD_ID))
+    if board == DEFAULT_BOARD_ID:
+        check_format(data, "captest-raw-3", Path(path).name)
+        array_labels = labels(data.get("array_labels"))
+        for burst in data["bursts"]:
+            ref = RawBurst.from_json(burst).ref
+            check_entry(burst, array_labels, connector_for_adc(ref[0]))
         return Settings.from_dict(data["settings"]), [RawBurst.from_json(b) for b in data["bursts"]]
     if fmt == "captest-raw-2":
         packets = {k: base64.b64decode(v) for k, v in data["packets"].items()}

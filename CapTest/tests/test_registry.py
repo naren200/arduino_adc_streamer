@@ -49,7 +49,7 @@ def test_real_registry_validates():
 def test_descriptor_defaults_match_the_settings_dataclass():
     """The 7953 descriptor documents exactly the defaults of Settings()."""
     descriptor = json.loads((REGISTRY_FILE.parent / "boards" / "TestBoard_7953.json").read_text())
-    legacy = Settings()
+    legacy = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     for name, value in descriptor["defaults"].items():
         assert getattr(legacy, name) == value, name
     from captest import settings as settings_module
@@ -64,6 +64,7 @@ def test_every_descriptor_default_is_a_setting_and_every_field_has_a_widget_spec
     for entry in get_registry().enabled:
         defaults = entry.descriptor["defaults"]
         settings = Settings.for_board(entry.id)
+        settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
         for name, value in defaults.items():
             assert hasattr(settings, name), (entry.id, name)
             assert getattr(settings, name) == value

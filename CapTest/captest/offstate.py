@@ -24,6 +24,8 @@ are separate; a proposed or failed model is never applied automatically.
 
 from __future__ import annotations
 
+from . import array_labels as arrays
+
 import base64
 import hashlib
 import json
@@ -37,7 +39,7 @@ import numpy as np
 from . import force_model as fm
 from . import protocol
 
-SCHEMA = "captest-offstate-1"
+SCHEMA = "captest-offstate-2"
 
 KIND_ZERO_TARGET = "zero_target_exponential"
 KIND_EFFECTIVE = "effective_observation"
@@ -982,6 +984,8 @@ class OffStateRecord:
     def model(self) -> Optional[OffStateModel]:
         return self.fit.model() if self.fit and self.acquisition_complete else None
 
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
+
     def runtime(self) -> dict:
         """Compact companion data: runtime parameters, scope, revisions and statuses only."""
         model = self.model()
@@ -1000,7 +1004,9 @@ class OffStateRecord:
         return _clean(out)
 
     def to_json(self) -> dict:
-        return _clean({"format": SCHEMA, "ref": list(self.ref), "seed": self.seed,
+        if self.fit and self.fit.comparison:
+            arrays.stamp(self.fit.comparison, self.array_labels, arrays.connector_for_adc(self.ref[0]))
+        return arrays.stamp(_clean({"format": SCHEMA, "ref": list(self.ref), "seed": self.seed,
                        "settings": self.settings, "read_map": self.read_map, "plan": self.plan,
                        "conditions": [c.to_json() for c in self.conditions],
                        "failures": self.failures,
@@ -1009,12 +1015,13 @@ class OffStateRecord:
                        "qualification_status": self.qualification_status,
                        "application_status": self.application_status,
                        "applied_revision": self.applied_revision,
-                       "measured_at": self.measured_at, "firmware": self.firmware})
+                       "measured_at": self.measured_at, "firmware": self.firmware}), self.array_labels)
 
     @classmethod
     def from_json(cls, data: dict) -> "OffStateRecord":
-        if data.get("format") != SCHEMA:
-            raise OffStateError("not a %s record" % SCHEMA)
+        arrays.reject_obsolete_tree(data, error=OffStateError)
+        arrays.check_format(data, SCHEMA, error=OffStateError)
+        arrays.labels(data.get("array_labels"))
         rec = cls(tuple(int(x) for x in data["ref"]),
                   [OffCondition.from_json(c) for c in data.get("conditions", [])],
                   data.get("plan", []), int(data.get("seed", 0)), data.get("settings", {}),
@@ -1024,6 +1031,7 @@ class OffStateRecord:
                   data.get("application_status", APPLY_NOT_APPLIED),
                   data.get("applied_revision", ""), data.get("measured_at", ""),
                   data.get("firmware", ""), data.get("failures", []))
+        rec.array_labels = arrays.labels(data["array_labels"])
         if rec.fit and rec.fit.status in (QUAL_QUALIFIED, QUAL_BOUNDED) and not rec.acquisition_complete:
             # Older files could label a failed partial acquisition as qualified.
             # Preserve the original file; refuse its candidate when loading it.
@@ -1051,6 +1059,7 @@ def manifest_entry(record: OffStateRecord, evidence=None) -> dict:
 
 def record_from_manifest(entry: dict) -> OffStateRecord:
     """Restore measured results for review/explicit application, never auto-apply."""
+    arrays.check_format(entry, SCHEMA, error=OffStateError)
     body = {**entry, "format": SCHEMA,
             "measured_at": entry.get("measured_at") or entry.get("runtime", {}).get("measured_at", "")}
     record = OffStateRecord.from_json(body)

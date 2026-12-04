@@ -9,6 +9,8 @@ GUI never moves a window. Capturing never depends on plotting: ``tick`` only rea
 
 from __future__ import annotations
 
+from . import array_labels as arrays
+
 import functools
 import copy
 import math
@@ -159,7 +161,7 @@ class ForceCalibrationController:
         self._linear_last_check_s = 0.
         self._linear_rate_budget = None
         key = fc.CalibrationKey(board_instance, group_map.layout_hash, group_id,
-                                self.signature(), mounting)
+                                self.signature(), mounting, self.group.array, forces.data["array_labels"][str(self.group.array)])
         self.key = key
 
     def _current_leakage_models(self):
@@ -437,7 +439,7 @@ class ForceCalibrationController:
                 "purpose": self.capture_purpose,
                 "signature": self.signature(), "electrical_manifest_sha256": self._electrical_hash,
                 "model_revision": self.model_revision(), "reference_kind": "polarity_only" if polarity_test else self.reference_kind}
-        self._evidence = {"format": "captest-force-trial-1", "session_id": self._session_id,
+        self._evidence = {"format": "captest-force-trial-2", "session_id": self._session_id,
                           "created": fc._now(), "raw_file": str(path) if path else "",
                           **meta, "models": {str(r): asdict(m) for r, m in self.models.items()},
                           "electrical_package": copy.deepcopy(self.forces.latest(self.group.group_id)),
@@ -455,6 +457,8 @@ class ForceCalibrationController:
                           "linear_pretest": linear_pretest,
                           "checking_frozen_drift": self._checking_frozen_drift,
                           "exploratory_reasons": list(problems)}
+        arrays.stamp(self._evidence, self.forces.data["array_labels"], self.group.array)
+        meta.update(array_labels=self.forces.data["array_labels"], **arrays.entry_identity(self.forces.data["array_labels"], self.group.array))
         self._persist("starting")
         self.session = CaptureSession(self.client, self.scan, self.group.refs,
                                       record_path=path, span_volts=self.settings.vref,
@@ -641,6 +645,8 @@ class ForceCalibrationController:
                 self._evidence["companion_sha256"] = fc.Capture(
                     result.samples, self.settings.vref, result.raw_file).save(companion)
                 self._evidence["companion"] = companion.name
+            record.setdefault("format", "captest-startup-drift-1")
+            arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
             self.last_unloaded = record
             self._evidence["unloaded_measurement"] = record
             self._persist("unloaded_" + record["status"], result=result)
@@ -664,6 +670,7 @@ class ForceCalibrationController:
             max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
             polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
             min_settle_s=force_zero.UNLOADED_SETTLE_S)
+        arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         record.update(training_mode="continuous_to_weight" if self._linear_pretest else "unloaded_only",
                       minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
                       rate_error_budget_n_per_s=self._linear_rate_budget/abs(self.d33_initial))
@@ -709,6 +716,8 @@ class ForceCalibrationController:
         self._persist("capturing")
 
     def _set_unloaded_correction(self, record, *, allow_running=False):
+        if record:
+            arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         if self.session is not None and not allow_running:
             raise SessionError("finish capture before changing the unloaded correction")
         if record and (record["model_basis"] != self.base_model_revision() or record["signature"] != self.signature()):
@@ -786,7 +795,8 @@ class ForceCalibrationController:
                 row.update(status="unclear", suggested_sign=None)
                 row["reasons"].extend(reasons or ["incomplete press/release"])
                 row.setdefault("range", fm.range_report(model, result.samples.get(ref, {}).get("volts", []), span_volts=self.settings.vref))
-        report.update(format="captest-press-polarity-2", automatic=True, phase="complete",
+        arrays.stamp(report, self.forces.data["array_labels"], self.group.array)
+        report.update(format="captest-press-polarity-3", automatic=True, phase="complete",
             group_id=self.group.group_id, created=fc._now(), model_revision=self.model_revision(),
             capture_file=result.raw_file, capture_sha256=result.raw_sha256,
             sidecar=str(self._sidecar) if self._sidecar else "", reasons=reasons)
@@ -892,6 +902,7 @@ class ForceCalibrationController:
                 trial.flags.append("VD_NOISY_ADC%d" % adc)
 
     def _save_companion(self, trial: fc.TrialResult, capture: fc.Capture) -> None:
+        capture.array_labels = dict(self.forces.data["array_labels"])
         if self.results_dir is None:
             return
         name = Path(trial.capture_file).with_suffix(".npz") if trial.capture_file else None
@@ -1396,7 +1407,7 @@ class ForceCalibrationController:
             record["tested_domain"] = record.pop("validated_domain")
             record["tested_range"] = record.pop("validated_range")
             record["tested_range"]["note"] = "Held-out tested range; force validation has not passed all acceptance checks"
-        return record
+        return arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
 
     def save(self, store: fc.CalibrationStore) -> Path:
         previous = store.load(self.key)

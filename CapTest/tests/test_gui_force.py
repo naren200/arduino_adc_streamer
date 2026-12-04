@@ -106,7 +106,7 @@ def test_tab_exists_for_the_7953_with_all_ten_packages(window):
     panel = window.force_panel
     assert panel is not None
     assert window.tabs.indexOf(panel) >= 0 and window.tabs.tabText(window.tabs.indexOf(panel)) == "Force Calibration"
-    assert [panel.array_combo.itemText(i) for i in range(panel.array_combo.count())] == ["Array 1", "Array 2"]
+    assert [panel.array_combo.itemText(i) for i in range(panel.array_combo.count())] == ["Array 1 (TEST-1)", "Array 2 (TEST-2)"]
     assert sorted(panel.pzt_combo.itemText(i) for i in range(panel.pzt_combo.count())) == [
         "PZT1", "PZT3", "PZT5", "PZT6", "PZT7"]
     panel.pzt_combo.setCurrentIndex(panel.pzt_combo.findText("PZT1"))
@@ -187,7 +187,7 @@ def test_export_button_is_in_the_data_group_and_uses_the_dialog(window, app, tmp
 
 def test_load_refuses_a_damaged_file(window, tmp_path):
     bad = tmp_path / "bad.json"
-    bad.write_text('{"format": "captest-force-inputs-1"}', encoding="utf-8")
+    bad.write_text('{"format": "captest-force-inputs-2"}', encoding="utf-8")
     assert not window.force_panel.load_inputs(bad)
     assert "refused" in window.log_view.toPlainText()
 

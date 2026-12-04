@@ -5,7 +5,10 @@ workspace. Board work runs as an ordinary MainWindow job (captest/v2_test.py).""
 
 from __future__ import annotations
 
+from .result_files import open_result_file
+
 import math
+import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -561,7 +564,10 @@ class V2TestPanel(QtWidgets.QWidget):
                                    "another)." % ", ".join("A%d:%d" % tuple(r) for r in missing))
                 return False
         w = self.window
-        session = vt.V2Session(w.driver.id, float(w.settings.vref), setup, board_instance=w.port_in_use or "")
+        if not w.connected_arrays.ready(setup.routes):
+            return False
+        session = vt.V2Session(w.driver.id, float(w.settings.vref), setup, board_instance=w.port_in_use or "",
+                               array_labels=w.settings.array_labels)
         for snap in self.loaded.values():
             session.set_loaded(snap)
         restore = int(w.settings.spi_clock_hz)
@@ -596,6 +602,7 @@ class V2TestPanel(QtWidgets.QWidget):
     def job_finished(self, value, error: str) -> None:
         kind, self.running = self.running, None
         if isinstance(value, vt.V2Session):
+            self._save_latest()
             self._show_message("Run finished: %d transients saved in %s" % (len(value.transients), value.folder))
         elif isinstance(value, vt.ComparisonResult):
             self._show_message(value.label)
@@ -605,6 +612,16 @@ class V2TestPanel(QtWidgets.QWidget):
                                                            error or "stopped"))
         self._refresh_views()
         self.refresh_state()
+
+    def _save_latest(self):
+        if self.session is None:
+            return
+        try:
+            from . import sensor_groups
+            layout = sensor_groups.resolve(self.window.driver.force_board_profile)
+            v2_io.save_latest(self.session, layout.layout_hash, simulated=self.window.sim_check.isChecked())
+        except (OSError, ValueError, v2_io.V2IoError) as exc:
+            self._show_message("Could not save latest V2 parameters: %s" % exc)
 
     def _on_transient(self, t: vt.V2Transient) -> None:
         self._refresh_views(select_last=True)
@@ -621,6 +638,8 @@ class V2TestPanel(QtWidgets.QWidget):
         return True
 
     def _analyse(self, kind: str) -> Optional[v2_fit.FitResult]:
+        if self.window.session is not None and not self.window.connected_arrays.ready():
+            return None
         if not self._require_session():
             return None
         route = self.selected_route() or self.session.transients[0].route
@@ -649,6 +668,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self._refresh_snapshots()
         self._refresh_views()
         self._show_message("%s A%d:%d: %s" % (kind.capitalize(), route[0], route[1], result.summary()))
+        self._save_latest()
         return result
 
     def test_shared_cd(self) -> Optional[v2_fit.SharedCdResult]:
@@ -695,7 +715,7 @@ class V2TestPanel(QtWidgets.QWidget):
 
     def load_parameters(self, path=None, mapping_ok: bool = False) -> bool:
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load v2 parameters", str(vt.output_root(self.window.driver.id)),
+            path, _ = open_result_file(self, "Load v2 parameters", str(vt.output_root(self.window.driver.id)),
                                                             "v2 parameters (*.json)")
         if not path:
             return False
@@ -705,6 +725,13 @@ class V2TestPanel(QtWidgets.QWidget):
             return False
         try:
             record = v2_io.load_parameters(path)
+            from .array_labels import connector_for_adc
+            saved_labels = json.loads(record.snapshot_json)["array_labels"]
+            connector = str(connector_for_adc(route[0]))
+            if (self.window.session is not None and
+                    saved_labels[connector] != self.window.settings.array_labels[connector]):
+                raise ModelError("parameters were fitted on array %s, connector %s now has %s" %
+                                 (saved_labels[connector], connector, self.window.settings.array_labels[connector]))
             mapped = None
             try:
                 entry = record.route(*route)
@@ -769,6 +796,8 @@ class V2TestPanel(QtWidgets.QWidget):
         self.loaded_label.setText(head + "Per channel: " + "; ".join(parts))
 
     def save_parameters(self, path=None) -> Optional[str]:
+        if self.window.firmware_is_ready() and not self.window.connected_arrays.ready():
+            return None
         snap = self.current_snapshot()
         if snap is None:
             return None
@@ -779,7 +808,8 @@ class V2TestPanel(QtWidgets.QWidget):
         if not path:
             return None
         try:
-            v2_io.save_parameters(path, [snap], board_instance=self.session.board_instance, vref=self.session.vref)
+            v2_io.save_parameters(path, [snap], board_instance=self.session.board_instance, vref=self.session.vref,
+                                  array_labels=self.session.array_labels)
         except (OSError, ModelError) as exc:
             self._show_message("Could not save parameters: %s" % exc)
             return None
@@ -809,7 +839,7 @@ class V2TestPanel(QtWidgets.QWidget):
         if self.is_busy():
             return False
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open v2_test session",
+            path, _ = open_result_file(self, "Open v2_test session",
                                                             str(vt.output_root(self.window.driver.id)),
                                                             "v2_test session (session.json)")
         if not path:

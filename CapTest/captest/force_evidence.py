@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .force_export import sanitize
+from .array_labels import check_format, labels, reject_obsolete_tree
 
 
 def digest(value) -> str:
@@ -17,6 +18,9 @@ def digest(value) -> str:
 
 def write_json(path, value) -> Path:
     path = Path(path)
+    from .array_labels import protect_obsolete
+    if value.get("format"):
+        protect_obsolete(path, value["format"])
     path.parent.mkdir(parents=True, exist_ok=True)
     body = sanitize(value)
     body.pop("content_sha256", None)
@@ -39,6 +43,7 @@ def read_json(path) -> dict:
         raise ValueError("non-finite JSON value: " + value)
     with open(path, encoding="utf-8") as handle:
         body = json.load(handle, parse_constant=refuse)
+    reject_obsolete_tree(body, Path(path).name)
     expected = body.pop("content_sha256", None)
     if expected != digest(body):
         raise ValueError("trial evidence hash mismatch")
@@ -53,8 +58,8 @@ def replay_trial(path, analysis_index=-1):
     """
     from . import capture, force_model as fm, force_calibration as fc, force_zero
     body = read_json(path)
-    if body.get("format") != "captest-force-trial-1":
-        raise ValueError("not CapTest trial evidence")
+    check_format(body, "captest-force-trial-2", Path(path).name)
+    labels(body.get("array_labels"))
     raw = Path(body["raw_file"])
     if not raw.exists():
         raw = Path(path).parent / raw.name

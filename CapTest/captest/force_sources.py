@@ -21,6 +21,14 @@ def merge_measurements(previous, results, group_map, settings, *, board_instance
     inputs = (fx.ForceInputs(copy.deepcopy(previous.data)) if compatible else
               fx.ForceInputs.new(group_map, settings, board_instance=board_instance,
                                  simulated=simulated, firmware=firmware))
+    if (previous is not None and not compatible
+            and previous.data["provenance"]["origin"] == origin
+            and previous.data["provenance"]["board_instance"] == board_instance):
+        previous = fx.ForceInputs(copy.deepcopy(previous.data))
+        previous._store_branches()
+        inputs.data["branches"] = copy.deepcopy(previous.data["branches"])
+        inputs.data["raw_packets"] = copy.deepcopy(previous.data["raw_packets"])
+    inputs.activate_labels(settings.array_labels)
     changed = []
     for group in group_map.ordered():
         mine = fx.results_for_group(results, group)
@@ -58,7 +66,7 @@ def measurement_text(provenance):
     if not end:
         return "Electrical measurement time: unavailable."
     if not any(provenance.get("captest_route_times", {}).values()):
-        return "Electrical record (UTC): %s; legacy acquisition time unverified." % end
+        return "Electrical measurement time: unavailable (no channel acquisition times)."
     period = "%s to %s" % (start, end) if start and start != end else end
     incomplete = "; some channel times unavailable" if not provenance.get("captest_times_complete") else ""
     return "Electrical measurement (UTC): %s%s; revision %s." % (

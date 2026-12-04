@@ -2,18 +2,15 @@
 
 Layout under the board results root (``CapTest/Results/<board>/v2_test/``)::
 
-    <date>/<time>_session/session.json          captest-7953-v2-session-1
-    <date>/<time>_session/records/<name>.json   captest-7953-v2-record-1 (lossless raw chunks)
+    <date>/<time>_session/session.json          captest-7953-v2-session-2
+    <date>/<time>_session/records/<name>.json   captest-7953-v2-record-2 (lossless raw chunks)
     <date>/<time>_session/export/...            CSV and plot exports
 
 A record file keeps the exact CV chunks (hex), the info line, the firmware's switch-timing
 characterisation (``switch_timing``, capv2timing) and the firmware version, so every analysis can
-be reproduced offline with the same timing information: ``load_session`` decodes the chunks again
-and re-analyses them with the saved setup. A record saved before the current timing revision keeps
-its original timing as an identifiable legacy estimate (``V2Transient.legacy_timing``) and is
-re-analysed with the current switch-delay estimate; the record file and earlier analysis revisions
-are never rewritten. Files written before the T_e -> T_l rename load unchanged. Parameter files use
-the engine's v2 schema (``captest-7953-v2-params-1``) and are written atomically.
+be reproduced offline with the same timing information. Earlier formats, old interval
+names and earlier model/timing revisions are obsolete and refused without modifying the files.
+Parameter files use the engine's schema 2 and are written atomically.
 """
 
 from __future__ import annotations
@@ -37,12 +34,13 @@ from pzt_force_engine.boards.testboard_7953.v2.forward import MODEL_REVISION, El
 from pzt_force_engine.boards.testboard_7953.v2.switch_delay import SWITCH_DELAY_REVISION
 from pzt_force_engine.boards.testboard_7953.v2.timing import SWITCH_EDGE_CONVENTION, TIMING_REVISION
 
+from . import array_labels as arrays
 from . import v2_protocol
 from . import v2_test as vt
 
-SESSION_FORMAT = "captest-7953-v2-session-1"
-RECORD_FORMAT = "captest-7953-v2-record-1"
-SCHEMA_VERSION = 1
+SESSION_FORMAT = "captest-7953-v2-session-2"
+RECORD_FORMAT = "captest-7953-v2-record-2"
+SCHEMA_VERSION = 2
 
 
 class V2IoError(Exception):
@@ -69,6 +67,10 @@ def _clean(value):
 
 def atomic_write_text(path: Path, text: str) -> None:
     path = Path(path)
+    if path.exists() and path.suffix == ".json":
+        doc = json.loads(text)
+        if doc.get("format"):
+            arrays.protect_obsolete(path, doc["format"])
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -118,6 +120,7 @@ def record_document(t: "vt.V2Transient") -> dict:
     doc = {
         "format": RECORD_FORMAT, "schema_version": SCHEMA_VERSION, "board_backend_version": "v2",
         "voltage_model_revision": MODEL_REVISION,
+        "array_labels": arrays.labels(t.array_labels), **arrays.route_identity(t.array_labels, t.route),
         "route": list(t.route), "condition": asdict(cond),
         "purpose": t.purpose, "repeat": t.repeat, "attempt": t.attempt, "superseded": t.superseded,
         "started": t.started.isoformat(timespec="milliseconds"), "vref_v": t.vref,
@@ -168,8 +171,12 @@ def save_record(t: "vt.V2Transient", folder: Path) -> str:
 def load_record(path, setup: "vt.V2TestSetup") -> "vt.V2Transient":
     path = Path(path)
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if doc.get("format") != RECORD_FORMAT:
-        raise V2IoError("%s is not a v2 record" % path.name)
+    arrays.check_format(doc, RECORD_FORMAT, path.name, error=V2IoError)
+    arrays.labels(doc.get("array_labels"))
+    if doc.get("voltage_model_revision") != MODEL_REVISION or (doc.get("sclk") or {}).get("timing_revision") != TIMING_REVISION:
+        raise V2IoError("Obsolete: %s uses an earlier model/timing revision. Repeat the measurement." % path.name)
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        raise V2IoError("unsupported v2 record schema")
     chunks = [bytes.fromhex(h) for h in doc["chunks_hex"]]
     record = v2_protocol.decode_record(chunks)
     cond = vt.Condition.from_dict(doc["condition"])
@@ -177,26 +184,13 @@ def load_record(path, setup: "vt.V2TestSetup") -> "vt.V2Transient":
                           doc["repeat"], doc["attempt"], datetime.fromisoformat(doc["started"]), doc["vref_v"],
                           doc["r_m_ohm"], doc["r_m_source"], setup, doc.get("rest_s", 0.0), doc.get("history"),
                           switch_timing=doc.get("switch_timing"), firmware=doc.get("firmware"),
-                          legacy_timing=legacy_timing(doc))
+                          )
+    t.array_labels = arrays.labels(doc["array_labels"])
+    arrays.check_entry(doc, t.array_labels, arrays.connector_for_adc(t.route[0]))
     t.superseded = bool(doc.get("superseded"))
     t.path = str(path)
     t.fingerprint = fingerprint(path.read_text(encoding="utf-8"))
     return t
-
-
-def legacy_timing(doc: dict) -> Optional[dict]:
-    """The saved timing of a record written before the current timing revision (None when current).
-    Kept for provenance; the analysis is recalculated with the current switch-delay estimate."""
-    sclk = doc.get("sclk") or {}
-    if sclk.get("timing_revision") == TIMING_REVISION:
-        return None
-    saved = doc.get("analysis") or {}
-    fcd = sclk.get("cs_to_first_rising_ns", sclk.get("first_clock_delay_ns_sent"))
-    return {"method": "legacy_first_clock_delay", "timing_revision": sclk.get("timing_revision"),
-            "cs_to_first_rising_ns": fcd, "delta_mux_s": sclk.get("delta_mux_s", saved.get("delta_mux_s")),
-            "sclk_high_fraction": sclk.get("sclk_high_fraction"),
-            "saved_analysis_flags": saved.get("flags"), "saved_n_fit_transitions": saved.get("n_fit_transitions"),
-            "note": "timing as saved; the analysis was recalculated with the current switch-delay estimate"}
 
 
 # ------------------------------------------------------------------------------- session
@@ -211,10 +205,11 @@ def session_document(session: "vt.V2Session") -> dict:
                   "firmware": session.firmware, "capability": session.capability,
                   "boot_ids": sorted({"0x%08X" % t.record.boot_id for t in session.transients})},
         "adc": {"bits": 12, "code_denominator": vt.CODE_DENOMINATOR, "vref_v": session.vref},
+        "array_labels": arrays.labels(session.array_labels),
         "setup": session.setup.to_dict(),
         "routes": session.routes_info,
         "records": [{"file": os.path.relpath(t.path, session.folder) if t.path else "", "fingerprint": t.fingerprint,
-                     "route": list(t.route), "condition": t.condition.ident, "repeat": t.repeat,
+                     "route": list(t.route), **arrays.route_identity(session.array_labels, t.route), "condition": t.condition.ident, "repeat": t.repeat,
                      "attempt": t.attempt, "purpose": t.purpose, "superseded": t.superseded,
                      "flags": t.flags, "fit_exclusion": t.exclusion_reason()} for t in session.transients],
         "analyses": session.analyses,
@@ -229,8 +224,71 @@ def save_session(session: "vt.V2Session") -> str:
     if session.folder is None:
         session.folder = session_folder(session.board_id, session.created)
     path = Path(session.folder) / "session.json"
-    atomic_write_text(path, json.dumps(session_document(session), indent=1))
+    atomic_write_text(path, json.dumps(arrays.stamp(session_document(session), session.array_labels), indent=1))
     return str(path)
+
+
+LATEST_FORMAT = "captest-7953-v2-latest-1"
+
+
+def latest_path(board_instance="", simulated=False):
+    suffix = "_simulated" if simulated else ""
+    return vt.output_root("TestBoard_7953") / ("parameters_%s%s_latest.json" %
+                                                (vt.safe_name(board_instance) or "board", suffix))
+
+
+def save_latest(session, layout_hash, *, simulated=False):
+    """Persist connector/label branches; the active branch never replaces another array's fits."""
+    path = latest_path(session.board_instance, simulated)
+    if path.exists():
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        arrays.check_format(doc, LATEST_FORMAT, path.name, error=V2IoError)
+    else:
+        doc = {"format": LATEST_FORMAT, "branches": {}}
+    doc["array_labels"] = arrays.labels(session.array_labels)
+    for connector, label in session.array_labels.items():
+        if label is None:
+            continue
+        key = arrays.branch_key(connector, label)
+        context = {"board_instance": session.board_instance, "layout_hash": layout_hash,
+                   "voltage_model_revision": MODEL_REVISION}
+        previous = doc["branches"].get(key, {})
+        branch = dict(previous) if previous.get("context") == context else {
+            "context": context, "routes": {}, "history": [previous] if previous else []}
+        branch.update(arrays.entry_identity(session.array_labels, connector))
+        for revision in session.analyses:
+            if "route" not in revision or arrays.connector_for_adc(revision["route"][0]) != int(connector):
+                continue
+            route_key = "%d:%d" % tuple(revision["route"])
+            snap = session.snapshots.get(revision.get("snapshot_id"))
+            entry = {**arrays.entry_identity(session.array_labels, connector),
+                     "status": (revision.get("fit") or {}).get("status", "failed"),
+                     "snapshot": snap.as_dict() if snap else None, "analysis": revision}
+            old = branch["routes"].get(route_key)
+            if old == entry:
+                continue
+            if old:
+                branch.setdefault("history", []).append(old)
+            branch["routes"][route_key] = entry
+        doc["branches"][key] = branch
+    atomic_write_text(path, json.dumps(_clean(doc), indent=1))
+    return path
+
+
+def load_latest(array_labels, board_instance, layout_hash, *, simulated=False):
+    path = latest_path(board_instance, simulated)
+    if not path.exists():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    arrays.check_format(doc, LATEST_FORMAT, path.name, error=V2IoError)
+    result = {}
+    context = {"board_instance": board_instance, "layout_hash": layout_hash,
+               "voltage_model_revision": MODEL_REVISION}
+    for connector, label in arrays.labels(array_labels).items():
+        branch = doc["branches"].get(arrays.branch_key(connector, label), {})
+        if branch.get("context") == context:
+            result.update(branch.get("routes", {}))
+    return result
 
 
 def load_session(path) -> "vt.V2Session":
@@ -239,16 +297,20 @@ def load_session(path) -> "vt.V2Session":
     if path.is_dir():
         path = path / "session.json"
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if doc.get("format") != SESSION_FORMAT or doc.get("schema_version") != SCHEMA_VERSION:
+    arrays.check_format(doc, SESSION_FORMAT, path.name, error=V2IoError)
+    arrays.labels(doc.get("array_labels"))
+    if doc.get("schema_version") != SCHEMA_VERSION:
         raise V2IoError("%s is not a v2_test session (format %r)" % (path.name, doc.get("format")))
     if doc.get("board_backend_version") != "v2":
         raise V2IoError("session is not a v2 backend session")
+    if doc.get("voltage_model_revision") != MODEL_REVISION or doc.get("timing_revision") != TIMING_REVISION:
+        raise V2IoError("Obsolete: %s uses an earlier model/timing revision. Repeat the measurement." % path.name)
     setup = vt.V2TestSetup.from_dict(doc["setup"])
     board = doc.get("board", {})
     session = vt.V2Session(board.get("board_id", "TestBoard_7953"), float(doc["adc"]["vref_v"]), setup,
                            created=datetime.fromisoformat(doc["created"]), folder=path.parent,
                            board_instance=board.get("board_instance", ""), firmware=board.get("firmware", {}),
-                           capability=board.get("capability", {}))
+                           capability=board.get("capability", {}), array_labels=doc["array_labels"])
     session.routes_info = doc.get("routes", {})
     for entry in doc.get("records", []):
         file = path.parent / entry["file"]
@@ -267,9 +329,6 @@ def load_session(path) -> "vt.V2Session":
         snap = session.snapshots.get(snap_id)
         if snap is not None and "%d:%d" % tuple(snap.route) == route_key:
             session.loaded[route_key] = snap
-    if doc.get("timing_revision") != TIMING_REVISION:
-        session.notes.append("session saved with timing revision %s; records re-analysed with %s (saved analysis "
-                             "revisions kept)" % (doc.get("timing_revision"), TIMING_REVISION))
     by_path = {os.path.normcase(os.path.abspath(t.path)): t for t in session.transients}
     for item in doc.get("comparisons", []):
         t = by_path.get(os.path.normcase(os.path.abspath(path.parent / item["record"])))
@@ -284,7 +343,7 @@ def load_session(path) -> "vt.V2Session":
 # ------------------------------------------------------------------------- parameters
 
 def save_parameters(path, snapshots: List["vt.ParamSnapshot"], *, board_instance: str = "", vref: float = 2.5,
-                    notes: str = "") -> v2params.V2SensorParams:
+                    notes: str = "", array_labels=None) -> v2params.V2SensorParams:
     """Write the selected snapshots as a v2 parameter file (validated, atomic)."""
     routes = {}
     for snap in snapshots:
@@ -298,7 +357,7 @@ def save_parameters(path, snapshots: List["vt.ParamSnapshot"], *, board_instance
             extra={"snapshot_id": snap.id, "source": snap.source, "timing_revision": TIMING_REVISION})
     record = v2params.build_v2_params_record(routes, board_instance=board_instance, voltage_span_v=vref,
                                              revision=fingerprint(json.dumps(sorted(routes))),
-                                             created=datetime.now().isoformat(timespec="seconds"), notes=notes)
+                                             array_labels=array_labels, created=datetime.now().isoformat(timespec="seconds"), notes=notes)
     return v2params.save_v2_params(path, record)
 
 
@@ -316,7 +375,8 @@ def samples_csv_text(t: "vt.V2Transient", params: Optional[ElectricalParams] = N
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(["frame", "t_s", "role", "tag", "code", "volts", "one_step_v", "recursive_v", "residual_v",
-                     "t_l_s", "t_m_s", "in_fit_window", "excluded_reason", "fit_sample"])
+                     "t_l_s", "t_m_s", "in_fit_window", "excluded_reason", "fit_sample",
+                     "connector", "array_label", "array_1_label", "array_2_label"])
     roles = np.full(len(a.times_s), "", dtype=object)
     roles[:t.record.park_frames] = "vmid_pre_switch"
     roles[t.record.park_frames:t.record.park_frames + vt.LEAD] = "pipeline_vmid"
@@ -342,7 +402,9 @@ def samples_csv_text(t: "vt.V2Transient", params: Optional[ElectricalParams] = N
                 extra[5] = int(bool(a.fit_mask[j]))
                 extra[6] = a.fit_reason[j]
             extra[7] = int(k in fit_samples)
-        writer.writerow(row + extra)
+        identity = arrays.route_identity(t.array_labels, t.route)
+        writer.writerow(row + extra + [identity["connector"], identity["array_label"],
+                                      t.array_labels["1"], t.array_labels["2"]])
     return out.getvalue()
 
 
@@ -352,7 +414,8 @@ def summary_csv_text(session: "vt.V2Session") -> str:
     writer.writerow(["route", "purpose", "condition", "scenario", "spi_hz_actual", "lag_m_us", "lag_l_us", "repeat",
                      "attempt", "superseded", "v_vmid_v", "v_inf_v", "v_inf_sd_v", "settling", "startup_span_lsb",
                      "t_cs_l_mean_s", "t_cs_m_mean_s", "delta_mux_s", "delta_mux_uncertainty_s", "timing_method",
-                     "t_l_mean_s", "t_m_mean_s", "batch_check", "n_fit_transitions", "flags", "fit_exclusion"])
+                     "t_l_mean_s", "t_m_mean_s", "batch_check", "n_fit_transitions", "flags", "fit_exclusion",
+                     "connector", "array_label", "array_1_label", "array_2_label"])
     for t in session.transients:
         a = t.analysis
         writer.writerow(["%d:%d" % t.route, t.purpose, t.condition.ident, t.condition.scenario,
@@ -366,7 +429,9 @@ def summary_csv_text(session: "vt.V2Session") -> str:
                          "%.9g" % (float(np.mean(a.t_l)) if a.n_transitions else float("nan")),
                          "%.9g" % (float(np.mean(a.t_m)) if a.n_transitions else float("nan")),
                          (a.batch or {}).get("status", ""), int(a.fit_mask.sum()), "+".join(a.flags),
-                         t.exclusion_reason()])
+                         t.exclusion_reason(), arrays.connector_for_adc(t.route[0]),
+                         session.array_labels[str(arrays.connector_for_adc(t.route[0]))],
+                         session.array_labels["1"], session.array_labels["2"]])
     return out.getvalue()
 
 

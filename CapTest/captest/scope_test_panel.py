@@ -397,6 +397,9 @@ class ScopeTestPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------------------- run
     def start(self) -> bool:
+        if self.window.driver.id == "TestBoard_7953" and not self.window.connected_arrays.ready(
+                [(self.setup().adc, self.setup().channel)]):
+            return False
         if self.is_active() or not self._board_ready():
             return False
         modes = self.selected_modes()
@@ -448,6 +451,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
             run = st.run_scenario(session.client, setup, mode, board_id=board_id, vref=vref,
                                   r_bias_ohm=r_bias, restore_spi_hz=restore, should_stop=session.should_stop,
                                   log=session.on_log)
+            run.array_labels = dict(w.settings.array_labels)
             st.save_run(run)
             return run
 

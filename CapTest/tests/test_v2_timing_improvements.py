@@ -63,54 +63,25 @@ def bias(device):
 
 # ------------------------------------------------------------------ 1. T_e -> T_l compatibility
 
-def test_old_names_load():
-    cond = vt.Condition.from_dict({"spi_hz": 20_000_000, "lag_m_us": 2.0, "lag_e_us": 7.0, "scenario": "custom"})
-    assert cond.lag_l_us == 7.0 and "_l7us" in cond.ident
-    setup = vt.V2TestSetup.from_dict({"conditions": [{"spi_hz": 10_000_000, "lag_m_us": 1.0, "lag_e_us": 3.0}],
-                                      "fit_margin_samples": 8, "window_threshold_lsb": 3.0})
-    assert setup.conditions[0].lag_l_us == 3.0
-    info = vp.parse_v2_info("# capv2 layout=1 run=0x1 adc=2 channel=5 park=16 pattern=8 lag_m_ns=0 lag_e_ns=500 "
-                            "guard_ns=200 fcd_ns=25 spi_clock_hz=20000000 frames=24 chunks=1 frames_per_chunk=336")
-    assert info["lag_l_ns"] == 500 and info["pattern_cycles"] is None and info["ccr"] is None
-    snap = vt.ParamSnapshot.from_dict({"id": "x", "route": [2, 5], "c_pz_origin": "fit", "c_d_origin": "fit",
-                                       "params": {"c_pz_f": 8e-11, "c_d_f": 1.4e-11, "r_m_ohm": 4.7e5,
-                                                  "r_l_ohm": 1e10},
-                                       "t_e_range_s": [1e-6, 2e-6]})
-    assert snap.t_l_range_s == (1e-6, 2e-6)
+def test_old_names_are_refused():
+    with pytest.raises(vt.V2TestError, match="Obsolete"):
+        vt.Condition.from_dict({"spi_hz": 20_000_000, "lag_m_us": 2.0, "lag_e_us": 7.0})
+    with pytest.raises(vp.FormatError, match="Obsolete"):
+        vp.parse_v2_info("# capv2 lag_e_ns=500")
 
 
-def test_firmware_1_11_records_still_analyse():
-    client, device, _ = rig(firmware_version="1.11.0")
-    caps = client.v2_caps()
-    assert not vt.timing_supported(caps) and client.v2_timing(2) is None
-    t = acquire(client, vt.Condition(20_000_000, 2, 1), timing=False)
-    assert "lag_e_ns=" in t.info_line and t.info["lag_l_ns"] == 1000
-    a = t.analysis
-    assert a.switch.method == sd.METHOD_CONFIGURED and a.batch["status"] == "UNAVAILABLE"
-    assert vt.BATCH_TIMING_MISMATCH not in a.flags
-
-
-def test_legacy_record_keeps_its_timing_and_is_recalculated(tmp_path):
+def test_legacy_record_is_obsolete_and_untouched(tmp_path):
     client, device, _ = rig()
     t = acquire(client, vt.Condition(5_000_000, 0, 0))
     v2_io.save_record(t, tmp_path)
     path = Path(t.path)
     doc = json.loads(path.read_text())
-    # Rewrite it the way a 2026-11-23 file looked: old names, timing revision 1, 25 ns universal delay.
-    doc["condition"]["lag_e_us"] = doc["condition"].pop("lag_l_us")
-    doc["sclk"] = {"timing_revision": "testboard7953-v2-timing-1", "cs_to_first_rising_ns": 25,
-                   "sclk_high_fraction": 0.5, "delta_mux_s": 25e-9 + 1.5 / 5e6}
-    doc.pop("switch_timing")
+    doc["format"] = "captest-7953-v2-record-1"
     path.write_text(json.dumps(doc))
-    old = v2_io.load_record(path, vt.V2TestSetup())
-    assert old.legacy_timing["method"] == "legacy_first_clock_delay"
-    assert old.legacy_timing["delta_mux_s"] == pytest.approx(25e-9 + 1.5 / 5e6)
-    # Recalculated from the raw frames with the configuration-specific estimate (CCR from the info line).
-    assert old.analysis.switch.method == sd.METHOD_CONFIGURED
-    assert old.analysis.delta_mux_s > old.legacy_timing["delta_mux_s"] + 50e-9      # PCSSCK at 5 MHz ~ 100 ns
-    assert old.analysis.legacy_switch.legacy and "legacy timing kept" in vt.timing_report_text(old)
-    current = v2_io.load_record(Path(v2_io.save_record(t, tmp_path / "new")), vt.V2TestSetup())
-    assert current.legacy_timing is None and current.analysis.switch.method == sd.METHOD_MEASURED
+    before = path.read_bytes()
+    with pytest.raises(v2_io.V2IoError, match="Obsolete"):
+        v2_io.load_record(path, vt.V2TestSetup())
+    assert path.read_bytes() == before
 
 
 # ------------------------------------------------------------------ 2. loaded parameters per channel
@@ -120,7 +91,7 @@ def loaded_snapshot(route, c_pz, c_d, r_m):
 
 
 def test_loaded_parameters_never_cross_channels():
-    session = vt.V2Session("TestBoard_7953", 2.5, small_setup())
+    session = vt.V2Session("TestBoard_7953", 2.5, small_setup(), array_labels={"1": "TEST-1", "2": "TEST-2"})
     session.routes_info = {"2:5": {"r_m_ohm": 470e3, "r_m_source": "x"}, "2:6": {"r_m_ohm": 470e3, "r_m_source": "x"}}
     session.set_loaded(loaded_snapshot((2, 5), 80e-12, 14e-12, 470e3))
     cfg = vt.fit_config_for(session, (2, 5), c_pz_mode=vf.LOADED, c_pz_value_f=1e-9)
@@ -140,7 +111,7 @@ def test_multi_channel_run_uses_each_channels_loaded_values_and_refuses_missing(
     client, device, clock = rig()
     routes = [(2, 5), (2, 6)]
     setup = small_setup(routes=routes)
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     session.set_loaded(loaded_snapshot((2, 5), 81e-12, 14e-12, device.r_actual["2:5"]))
     with pytest.raises(vt.V2TestError, match="missing for A2:6"):
         vt.run_session(client, session, clock=clock, store=False, bias_lookup=bias(device),
@@ -161,7 +132,7 @@ def test_multi_channel_run_uses_each_channels_loaded_values_and_refuses_missing(
 def test_vmid_flags_exclude_records_and_block_acceptance():
     client, device, clock = rig(noise_lsb=1.0)
     setup = small_setup(conditions=vt.build_matrix(vt.preset_conditions("production", [20_000_000])), repeats=2)
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     vt.run_session(client, session, clock=clock, store=False, bias_lookup=bias(device))
     assert session.fits[(2, 5)].status == [vf.ACCEPTED]
     t = next(t for t in session.transients if t.usable_for_fit())
@@ -263,7 +234,11 @@ def test_analysis_marks_fit_samples_and_keeps_full_trace():
     assert abs(a.sensor_v[cutoff] - a.v_inf) <= 0.05 * abs(a.sensor_v[first] - a.v_inf)
     assert cutoff < a.settling.tail_start < len(a.sensor_v)    # tail recorded and used for V_inf
     csv = v2_io.samples_csv_text(t).splitlines()
-    assert csv[0].endswith("fit_sample") and sum(line.endswith(",1") for line in csv[1:]) == cutoff - first + 1
+    import csv as csv_module
+    rows = list(csv_module.reader(csv))
+    column = rows[0].index("fit_sample")
+    assert sum(row[column] == "1" for row in rows[1:]) == cutoff - first + 1
+    assert "array_label" in rows[0]
 
 
 # ------------------------------------------------------------------ 6. separately measured phase periods
@@ -312,7 +287,6 @@ def test_measured_estimate_matches_the_simulated_launch(spi_hz):
     truth = device.v2.true_delta_mux_s()
     assert abs(est.delta_mux_s - truth) <= est.uncertainty_s + 2e-9
     # The universal 25 ns is off by the configuration-specific part at slow clocks.
-    assert abs(t.analysis.legacy_switch.delta_mux_s - truth) > (10e-9 if spi_hz < 20_000_000 else 0)
 
 
 def test_instrumentation_overhead_is_removed():
@@ -382,7 +356,7 @@ def test_batch_check_across_counter_wrap():
 
 def test_timing_report_separates_kinds_and_round_trips(tmp_path):
     client, device, clock = rig()
-    session = vt.V2Session("TestBoard_7953", 2.5, small_setup())
+    session = vt.V2Session("TestBoard_7953", 2.5, small_setup(), array_labels={"1": "TEST-1", "2": "TEST-2"})
     vt.run_session(client, session, clock=clock, bias_lookup=bias(device))
     t = session.transients[0]
     report = vt.timing_report(t)
@@ -395,7 +369,7 @@ def test_timing_report_separates_kinds_and_round_trips(tmp_path):
     assert revision["methods"] == [sd.METHOD_MEASURED] and revision["timing_revision"].endswith("timing-2")
     loaded = v2_io.load_session(session.folder)
     for a, b in zip(session.transients, loaded.transients):
-        assert b.switch_timing == a.switch_timing and b.firmware == a.firmware and b.legacy_timing is None
+        assert b.switch_timing == a.switch_timing and b.firmware == a.firmware
         assert b.analysis.delta_mux_s == a.analysis.delta_mux_s
         np.testing.assert_array_equal(a.analysis.t_m, b.analysis.t_m)
         np.testing.assert_array_equal(a.analysis.fit_mask, b.analysis.fit_mask)

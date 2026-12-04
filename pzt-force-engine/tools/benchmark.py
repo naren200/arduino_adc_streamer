@@ -35,7 +35,7 @@ def sensor_params():
                 routes.append(RouteIdentity("benchmark", array, gid, p, adc, inp))
                 channels.append(
                     dict(
-                        position=p,
+                        position=p, connector=array, array_label="BENCH-%s" % array,
                         adc=adc,
                         input=inp,
                         r_bias_ohm=470000.0,
@@ -51,7 +51,7 @@ def sensor_params():
                     )
                 )
             groups[gid] = dict(
-                array=array,
+                array=array, connector=array, array_label="BENCH-%s" % array,
                 pzt=f"PZT{package + 1}",
                 channels=channels,
                 d33_eff_c_per_n=300e-12,
@@ -60,7 +60,8 @@ def sensor_params():
                 capture_signature="synthetic-benchmark",
             )
     record = dict(
-        format="captest-sensor-params-1",
+        format="captest-sensor-params-2",
+        array_labels={"1": "BENCH-1", "2": "BENCH-2"},
         schema_version=3,
         groups=groups,
         adc_bits=12,

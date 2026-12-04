@@ -28,7 +28,7 @@ def gm():
 
 def rig(gm, tmp_path, version="1.5.0", **sim):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     sim.setdefault("leak_tau_s", TAU)
     device = SimulatedDevice(SimConfig(firmware_version=version, noise_lsb=1.0, seed=3, **sim),
                              clock=clock, r_bias_table=settings.bias)

@@ -12,7 +12,7 @@ from captest.sim import SimConfig, SimLink, SimulatedDevice
 
 def make_session(**config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(**config), clock=clock, r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock, simulated=True)
     return session, device
@@ -51,7 +51,7 @@ def test_the_alternating_level_is_the_median_of_the_settled_tail():
     text = protocol.format_alternate_command(2, 5, 400, 200, 200, 1, 1, 25, 0)
     packet = client.burst_packet(text, protocol.HEADER_BYTES, protocol.packet_length_from_header)
     burst = protocol.decode_burst_packet(packet)
-    base = capfit.analyze_vinf_alternating(burst, 470e3, Settings().analysis())
+    base = capfit.analyze_vinf_alternating(burst, 470e3, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis())
     assert base.alt_bursts == 1 and base.alt_cycles == 200 and capfit.VINF_ALT_NOT_SETTLED not in base.flags
     # Move every sensor sample of the tail by -10 LSB: the median follows, the Vmid readings do not.
     words = burst.words.copy()
@@ -59,7 +59,7 @@ def test_the_alternating_level_is_the_median_of_the_settled_tail():
     for i in range(200, 400, 2):
         words[lead + i] = (words[lead + i] & 0xF000) | ((words[lead + i] & 0x0FFF) - 10)
     burst.words = words
-    moved = capfit.analyze_vinf_alternating(burst, 470e3, Settings().analysis())
+    moved = capfit.analyze_vinf_alternating(burst, 470e3, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis())
     assert moved.v_alt == pytest.approx(base.v_alt - 10 * 2.5 / 4096, abs=0.0008)
     assert moved.offset_alt_mv == pytest.approx(base.offset_alt_mv - 6.1, abs=1.0)
 
@@ -73,25 +73,25 @@ def test_an_alternating_burst_that_ends_early_is_flagged_and_a_failed_reset_too(
         packet = client.burst_packet(text, protocol.HEADER_BYTES, protocol.packet_length_from_header)
         return protocol.decode_burst_packet(packet)
 
-    short = capfit.analyze_vinf_alternating(alternating(120), 1e6, Settings().analysis())
+    short = capfit.analyze_vinf_alternating(alternating(120), 1e6, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis())
     assert capfit.VINF_ALT_NOT_SETTLED in short.flags
     long = alternating(1600)
-    assert capfit.VINF_ALT_NOT_SETTLED not in capfit.analyze_vinf_alternating(long, 1e6, Settings().analysis()).flags
+    assert capfit.VINF_ALT_NOT_SETTLED not in capfit.analyze_vinf_alternating(long, 1e6, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis()).flags
     words = long.words.copy()
     lead = protocol.LEAD_FRAMES
     for i in range(1201, 1600, 2):                           # the Vmid readings in the tail
         words[lead + i] = (words[lead + i] & 0xF000) | ((words[lead + i] & 0x0FFF) - 160)
     long.words = words
-    assert capfit.VMID_RESET_FAILED in capfit.analyze_vinf_alternating(long, 1e6, Settings().analysis()).flags
+    assert capfit.VMID_RESET_FAILED in capfit.analyze_vinf_alternating(long, 1e6, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis()).flags
 
 
 def test_a_sensor_still_charging_is_flagged_not_settled():
     session, device = make_session(c_pzt_overrides={"1:0": 260.0})
     short = CapTestClient(SimLink(device)).burst(1, 0, 300, 200, 200, 25)        # about 3 tau of 260 pF at 1 MOhm
-    reading = capfit.analyze_vinf(short, 1e6, Settings().analysis())
+    reading = capfit.analyze_vinf(short, 1e6, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis())
     assert capfit.VINF_NOT_SETTLED in reading.flags and reading.bursts == 1
     long = CapTestClient(SimLink(device)).burst(1, 0, 2048, 200, 200, 25)
-    assert capfit.VINF_NOT_SETTLED not in capfit.analyze_vinf(long, 1e6, Settings().analysis()).flags
+    assert capfit.VINF_NOT_SETTLED not in capfit.analyze_vinf(long, 1e6, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis()).flags
 
 
 def test_an_offset_of_the_settling_level_is_measured():
@@ -104,7 +104,7 @@ def test_an_offset_of_the_settling_level_is_measured():
     keep = words[protocol.LEAD_FRAMES:] & 0x0FFF
     words[protocol.LEAD_FRAMES:] = (words[protocol.LEAD_FRAMES:] & 0xF000) | (keep - 10).clip(0)
     burst.words = words
-    base = capfit.analyze_vinf(burst, 470e3, Settings().analysis())
+    base = capfit.analyze_vinf(burst, 470e3, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis())
     assert base.v_held == pytest.approx(base.v_d - 10 * 2.5 / 4096, abs=0.001)
     assert base.offset_held_mv == pytest.approx(-6.1, abs=1.0)
 

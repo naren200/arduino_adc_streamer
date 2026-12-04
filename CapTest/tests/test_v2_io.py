@@ -28,7 +28,7 @@ def ran():
     client = CapTestClient(SimLink(device))
     setup = vt.V2TestSetup(routes=[(2, 5)], repeats=2, pilot=False,
                            conditions=[vt.Condition(20_000_000, lag, 0, "production") for lag in (0, 2, 10, 50)])
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     bias = lambda a, c: (device.r_actual["%d:%d" % (a, c)], "simulated R_bias %d:%d" % (a, c))
     vt.run_session(client, session, clock=clock, bias_lookup=bias, restore_spi_hz=20_000_000)
     return session, client, device, clock, bias
@@ -38,11 +38,11 @@ def test_session_files_and_schema(ran):
     session = ran[0]
     folder = Path(session.folder)
     doc = json.loads((folder / "session.json").read_text())
-    assert doc["format"] == "captest-7953-v2-session-1" and doc["board_backend_version"] == "v2"
+    assert doc["format"] == "captest-7953-v2-session-2" and doc["board_backend_version"] == "v2"
     assert doc["adc"]["code_denominator"] == 4096 and doc["board"]["capability"]["lags"] == "independent"
     assert doc["routes"]["2:5"]["r_m_source"].startswith("simulated R_bias")
     record = json.loads((folder / doc["records"][0]["file"]).read_text())
-    assert record["format"] == "captest-7953-v2-record-1"
+    assert record["format"] == "captest-7953-v2-record-2"
     for key in ("lag_m_requested_us", "lag_l_requested_us", "lag_m_applied_ns", "lag_l_applied_ns", "guard_ns", "scenario"):
         assert key in record["lags"]
     assert record["sclk"]["switch_edge"].endswith("second-sclk-falling-edge")
@@ -87,7 +87,7 @@ def test_parameter_file_round_trip_and_separation(ran, tmp_path):
     session = ran[0]
     snap = session.latest_snapshot((2, 5))
     path = tmp_path / "params.json"
-    parsed = v2_io.save_parameters(path, [snap])
+    parsed = v2_io.save_parameters(path, [snap], array_labels={"1": "TEST-1", "2": "TEST-2"})
     loaded = v2_io.load_parameters(path)
     assert loaded.sha256 == parsed.sha256
     assert loaded.route(2, 5).electrical == snap.params and loaded.route(2, 5).c_pz_origin == "fit"
@@ -95,7 +95,7 @@ def test_parameter_file_round_trip_and_separation(ran, tmp_path):
     with pytest.raises(Exception):
         load_sensor_params(path)                       # v2 record into v1 fails
     v1 = tmp_path / "v1.json"
-    v1.write_text(json.dumps({"format": "captest-sensor-params-1", "schema_version": 3}))
+    v1.write_text(json.dumps({"format": "captest-sensor-params-2", "schema_version": 3}))
     with pytest.raises(ModelError, match="v1"):
         v2_io.load_parameters(v1)                      # v1 record into v2 fails
 

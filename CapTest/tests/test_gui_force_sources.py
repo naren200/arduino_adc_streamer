@@ -192,9 +192,9 @@ def test_acquisition_times_survive_exports_and_legacy_time_is_not_claimed_as_ver
         from datetime import datetime
         assert datetime.fromisoformat(row["measured_at"]).timestamp() == pytest.approx(max(r.wall_time for r in raw))
     legacy = {"captest_at": "2026-11-11T12:34:56+00:00"}
-    assert "unverified" in force_sources.measurement_text(legacy)
+    assert "unavailable" in force_sources.measurement_text(legacy)
     legacy["captest_route_times"] = {position: None for position in "BLCRT"}
-    assert "unverified" in force_sources.measurement_text(legacy)
+    assert "unavailable" in force_sources.measurement_text(legacy)
     assert "unavailable" in force_sources.measurement_text({})
 
 
@@ -253,7 +253,7 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
     panel, button = ((cal, cal.load_inputs_button) if tab == "calibration"
                      else (display, display.load_button))
     window.tabs.setCurrentWidget(panel)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName",
+    monkeypatch.setattr("captest.force_%s_panel.open_result_file" % ("calibration" if tab == "calibration" else "display"),
                         lambda *a, **kw: (str(compact), ""))
     button.click(); app.processEvents()
     assert cal.forces is previous
@@ -264,7 +264,7 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
         assert "simulated test data" in text
         if keep_existing:
             assert "Current source unchanged" in text
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName",
+    monkeypatch.setattr("captest.force_%s_panel.open_result_file" % ("calibration" if tab == "calibration" else "display"),
                         lambda *a, **kw: (str(full), ""))
     button.click(); app.processEvents()
     assert cal.forces_path == full

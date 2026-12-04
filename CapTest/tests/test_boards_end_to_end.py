@@ -20,7 +20,7 @@ BOARDS = [e.id for e in get_registry().enabled]
 
 def make(board_id, **config):
     driver = load_driver(board_id)
-    settings = Settings() if board_id == DEFAULT_BOARD_ID else Settings.for_board(board_id)
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}) if board_id == DEFAULT_BOARD_ID else Settings.for_board(board_id)
     clock = VirtualClock()
     device = driver.create_simulator(clock, settings.bias, driver.sim_config(**config))
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock,
@@ -221,7 +221,7 @@ def test_save_and_reload_raw_for_offline_reanalysis(board, tmp_path):
     raw = tmp_path / "raw.json"
     session.save_raw(raw)
     data = json.loads(raw.read_text())
-    assert data["format"] == ("captest-raw-1" if board == DEFAULT_BOARD_ID else "captest-raw-2")
+    assert data["format"] == ("captest-raw-3" if board == DEFAULT_BOARD_ID else "captest-raw-2")
     saved, _ = runner.load_raw(raw)
     assert saved.board_id == board
     results = runner.reanalyze(raw)
@@ -229,13 +229,13 @@ def test_save_and_reload_raw_for_offline_reanalysis(board, tmp_path):
     assert {r.ref for r in results} == set(live)
     for r in results:
         assert r.aggregate.mean["c_total"] == pytest.approx(live[r.ref].aggregate.mean["c_total"], rel=1e-9)
-    other = Settings() if board == DEFAULT_BOARD_ID else Settings.for_board(board)
+    other = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}) if board == DEFAULT_BOARD_ID else Settings.for_board(board)
     ref = results[0].ref
     other.bias[driver.key(ref)] = session.settings.r_bias(*ref) * 2
     changed = {r.ref: r for r in runner.reanalyze(raw, other)}
     assert changed[ref].aggregate.mean["c_total"] == pytest.approx(
         live[ref].aggregate.mean["c_total"] / 2, rel=1e-6)
-    wrong = Settings.for_board("TestBoard_ADC124") if board == DEFAULT_BOARD_ID else Settings()
+    wrong = Settings.for_board("TestBoard_ADC124") if board == DEFAULT_BOARD_ID else Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     with pytest.raises(ValueError):
         runner.reanalyze(raw, wrong)
 
@@ -261,7 +261,7 @@ def test_exports_carry_the_board_columns(board, tmp_path):
     columns = [c[1] for c in driver.id_columns()]
     row = data["rows"][0]
     assert [row[c] for c in columns] == list(ref) and row["c_total_pf"] > 0
-    assert ("board" in data) == (board != DEFAULT_BOARD_ID)
+    assert data["board"] == board
     header = next(csv.reader(open(tmp_path / "r.csv", newline="")))
     assert header[:len(columns) + 1] == columns + ["tau_us"]
 

@@ -26,7 +26,7 @@ FIRST_CHANNELS = {   # (adc, channel): (C_total pF, C_D/C_total) of the recorded
 
 def adc1_run():
     clock = VirtualClock()
-    settings = Settings(method="burst")   # the recorded run used one connection per burst
+    settings = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})   # the recorded run used one connection per burst
     # Pinned to the simulator physics of the recording (MUX held through every CS fall); the gate
     # checks the processing chain, not the later MUX-open model (mux_opens_at_cs, 2026-11-23).
     device = SimulatedDevice(SimConfig(seed=7953, mux_opens_at_cs=False), clock=clock, r_bias_table=settings.bias)
@@ -54,17 +54,18 @@ def test_simulated_7953_results_match_the_recording():
         assert row["c_total_method"] == "tau_over_r" and "FRAME_DEPENDENT" in row["flags"]
 
 
-def test_7953_files_keep_the_first_version_formats(tmp_path):
+def test_7953_files_record_labels_in_current_formats(tmp_path):
     out, raw = tmp_path / "r.json", tmp_path / "raw.json"
     assert cli.main(["--simulate", "--auto", "--adc", "1", "--out", str(out), "--raw-out", str(raw)]) == 0
     results = json.loads(out.read_text())
-    assert results["format"] == "captest-results-1" and "board" not in results
+    assert results["format"] == "captest-results-2" and results["board"] == "TestBoard_7953"
     assert "board_id" not in results["settings"] and "per_address" not in results["settings"]
     assert list(results["rows"][0])[:3] == ["adc", "channel", "tau_us"]
     saved = json.loads(raw.read_text())
-    assert saved["format"] == "captest-raw-1" and set(saved["bursts"][0]) == {
-        "adc", "channel", "fresh", "since_previous_s", "wall_time", "packet_b64"}
+    assert saved["format"] == "captest-raw-3" and set(saved["bursts"][0]) == {
+        "adc", "channel", "fresh", "since_previous_s", "wall_time", "packet_b64", "connector", "array_label"}
     base64.b64decode(saved["bursts"][0]["packet_b64"])
-    # Files written by the first version load unchanged.
+    assert saved["array_labels"] == {"1": "SIM-1", "2": "SIM-2"}
+    # Current files retain exact packet bytes.
     settings, bursts = runner.load_raw(raw)
     assert settings.board_id == "TestBoard_7953" and len(bursts) == 10 and bursts[0].ref == (1, 0)

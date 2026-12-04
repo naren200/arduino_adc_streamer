@@ -8,6 +8,8 @@ captures while the worker decodes and analyses them; plots use immutable snapsho
 
 from __future__ import annotations
 
+from .result_files import open_result_file
+
 import time
 import copy
 import threading
@@ -553,7 +555,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.refresh_state()
 
     def _context_key(self):
-        return (self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
+        return (tuple(sorted(self.window.settings.array_labels.items())), self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
                 self.hold_spin.value(), self.instance(), self.workflow_check.isChecked(), self.guard_spin.value(),
                 self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value())
 
@@ -900,12 +902,13 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return settings_module.results_dir(self.window.driver.id) / safe
 
     def automatic_inputs_path(self) -> Path:
-        name = "force_inputs_%s%s_latest.json" % (
+        name = "force_inputs_%s%s_v2_latest.json" % (
             self.instance() or "board", "_simulated" if self.window.sim_check.isChecked() else "")
         safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
         return settings_module.results_dir(self.window.driver.id) / safe
 
     def _select_inputs(self, inputs, path, selection):
+        inputs.activate_labels(self.window.settings.array_labels)
         inputs.source_selection = selection
         self.forces, self.forces_path = inputs, Path(path)
         self._source_error = ""
@@ -941,6 +944,14 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return True
 
     def restore_latest_if_available(self):
+        if self.forces is None and not self._source_error and not self.automatic_inputs_path().exists():
+            legacy = self.automatic_inputs_path().with_name(
+                self.automatic_inputs_path().name.replace("_v2_latest.json", "_latest.json"))
+            if legacy.exists():
+                from .result_files import obsolete_reason
+                self._source_error = obsolete_reason(legacy)
+                if self._source_error:
+                    self.window.append_log(self._source_error)
         if (self.forces is None and not self._source_error and self._latest_inputs is None
                 and self.automatic_inputs_path().exists()):
             self.use_latest_measurements()
@@ -1007,6 +1018,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return {"name": fw.status.firmware, "version": fw.status.version, "git": fw.status.git}
 
     def add_results_to_file(self, path: Optional[str] = None) -> bool:
+        if self.window.firmware_is_ready() and not self.window.connected_arrays.ready():
+            return False
         """Add every package measured so far to the force-input file (created or updated)."""
         session = self.window.session
         if session is None or not session.results or self.group_map is None:
@@ -1076,7 +1089,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return True
 
     def load_inputs_dialog(self) -> None:
-        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+        chosen, _ = open_result_file(
             self, "Load full force-input file", str(settings_module.results_dir(self.window.driver.id)),
             "Force-input JSON (force_inputs*.json);;All JSON (*.json)")
         if chosen:
@@ -1097,6 +1110,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             return self._reject_input_load(path, "Finish or stop the current measurement before loading inputs.")
         try:
             forces = force_export.ForceInputs.load(path, self.group_map)
+            forces.activate_labels(self.window.settings.array_labels)
         except force_export.ForceExportError as exc:
             return self._reject_input_load(path, "Force-input file refused: %s" % exc)
         self.forces, self.forces_path = forces, Path(path)
@@ -1210,6 +1224,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return self._run_analysis(ctl.clear_unloaded_correction, completed)
 
     def start_trial(self, checked=False, *, unloaded_duration_s=None, linear_pretest=False, polarity_test=False) -> bool:
+        if not self.window.connected_arrays.ready():
+            return False
         display = getattr(self.window, "force_display", None)
         if display is not None and display.is_busy():
             return self._refuse("Stop Force Display before starting a calibration trial.")
@@ -1598,7 +1614,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self._draw_traces(q.t[keep], force[keep], residuals, reset_x=True)
 
     def open_trial_evidence(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open saved trial evidence",
+        path, _ = open_result_file(self, "Open saved trial evidence",
             str(self._calibration_dir()), "Trial evidence (*.trial.json)")
         if path:
             return self.replay_trial_evidence(path)
@@ -1666,6 +1682,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return self._run_analysis(calculate, completed)
 
     def save_calibration(self) -> bool:
+        if self.window.session is not None and not self.window.connected_arrays.ready():
+            return False
         ctl = self.controller
         if ctl is None or self.store is None:
             return False
@@ -1703,17 +1721,23 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         records = store.list()
         lines = []
         for rec in records:
+            if rec["status"] == "obsolete":
+                lines.append("%s — obsolete: %s" % (rec["file"], rec["reason"]))
+                continue
             problems = []
             if self.controller is not None:
                 problems = fc.compatibility(
                     rec, board_instance=self.instance(), layout_hash=self.group_map.layout_hash,
-                    capture_signature=self.controller.signature())
+                    capture_signature=self.controller.signature(), array_labels=self.window.settings.array_labels)
             d33 = rec["d33_eff_fitted_c_per_n"]
             lines.append("%s rev %d %s%s%s" % (
                 rec["key"]["group_id"], rec["revision"], rec["status"],
                 "" if d33 is None else " d33_eff %.2f pC/N" % (d33 * 1e12),
                 ("  [review: " + "; ".join(problems) + "]") if problems else ""))
-        self.result_label.setText("Saved calibrations:\n" + ("\n".join(lines) or "none"))
+        import html
+        displayed = [('<span style="color:gray">%s</span>' % html.escape(line))
+                     if " — obsolete:" in line else html.escape(line) for line in lines]
+        self.result_label.setText("Saved calibrations:<br>" + ("<br>".join(displayed) or "none"))
         return records
 
     # ------------------------------------------------------------------ display

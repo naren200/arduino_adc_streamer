@@ -1,6 +1,8 @@
 """Six live force plots, separate from the guided calibration workflow."""
 from __future__ import annotations
 
+from .result_files import open_result_file
+
 from pathlib import Path
 import threading
 
@@ -279,7 +281,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
     def load_inputs(self,path=None):
         if self.is_busy():return False
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self,"Load full force-input file",
+            path, _ = open_result_file(self,"Load full force-input file",
                 str(settings_module.results_dir(self.window.driver.id)),
                 "Force-input JSON (force_inputs*.json);;All JSON (*.json)")
             if not path:return False
@@ -295,6 +297,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         return result
 
     def start(self):
+        if not self.window.connected_arrays.ready():return False
         if self.is_busy() or self.window.is_force_busy() or self.window.session is None:return False
         if self.window.worker and self.window.worker.isRunning():return False
         if self.window.script_worker and self.window.script_worker.isRunning():return False
@@ -397,7 +400,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
     def open_recording(self,path=None):
         if self.is_busy():return False
         if path is None:
-            path,_=QtWidgets.QFileDialog.getOpenFileName(self,"Open force display recording", "",
+            path,_=open_result_file(self,"Open force display recording", "",
                                                        "Force display recording (*.force.json)")
         if not path:return False
         def completed(value):

@@ -108,7 +108,7 @@ def test_capability_gate_on_older_firmware():
     assert client.v2_caps() is None
     with pytest.raises(vt.V2TestError, match="two-lag"):
         vt.require_capability(client)
-    session = vt.V2Session("TestBoard_7953", 2.5, small_setup())
+    session = vt.V2Session("TestBoard_7953", 2.5, small_setup(), array_labels={"1": "TEST-1", "2": "TEST-2"})
     with pytest.raises(vt.V2TestError, match="capv2"):
         vt.run_session(client, session, clock=clock, bias_lookup=bias(device), store=False)
     assert not any(c.startswith("capv2 ") for c in device.commands)      # never replaced by a common gap
@@ -181,7 +181,7 @@ def test_cancellation_during_a_long_vmid_wait_parks_and_raises():
 def test_channel_major_order_and_restore():
     client, device, clock = rig()
     setup = small_setup(routes=[(2, 5), (1, 3)], repeats=2)
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     order = []
     vt.run_session(client, session, clock=clock, bias_lookup=bias(device), restore_spi_hz=10_000_000,
                    store=False, on_transient=lambda t: order.append(t.route))
@@ -200,7 +200,7 @@ def test_channel_major_order_and_restore():
 def test_run_restores_after_an_error():
     client, device, clock = rig()
     setup = small_setup()
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     device.fail_next_burst = True
     with pytest.raises(protocol.ProtocolError):
         vt.run_session(client, session, clock=clock, bias_lookup=bias(device), restore_spi_hz=12_000_000,
@@ -211,7 +211,7 @@ def test_run_restores_after_an_error():
 def test_stop_between_repeats_parks():
     client, device, clock = rig()
     setup = small_setup(repeats=3)
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     seen = []
     with pytest.raises(vt.V2TestError, match="stopped"):
         vt.run_session(client, session, clock=clock, bias_lookup=bias(device), store=False,
@@ -223,7 +223,7 @@ def test_invalid_matrix_is_rejected_before_starting():
     client, device, clock = rig()
     setup = small_setup(conditions=[vt.Condition(30_000_000, 0, 0)])
     with pytest.raises(vt.V2TestError, match="invalid timing matrix"):
-        vt.run_session(client, vt.V2Session("TestBoard_7953", 2.5, setup), clock=clock, bias_lookup=bias(device),
+        vt.run_session(client, vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"}), clock=clock, bias_lookup=bias(device),
                        store=False)
     assert not device.commands
 
@@ -231,7 +231,7 @@ def test_invalid_matrix_is_rejected_before_starting():
 def test_pilot_is_kept_but_not_fitted():
     client, device, clock = rig()
     setup = small_setup(pilot=True)
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     vt.run_session(client, session, clock=clock, bias_lookup=bias(device), store=False)
     pilots = [t for t in session.transients if t.purpose == "pilot"]
     assert len(pilots) == 1 and not pilots[0].usable_for_fit() and pilots[0].exclusion_reason() == "pilot"

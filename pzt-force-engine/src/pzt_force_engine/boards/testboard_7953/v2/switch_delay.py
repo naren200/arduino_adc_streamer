@@ -39,8 +39,7 @@ LPSPI_MAX_DIVIDER = 257
 # Methods, from best to worst.
 METHOD_MEASURED = "measured_software_launch+lpspi_ccr"
 METHOD_CONFIGURED = "lpspi_divider_formula+assumed_software_launch"
-METHOD_LEGACY = "legacy_first_clock_delay"
-METHODS = (METHOD_MEASURED, METHOD_CONFIGURED, METHOD_LEGACY)
+METHODS = (METHOD_MEASURED, METHOD_CONFIGURED)
 
 # Kinds of every quantity in a report.
 MEASURED = "measured"
@@ -187,9 +186,6 @@ class SwitchDelayEstimate:
     def sclk(self) -> SclkTiming:
         return SclkTiming(self.spi_hz_actual, self.cs_to_first_rising_s, self.high_fraction)
 
-    @property
-    def legacy(self) -> bool:
-        return self.method == METHOD_LEGACY
 
     def as_dict(self) -> dict:
         return {"revision": SWITCH_DELAY_REVISION, "method": self.method, "spi_hz_actual": self.spi_hz_actual,
@@ -253,16 +249,6 @@ def estimate(clock: LpspiClock, launch: Optional[SoftwareLaunch] = None, *,
     return SwitchDelayEstimate(method, clock.spi_hz, cs_to_rise, clock.t_sclk_s, high, unc, comps, _unverified(),
                                notes)
 
-
-def legacy_estimate(spi_hz_actual: float, first_clock_delay_ns: float, high_fraction: float = 0.5) -> SwitchDelayEstimate:
-    """The earlier universal estimate: an assumed CS-to-first-rising delay (25 ns default) at any clock."""
-    t = 1.0 / float(spi_hz_actual)
-    comps = {"cs_to_first_rising_s": _component(first_clock_delay_ns * 1e-9, ASSUMED, float("nan"),
-                                                "universal first-clock-delay assumption"),
-             "t_sclk_s": _component(t, CALCULATED), "sclk_high_s": _component(high_fraction * t, ASSUMED)}
-    return SwitchDelayEstimate(METHOD_LEGACY, float(spi_hz_actual), first_clock_delay_ns * 1e-9, t, high_fraction,
-                               float("nan"), comps, _unverified(),
-                               ["legacy estimate: universal first-clock delay, not configuration specific"])
 
 
 def launch_from_reply(values: Dict[str, object]) -> SoftwareLaunch:

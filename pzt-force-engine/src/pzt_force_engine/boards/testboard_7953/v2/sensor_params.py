@@ -1,8 +1,8 @@
-"""Versioned, owned v2 parameter records (``captest-7953-v2-params-1``).
+"""Versioned, owned v2 parameter records (``captest-7953-v2-params-2``).
 
 A v2 record holds, per physical route (``"adc:input"``), the physical capacitances C_pz and
 C_d of the v2 voltage model, the applied R_l and the board-configured R_m, with where each
-value came from. It is unrelated to the v1 compact SensorParams (``captest-sensor-params-1``,
+value came from. It is unrelated to the v1 compact SensorParams (``captest-sensor-params-2``,
 capacitance-proxy model): loading either kind as the other fails with a clear ModelError,
 and no field is ever relabelled between them.
 """
@@ -20,13 +20,14 @@ from typing import Dict, Optional, Tuple
 
 from .forward import DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPORTED_MODEL_REVISIONS, ElectricalParams, ModelError
 from .timing import TIMING_REVISION
+from ..identity import check_format, labels, route_identity, check_entry, connector_for_adc
 
-FORMAT = "captest-7953-v2-params-1"
-SCHEMA_VERSION = 1
+FORMAT = "captest-7953-v2-params-2"
+SCHEMA_VERSION = 2
 BACKEND_VERSION = "v2"
 BOARD_TYPES = ("TestBoard_7953", "PCB_TestBoard_7953")
 ORIGINS = ("fit", "entered", "loaded")
-V1_FORMAT = "captest-sensor-params-1"
+V1_FORMAT = "captest-sensor-params-2"
 # Routed sensor inputs per ADC (input 15 is Vmid and never a sensor).
 ROUTED_INPUTS = {1: range(0, 10), 2: range(0, 15), 3: range(0, 10), 4: range(0, 15)}
 
@@ -106,6 +107,10 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
     except ValueError as error:
         raise ModelError("v2 parameter record holds non-finite numbers") from error
     fmt = data.get("format")
+    if isinstance(fmt, str) and fmt.startswith("captest-sensor-params-"):
+        check_format(data, V1_FORMAT, source_path or "SensorParams", error=ModelError)
+    elif fmt != V1_FORMAT:
+        check_format(data, FORMAT, source_path or "V2 parameters", error=ModelError)
     if fmt == V1_FORMAT:
         raise ModelError("this is a v1 SensorParams record (capacitance-proxy model); "
                          "it cannot be loaded as v2 calibration")
@@ -114,10 +119,13 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
         raise ModelError("unsupported v2 parameter format/schema (%r)" % (fmt,))
     if data.get("board_backend_version") != BACKEND_VERSION:
         raise ModelError("v2 parameters require board_backend_version 'v2'")
+    if data.get("voltage_model_revision") == "testboard7953-v2-redistribution-rc-1":
+        raise ModelError("Obsolete voltage model; repeat the measurement")
     if data.get("voltage_model_revision") not in SUPPORTED_MODEL_REVISIONS:
         raise ModelError("unsupported voltage model revision %r" % data.get("voltage_model_revision"))
     if data.get("timing_revision") != TIMING_REVISION:
-        raise ModelError("unsupported timing revision %r" % data.get("timing_revision"))
+        raise ModelError("Obsolete: earlier timing revision. Repeat the measurement.")
+    array_labels = labels(data.get("array_labels"))
     board = data.get("board") or {}
     if board.get("board_type") not in BOARD_TYPES:
         raise ModelError("v2 parameters are not for TestBoard_7953")
@@ -133,6 +141,9 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
         if type(adc) is not int or type(inp) is not int or adc not in ROUTED_INPUTS \
                 or inp not in ROUTED_INPUTS[adc] or name != "%d:%d" % (adc, inp):
             raise ModelError("route %r is not a routed TestBoard_7953 sensor input" % name)
+        check_entry(item, array_labels, connector_for_adc(adc))
+        if "t_e_range_s" in item:
+            raise ModelError("Obsolete parameter timing names; repeat the measurement")
         origins = (item.get("c_pz_origin"), item.get("c_d_origin"))
         if any(o not in ORIGINS for o in origins):
             raise ModelError("route %s: capacitance origin must be one of %s" % (name, ORIGINS))
@@ -142,9 +153,8 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
                 _number(item.get("c_d_f"), "C_d", positive=True),
                 _number(item.get("r_m_ohm"), "R_m", positive=True),
                 _number(item.get("r_l_ohm"), "R_l", positive=True),
-                # Revision-1 files (constant C_d) have no slope: k_cd = 0.
-                _number(item.get("k_cd_per_v", 0.0), "k_cd"),
-                _number(item.get("v_cd_ref_v", DEFAULT_V_CD_REF_V), "V_ref of C_d"))
+                _number(item.get("k_cd_per_v"), "k_cd"),
+                _number(item.get("v_cd_ref_v"), "V_ref of C_d"))
         except ModelError as error:
             raise ModelError("route %s: %s" % (name, error)) from error
         uncertainty = {str(k): _number(v, "uncertainty " + k) for k, v in (item.get("uncertainty") or {}).items()
@@ -152,8 +162,7 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
         routes.append(V2RouteParams(
             adc, inp, electrical, str(item.get("r_m_source") or "unknown"), origins[0], origins[1],
             str(item.get("status") or "UNKNOWN"), _range(item.get("t_m_range_s"), "T_m range"),
-            # "t_e_range_s": files written before the T_e -> T_l rename.
-            _range(item.get("t_l_range_s", item.get("t_e_range_s")), "T_l range"),
+            _range(item.get("t_l_range_s"), "T_l range"),
             _range(item.get("spi_hz_range"), "SPI range"), uncertainty))
     snapshot = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(snapshot.encode()).hexdigest()
@@ -179,8 +188,12 @@ def build_route_entry(adc: int, input_: int, electrical: ElectricalParams, *, r_
 
 
 def build_v2_params_record(routes: Dict[str, dict], *, board_instance: str = "", voltage_span_v: float = 2.5,
-                           revision: str = "", created: str = "", notes: str = "") -> dict:
+                           revision: str = "", created: str = "", notes: str = "", array_labels=None) -> dict:
+    array_labels = labels(array_labels or {"1": None, "2": None})
+    routes = {name: {**entry, **route_identity(array_labels, (entry["adc"], entry["input"]))}
+              for name, entry in routes.items()}
     return {"format": FORMAT, "schema_version": SCHEMA_VERSION, "board_backend_version": BACKEND_VERSION,
+            "array_labels": array_labels,
             "voltage_model_revision": MODEL_REVISION, "timing_revision": TIMING_REVISION,
             "board": {"board_type": "TestBoard_7953", "board_instance": board_instance},
             "adc_bits": 12, "voltage_span_v": float(voltage_span_v), "revision": revision,

@@ -5,8 +5,11 @@ force_model.accumulate path is used for live views, exports and saved replay.
 """
 from __future__ import annotations
 
+from . import array_labels as arrays
+
 from pzt_force_engine.integration.captest_replay import DisplayFrame, ForceAccumulator, calculate_frame
 
+import json
 import copy
 import csv
 import hashlib
@@ -24,7 +27,7 @@ from . import force_evidence as evidence
 from . import force_sources
 from .force_calibration import Capture
 
-FORMAT = "captest-force-display-1"
+FORMAT = "captest-force-display-2"
 
 
 def _ref(value):
@@ -127,6 +130,8 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
     snapshot. Without that correction, both empirical drift and off leakage are
     off (the explicitly requested uncompensated display mode).
     """
+    if inputs.data["array_labels"] != arrays.labels(settings.array_labels):
+        raise fm.ModelError("Array labels differ from the selected electrical inputs")
     models = inputs.route_models(group_id)
     electrical_hash = inputs.electrical_hash()
     group = group_map.get(group_id)
@@ -205,7 +210,8 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
     return DisplayParameters(group_id, copy.deepcopy(models), {r.ref: r.position for r in group.routes},
         copy.deepcopy(signs), -1. if group_map.reverse_polarity else 1., scan, gain, gain_status,
         gain_source, drift, leaks, "included" if drift else "none", notes,
-        {"electrical_manifest_sha256": electrical_hash, "layout_hash": group_map.layout_hash,
+        {"array_labels": inputs.data["array_labels"], **arrays.entry_identity(inputs.data["array_labels"], group.array),
+         "electrical_manifest_sha256": electrical_hash, "layout_hash": group_map.layout_hash,
          "board": {k: inputs.data["provenance"].get(k) for k in ("board_type", "board_instance", "origin")},
          "source_file": str(inputs.source_path) if inputs.source_path else None,
          "calibration_signature": source_signature, "span_volts": settings.vref,
@@ -230,7 +236,9 @@ class ForceDisplaySession:
         self.accumulator = ForceAccumulator(self.parameters)
         self.capture = capture.CaptureSession(client, parameters.scan, list(parameters.models),
             record_path=self.stem.with_suffix(".cap"), span_volts=parameters.provenance["span_volts"],
-            meta={"purpose": "force_display", "parameters": self.parameters.to_json()},
+            meta={"purpose": "force_display", "array_labels": parameters.provenance["array_labels"],
+                  **arrays.entry_identity(parameters.provenance["array_labels"], int(parameters.group_id[1])),
+                  "parameters": self.parameters.to_json()},
             background_read=not simulated, prefer_filtered=True, on_samples=self._pending_samples.append,
             poll_timeout=.01, max_chunks_per_poll=32 if simulated else 512, poll_budget_s=.02)
         self.frame = DisplayFrame(np.zeros(0), np.zeros(0), {}, [])
@@ -302,14 +310,16 @@ def save_recording(session, target):
         shutil.copy2(raw, raw_target)
     elif raw:
         raw_target = raw
-    arrays = stem.with_name(stem.name + ".npz")
-    if arrays.exists():
+    samples_path = stem.with_name(stem.name + ".npz")
+    if samples_path.exists():
         raise fm.ModelError("the destination samples already exist; choose a new recording name")
-    Capture(session.result.samples, session.parameters.provenance["span_volts"], str(raw_target)).save(arrays)
+    Capture(session.result.samples, session.parameters.provenance["span_volts"], str(raw_target),
+            session.parameters.provenance["array_labels"]).save(samples_path)
     csv_path = stem.with_name(stem.name + ".csv")
     frame = session.frame
     names = list(session.parameters.models)
     with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        handle.write("# array_labels: " + json.dumps(session.parameters.provenance["array_labels"], sort_keys=True) + "\n")
         writer = csv.writer(handle)
         writer.writerow(["device_time_s", "total_force_n", *[session.parameters.positions[r]+"_force_n" for r in names]])
         if len(frame.t):
@@ -329,7 +339,8 @@ def save_recording(session, target):
         "relative_zero": "first sample of this recording; no automatic unloaded fit",
         "display_end_s": float(frame.t[-1]) if len(frame.t) else None,
         "raw_capture": _file_entry(raw_target) if raw_target.exists() else None,
-        "samples": _file_entry(arrays), "csv": _file_entry(csv_path)}
+        "samples": _file_entry(samples_path), "csv": _file_entry(csv_path)}
+    arrays.stamp(body, session.parameters.provenance["array_labels"], int(session.parameters.group_id[1]))
     evidence.write_json(target, body)
     return target
 
@@ -337,8 +348,9 @@ def save_recording(session, target):
 def load_recording(path):
     path = Path(path)
     body = evidence.read_json(path)
-    if body.get("format") != FORMAT:
-        raise fm.ModelError("not a CapTest force-display recording")
+    arrays.reject_obsolete_tree(body, path.name, error=fm.ModelError)
+    arrays.check_format(body, FORMAT, path.name, error=fm.ModelError)
+    arrays.labels(body.get("array_labels"))
     parameters = DisplayParameters.from_json(body["parameters"])
     entry = body["samples"]
     if Path(entry["file"]).name != entry["file"]:

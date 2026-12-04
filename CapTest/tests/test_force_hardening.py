@@ -16,13 +16,14 @@ from captest.settings import Settings
 
 def inputs_with_bad_route():
     gm = sensor_groups.resolve("TestBoard_7953")
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     inputs = fx.ForceInputs.new(gm, settings, board_instance="test", simulated=True)
     group = gm.get("A1_PZT1")
     routes = []
     for i, ref in enumerate(group.refs):
         blank = [10, 18, 15, 20, 25][i]
-        routes.append({"ref": list(ref), "position": group.routes[i].position, "status": "usable",
+        routes.append({"connector": 1, "array_label": "TEST-1",
+            "ref": list(ref), "position": group.routes[i].position, "status": "usable",
             "reason": "", "provenance": "measured", "flags": ["HIGH_RESIDUAL"] if i == 1 else [],
             "r_bias_ohm": 470e3, "c_total_f": (65 + blank) * 1e-12,
             "tau_s": 470e3 * (65 + blank) * 1e-12, "v_d_v": 1.249,
@@ -30,7 +31,8 @@ def inputs_with_bad_route():
             "d_min_v": .007, "d_max_v": 1.1, "residual_rms_lsb": 8 if i == 1 else 1,
             "per_burst": [], "baseline": {"c_board_pf": blank, "method": capfit.C_TOTAL_VMID_CYCLES,
                                            "flags": "", "note": ""}})
-    inputs.data["packages"][group.group_id] = [{"revision": 1, "status": "complete", "routes": routes,
+    inputs.data["packages"][group.group_id] = [{"connector": 1, "array_label": "TEST-1",
+                                              "revision": 1, "status": "complete", "routes": routes,
                                               "superseded": False, "settings": json.loads(settings.to_json())}]
     inputs._refresh()
     return inputs, gm, group
@@ -122,21 +124,16 @@ def test_estimated_capacitance_can_constrain_a_refit_of_original_target_packets(
                for b in p["per_burst"])
 
 
-def test_old_manifests_are_quality_checked_without_destroying_the_original(tmp_path):
+def test_old_manifests_are_obsolete_without_destroying_the_original(tmp_path):
     inputs, gm, group = inputs_with_bad_route()
-    inputs.data["schema_version"] = 1
     data = inputs._body()
-    data["content_sha256"] = inputs.content_hash()
+    data["format"] = "captest-force-inputs-1"
     p = tmp_path / "legacy.json"
     p.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
     before = p.read_bytes()
-    loaded = fx.ForceInputs.load(p, gm)
-    assert loaded.quality_issues(group.group_id)
+    with pytest.raises(fx.ForceExportError, match="Obsolete"):
+        fx.ForceInputs.load(p, gm)
     assert p.read_bytes() == before
-    loaded.save(tmp_path / "new.json")
-    saved = fx.ForceInputs.load(tmp_path / "new.json")
-    assert saved.data["schema_version"] == fx.SCHEMA_VERSION == 4
-    assert group.group_id not in saved.coverage()["ready_groups"]
 
 
 def test_recorder_refuses_to_truncate_existing_evidence(tmp_path):

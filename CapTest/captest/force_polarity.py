@@ -34,7 +34,7 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
     until the first event; it freezes for the press/release pair. Detection uses
     absolute channel activity, never the signed group sum or existing signs.
     """
-    pending = {"format": "captest-press-polarity-2", "automatic": True,
+    pending = {"format": "captest-press-polarity-3", "automatic": True,
                "phase": "quiet", "status": "listening", "complete": False}
     if set(samples) != set(models) or not samples or any(not len(d["t"]) for d in samples.values()):
         return pending
@@ -222,7 +222,7 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
         if not row["reasons"]:
             row["status"] = "clear"
     reference, ready = _suggest(rows)
-    return {"format": "captest-press-polarity-1", "clipping_policy": "note_only", "status": "ready_for_review" if ready else "unclear",
+    return {"format": "captest-press-polarity-3", "clipping_policy": "note_only", "status": "ready_for_review" if ready else "unclear",
             "routes": rows, "windows_s": windows, "reference_press_direction": reference,
             "note": "Relative signs for this package/mounting only; unknown finger force does not calibrate gain. "
                     "Repeat with the intended load-spreading plate and another press position to check mechanical sign changes."}

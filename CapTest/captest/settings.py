@@ -119,6 +119,7 @@ class Settings:
     off_states: Dict[str, dict] = field(default_factory=dict)
     # Used by boards whose mux is switched by GPIO (TestBoard_ADC124).
     board_id: str = DEFAULT_BOARD_ID
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
     pre_samples: int = 8                   # frames taken before the connection (the V_D baseline)
     hold_clocks: float = 3.0               # ADC hold instant, SCLK periods after the frame start
     enable_delay_ns: float = 25.0          # mux turn-on delay after the enable edge
@@ -193,6 +194,11 @@ class Settings:
 
     def to_json(self) -> str:
         data = asdict(self)
+        if self.board_id == DEFAULT_BOARD_ID:
+            from .array_labels import labels
+            data["array_labels"] = labels(self.array_labels)
+        else:
+            data.pop("array_labels")
         if self.board_id == DEFAULT_BOARD_ID:
             for name in BOARD_EXTRA_FIELDS:
                 data.pop(name)

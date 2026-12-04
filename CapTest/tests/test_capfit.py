@@ -48,7 +48,7 @@ def run_channel(r_bias, c_pzt_pf, c_d_pf=12.0, noise=1.0, seed=3, adc=2, channel
                   r_bias_tolerance=0.0, seed=seed, **cfg),
         clock=VirtualClock(), r_bias_table=table)
     client = CapTestClient(SimLink(device))
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     settings.bias[key(adc, channel)] = r_bias
     n = settings.resolve_samples(adc, channel)
     burst = client.burst(adc, channel, n, 200, 200, 25)
@@ -82,7 +82,7 @@ def test_tag_mismatch_is_discarded_and_flagged():
     words[100] = (7 << 12) | (words[100] & 0x0FFF)
     words[101] = (3 << 12) | 4000   # a wild value with a wrong tag must not affect the fit
     burst.words = words
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     m = capfit.analyze_burst(burst, settings.r_bias(2, 0), settings.analysis())
     assert capfit.TAG_MISMATCH in m.flags
     assert m.n_used == 400 - settings.discard_k - 2
@@ -95,7 +95,7 @@ def test_missing_samples_flag_incomplete():
     burst.words = burst.words[:120]
     burst.timestamps = burst.timestamps[:120]
     burst.flags |= protocol.FLAG_INCOMPLETE
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     m = capfit.analyze_burst(burst, 470e3, settings.analysis())
     assert capfit.INCOMPLETE in m.flags
     # 118 samples (~130 us) of a ~39 us tau still fit.
@@ -110,7 +110,7 @@ def test_missing_samples_flag_incomplete():
 def test_timestamp_wraparound():
     device = SimulatedDevice(SimConfig(seed=9), clock=VirtualClock())
     burst = CapTestClient(SimLink(device)).burst(1, 0, 500, 200, 200, 25)
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     reference = capfit.analyze_burst(burst, 1e6, settings.analysis())
     shifted = protocol.decode_burst_packet(protocol.encode_burst_packet(burst))
     shifted.timestamps = ((shifted.timestamps.astype(np.int64) + 0xFFFFFF00) & 0xFFFFFFFF).astype(np.uint32)
@@ -133,7 +133,7 @@ def test_frame_periodic_pattern_flagged():
 def test_vs0_suspect_when_too_soon():
     device = SimulatedDevice(SimConfig(seed=5), clock=VirtualClock())
     burst = CapTestClient(SimLink(device)).burst(2, 0, 300, 200, 200, 25)
-    m = capfit.analyze_burst(burst, 470e3, Settings().analysis(), since_last_ms=20, discharge_ms=100)
+    m = capfit.analyze_burst(burst, 470e3, Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).analysis(), since_last_ms=20, discharge_ms=100)
     assert capfit.TOO_SOON in m.flags and capfit.VS0_SUSPECT in m.flags
 
 

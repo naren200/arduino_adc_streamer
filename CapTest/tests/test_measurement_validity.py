@@ -14,7 +14,7 @@ from captest.sim import SimConfig, SimLink, SimulatedDevice
 
 def make_session(state_file=None, simulated=True, device=None, clock=None, **config):
     clock = clock or VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = device or SimulatedDevice(SimConfig(**config), clock=clock, r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock,
                                         simulated=simulated, state_file=state_file)
@@ -23,7 +23,7 @@ def make_session(state_file=None, simulated=True, device=None, clock=None, **con
 
 def burst_measurement(tau_scale, seed):
     """A 7953 single-connection measurement whose tau is scaled (bias resistor stand-in)."""
-    settings = Settings(method="burst")
+    settings = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(seed=seed, c_pzt_spread=0.0, r_bias_tolerance=0.0),
                              clock=VirtualClock(), r_bias_table=settings.bias)
     burst = CapTestClient(SimLink(device)).burst(2, 0, 300, 200, 200, 25)

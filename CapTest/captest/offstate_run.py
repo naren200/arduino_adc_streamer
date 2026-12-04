@@ -400,6 +400,7 @@ def run_channels(session, refs, read_maps, settings: OffStateSettings, results_d
             name = "offstate_%s_%d_%d_%s_%s.json" % (
                 group.group_id if group else "channel", *ref,
                 time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), uuid.uuid4().hex[:6])
+            record.array_labels = dict(session.settings.array_labels)
             path = write_json(directory / name, record.to_json())
             evidence = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             output.records[ref] = record

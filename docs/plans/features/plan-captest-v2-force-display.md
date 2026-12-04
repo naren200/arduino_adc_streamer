@@ -1,6 +1,8 @@
 # CapTest TestBoard_7953: V2 force calculation, shared Force Calibration, and Force Display method selection
 
-Status: Proposed 2026-12-03. Revised the same day after an independent review, again on 2026-12-04 with the user's decisions, a third time on 2026-12-04 after a second review (section 15.2), a fourth time the same day with the user's Force Display start-up decision (section 15.3), and a fifth time after a third review (section 15.4). **Ready for implementation** (user, 2026-12-04). Not implemented. No open question blocks implementation: the numeric values (Q18, Q19) are tested on hardware after implementation, with the defaults given here. Several results are simulation-only and are listed as pending validation in section 15.2. Section 10 gives the implementation order and the rules for the coding agent.
+Status: Partially implemented: slice 0 completed 2026-12-04; slices 1–12 pending.
+
+Plan history: Proposed 2026-12-03. Revised the same day after an independent review, again on 2026-12-04 with the user's decisions, a third time on 2026-12-04 after a second review (section 15.2), a fourth time the same day with the user's Force Display start-up decision (section 15.3), and a fifth time after a third review (section 15.4). **Ready for implementation** (user, 2026-12-04). Slice 0 is implemented. No open question blocks the remaining implementation: the numeric values (Q18, Q19) are tested on hardware after implementation, with the defaults given here. Several results are simulation-only and are listed as pending validation in section 15.2. Section 10 gives the implementation order and the rules for the coding agent.
 
 Decisions in force:
 
@@ -706,6 +708,7 @@ The user prefers repeating measurements to relying on data that may not match th
 | Current format | New format | Writer | Readers | Scope |
 | --- | --- | --- | --- | --- |
 | `captest-raw-1` (7953) | `captest-raw-3` | `runner.write_raw` | `runner.load_raw` | 7953 only. ADC124 keeps `captest-raw-2`. |
+| Scope Test JSON (`kind: captest_scope_test`, version 1) | version 2 for 7953 | `scope_test.save_run` | `scope_test.load_run` | 7953 label boundary; ADC124 keeps version 1 |
 | `captest-results-1` | `captest-results-2` for 7953 | `runner.py` (results payload) | `baseline.py` (results import) and the results viewers | Board-conditional: 7953 requires `-2`; ADC124 keeps `-1` |
 | `captest-baseline-1` | `captest-baseline-2` for 7953 | `baseline.py` | `baseline.py` | Board-conditional, as above |
 | `captest-sensor-params-1` | `captest-sensor-params-2` | `CapTest/captest/sensor_params.py` | engine `v1/sensor_params.py`, `force_export.py`, engine `v2/sensor_params.py` (`V1_FORMAT`) | 7953 only |
@@ -753,6 +756,10 @@ Rules:
 - The simulation figures in this plan (sections 3.3, 3.7, 6.1, 6.2) are expectations, not test tolerances, unless a test below states a tolerance.
 - Search the code for every reader of each changed format (8.5); the table lists the known ones.
 - Firmware does not change. Follow `AGENTS.md` for commits and pushes.
+
+**Slice 0 implementation record (2026-12-04).** Connected-array entry/confirmation and locking, connector/label branches, label metadata, board-scoped format boundaries, obsolete-file refusal and the corresponding documentation are implemented. Scope Test JSON was also found to hold measurements: its 7953 version is now 2 with labels; ADC124 remains version 1. V2 latest-file branch storage is in place; the richer parameter/latest schema remains slice 7.
+
+Validation: `uv run python -m pytest CapTest/tests pzt-force-engine/tests -q --disable-warnings --tb=short` — **1027 passed, 13 skipped in 338.21 s**. The pre-change baseline was 995 passed, 13 skipped. V1 pinned numerical/packet regressions pass. No numeric defaults were adjusted and there were no expected simulation deviations in this slice. Firmware files are unchanged. Physical array-swap/reconnect validation remains pending. Stopped before slice 1.
 
 0. **Array labels, branches and formats** (8.4, 8.5). The Connected arrays box, the connection dialog, locking, labels in every writer, branches, format bumps with board-scoped checks, obsolete detection in every reader, and removal of the old compatibility paths and their documentation. Tests:
    - each writer records the labels;

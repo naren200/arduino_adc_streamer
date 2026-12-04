@@ -19,6 +19,8 @@ UNLOADED_MIN_DURATION_S = UNLOADED_SETTLE_S + UNLOADED_MIN_WINDOW_S
 
 
 def verify_source(record, directory=None):
+    if record and record.get("format") == "captest-unloaded-drift-1":
+        raise fm.ModelError("Obsolete: unloaded drift was written by an earlier version. Repeat the measurement.")
     if not record or not record.get("capture_file"):
         return
     path = Path(record["capture_file"])
@@ -96,7 +98,7 @@ def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
         corrected_rate += checked - fitted
     if bound_sum > max_rate_error_c_per_s:
         reasons.append("combined channel slope changes exceed the drift budget; continue settling")
-    return {"format": "captest-unloaded-drift-1", "correction_kind": "charge_rate",
+    return {"format": "captest-startup-drift-1", "correction_kind": "charge_rate",
         "status": "qualified" if not reasons else "rejected", "reasons": reasons,
         "routes": routes, "model_basis": model_basis, "signature": signature,
         "settle_s": start, "fit_window_s": (start, middle), "check_window_s": (middle, end_s),
@@ -166,7 +168,7 @@ def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None
         sign = (route_polarity or {}).get(ref, 1)
         raw_rate += polarity * sign * model.c_total * check_bias * rate
         corrected_rate += polarity * sign * model.c_total * (check_bias - bias) * rate
-    return {"format": "captest-unloaded-drift-1", "status": "qualified" if not reasons else "rejected",
+    return {"format": "captest-startup-drift-1", "status": "qualified" if not reasons else "rejected",
             "reasons": reasons, "routes": routes, "model_basis": model_basis, "signature": signature,
             "settle_s": skip_s, "fit_window_s": fit_window, "check_window_s": check_window,
             "check_raw_q_rate_c_per_s": raw_rate, "check_corrected_q_rate_c_per_s": corrected_rate,

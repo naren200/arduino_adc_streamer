@@ -104,8 +104,8 @@ def parse_v2_caps(line: str) -> Dict[str, str]:
 
 def parse_v2_info(line: str) -> Dict[str, int]:
     values = dict(parse_key_values(line))
-    if "lag_l_ns" not in values and "lag_e_ns" in values:          # firmware 1.11.0 name
-        values["lag_l_ns"] = values["lag_e_ns"]
+    if "lag_e_ns" in values:
+        raise FormatError("Obsolete V2 timing names; flash firmware 1.12.0 and repeat the measurement")
     try:
         out = {key: int(values[key]) for key in ("layout", "adc", "channel", "park", "pattern", "lag_m_ns",
                                                   "lag_l_ns", "guard_ns", "fcd_ns", "spi_clock_hz", "frames",

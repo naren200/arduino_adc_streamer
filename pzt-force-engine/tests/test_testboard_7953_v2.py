@@ -9,7 +9,7 @@ import pytest
 from pzt_force_engine.boards.testboard_7953 import v2
 from pzt_force_engine.boards.testboard_7953.v1.forward import ModelError as V1ModelError
 from pzt_force_engine.boards.testboard_7953.v1.sensor_params import parse_sensor_params
-from pzt_force_engine.boards.testboard_7953.v2 import sensor_params as sp
+from pzt_force_engine.boards.testboard_7953.v2 import sensor_params as sp, switch_delay as sd
 from pzt_force_engine.boards.testboard_7953.v2.forward import (ElectricalParams, ModelError, decay_factor,
                                                                log_decay, predict_next, predict_recursive,
                                                                sensitivity_report)
@@ -165,7 +165,7 @@ def _record(**route_overrides):
     entry = sp.build_route_entry(2, 5, P, r_m_source="settings bias table 2:5", c_pz_origin="fit",
                                  c_d_origin="entered", status="ACCEPTED", t_m_range_s=(1e-6, 5e-5))
     entry.update(route_overrides)
-    return sp.build_v2_params_record({"2:5": entry}, board_instance="bench-A", revision="r1")
+    return sp.build_v2_params_record({"2:5": entry}, board_instance="bench-A", revision="r1", array_labels={"1": "TEST-1", "2": "TEST-2"})
 
 
 def test_params_round_trip_atomic(tmp_path):
@@ -197,7 +197,7 @@ def test_params_reject_bad_route(change):
 def test_params_reject_incompatible_records(tmp_path):
     record = _record()
     for key, value in (("board_backend_version", "v1"), ("voltage_model_revision", "other"),
-                       ("schema_version", 2), ("adc_bits", 16)):
+                       ("schema_version", 99), ("adc_bits", 16)):
         bad = json.loads(json.dumps(record))
         bad[key] = value
         with pytest.raises(ModelError):
@@ -213,7 +213,7 @@ def test_params_reject_incompatible_records(tmp_path):
 
 
 def test_v1_and_v2_records_are_not_interchangeable():
-    v1_like = {"format": "captest-sensor-params-1", "schema_version": 3, "board": {"board_type": "TestBoard_7953"}}
+    v1_like = {"format": "captest-sensor-params-2", "schema_version": 3, "board": {"board_type": "TestBoard_7953"}}
     with pytest.raises(ModelError, match="v1 SensorParams"):
         sp.parse_v2_params(v1_like)
     with pytest.raises(V1ModelError):
@@ -234,15 +234,11 @@ def test_v2_is_not_registered_as_a_force_stage():
     assert "testboard_7953.v2" not in text and "v2.forward" not in text
 
 
-def test_params_written_before_the_t_l_rename_load():
+def test_params_with_old_timing_names_are_obsolete():
     record = _record(t_e_range_s=[2e-6, 4e-5])
     del record["routes"]["2:5"]["t_l_range_s"]
-    assert sp.parse_v2_params(record).route(2, 5).t_l_range_s == (2e-6, 4e-5)
-
-
-# ----------------------------------------------------------------------- switch delay
-
-from pzt_force_engine.boards.testboard_7953.v2 import switch_delay as sd  # noqa: E402
+    with pytest.raises(ModelError, match="Obsolete"):
+        sp.parse_v2_params(record)
 
 
 def test_switch_delay_parts_and_kinds():
@@ -266,9 +262,6 @@ def test_switch_delay_without_measurement_is_assumed_and_flagged():
     est = sd.estimate(sd.LpspiClock.from_divider_formula(5_000_000))
     assert est.method == sd.METHOD_CONFIGURED and est.components["software_launch_s"]["kind"] == sd.ASSUMED
     assert est.components["pcs_to_sck_s"]["kind"] == sd.CALCULATED and est.notes
-    legacy = sd.legacy_estimate(5e6, 25)
-    assert legacy.legacy and legacy.delta_mux_s == pytest.approx(25e-9 + 1.5 / 5e6)
-    assert est.delta_mux_s - legacy.delta_mux_s == pytest.approx(20e-9 + 24 / 240e6 - 25e-9)
 
 
 def test_odd_divider_duty_uncertainty():
@@ -322,15 +315,15 @@ def test_recursive_with_voltage_dependent_c_d_steps_from_predictions():
         assert rec[k + 1] == pytest.approx(predict_next(PK, rec[k], tl[k], tm[k], 1.24), rel=1e-14)
 
 
-def test_params_k_round_trip_and_revision_1_files_load(tmp_path):
+def test_params_k_round_trip_and_revision_1_is_obsolete(tmp_path):
     entry = sp.build_route_entry(2, 5, PK, r_m_source="bias", c_pz_origin="fit", c_d_origin="fit")
-    record = sp.build_v2_params_record({"2:5": entry})
+    record = sp.build_v2_params_record({"2:5": entry}, array_labels={"1": "TEST-1", "2": "TEST-2"})
     assert record["voltage_model_revision"] == v2.MODEL_REVISION
     assert sp.parse_v2_params(record).route(2, 5).electrical == PK
     old = json.loads(json.dumps(_record()))
     old["voltage_model_revision"] = "testboard7953-v2-redistribution-rc-1"
     for key in ("k_cd_per_v", "v_cd_ref_v"):
         old["routes"]["2:5"].pop(key)
-    loaded = sp.parse_v2_params(old).route(2, 5).electrical
-    assert loaded.k_cd_per_v == 0.0 and loaded == P
+    with pytest.raises(ModelError, match="Obsolete"):
+        sp.parse_v2_params(old)
     assert ElectricalParams.from_dict({"c_pz_f": 80e-12, "c_d_f": 15e-12, "r_m_ohm": 470e3}) == P

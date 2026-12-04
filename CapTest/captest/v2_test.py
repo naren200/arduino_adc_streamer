@@ -7,7 +7,7 @@ Widget-free: the ``v2_test`` tab (``v2_test_panel.py``), the tests and offline r
 Terms (plan-captest-testboard7953-v2.md): ``Lag_m`` (``T_m_lag``) is the added wait while the
 sensor is connected, ``Lag_l`` (``T_l_lag``) the added wait while the MUX is parked on Vmid (the
 disconnected, leakage interval; called ``T_e``/``Lag_e`` before 2026-11-24 - files with the old
-names still load). Both are added to the firmware's mandatory guard and never coupled.
+names are obsolete). Both are added to the firmware's mandatory guard and never coupled.
 
 Timing of every transition comes from the recorded CS timestamps, each phase period separately
 (T_CS,l after the sensor sample, T_CS,m before the next one; firmware overhead, added lags and
@@ -132,11 +132,9 @@ class Condition:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Condition":
-        """Also reads files written before the T_e -> T_l rename (``lag_e_us``)."""
-        data = dict(data)
-        if "lag_l_us" not in data and "lag_e_us" in data:
-            data["lag_l_us"] = data.pop("lag_e_us")
-        data.pop("lag_e_us", None)
+        """Read the current disconnected-interval names only."""
+        if "lag_e_us" in data:
+            raise V2TestError("Obsolete condition; repeat the measurement")
         known = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -402,7 +400,6 @@ class TransientAnalysis:
     startup_span_lsb: float
     flags: List[str]
     switch: Optional[v2switch.SwitchDelayEstimate] = None
-    legacy_switch: Optional[v2switch.SwitchDelayEstimate] = None
     phases: Dict[str, object] = field(default_factory=dict)
     batch: Dict[str, object] = field(default_factory=dict)
     fit_window: Dict[str, object] = field(default_factory=dict)
@@ -560,8 +557,6 @@ def analyze_record(record: v2_protocol.V2Record, vref: float, setup: V2TestSetup
         cond = Condition(int(protocol.actual_spi_hz(record.spi_clock_hz)), record.lag_m_ns / 1000.0,
                          record.lag_l_ns / 1000.0)
     switch = switch_estimate_for(record, setup, info, timing)
-    legacy = v2switch.legacy_estimate(protocol.actual_spi_hz(record.spi_clock_hz), record.first_clock_delay_ns,
-                                      setup.sclk_high_fraction)
     sclk = switch.sclk
     delta = switch.delta_mux_s
     t_l, t_m, timing_ok = v2timing.intervals_checked(t_cs_l, t_cs_m, delta)
@@ -639,7 +634,7 @@ def analyze_record(record: v2_protocol.V2Record, vref: float, setup: V2TestSetup
     return TransientAnalysis(lsb, times, volts, tags, expected, park_index, sensor_index, sensor_ok, vmid_index,
                              t_cs_l, t_cs_m, np.asarray(t_l, float), np.asarray(t_m, float), timing_ok, link_ok,
                              link_reason, fit_mask, fit_reason, delta, first_selection, vmid, vmid_alt, vinf,
-                             settling, float(span), flags, switch, legacy, phases, batch, window)
+                             settling, float(span), flags, switch, phases, batch, window)
 
 
 GAP_ABS_S = 20e-6          # tolerance above a class median before a period counts as unrecorded time
@@ -798,9 +793,8 @@ class V2Transient:
     sclk_high_fraction: float = 0.5
     switch_timing: Optional[dict] = None   # capv2timing reply used for this record (None: not measured)
     firmware: Dict[str, object] = field(default_factory=dict)
-    # Timing of a record saved before the current timing revision, kept as an identifiable legacy
-    # estimate; the analysis above is recalculated from the raw frames (None for new records).
-    legacy_timing: Optional[dict] = None
+    # Printed physical array labels frozen for this acquisition.
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
 
     @property
     def info(self) -> Optional[dict]:
@@ -839,13 +833,12 @@ class V2Transient:
 
 def make_transient(record, chunks, info, cond, route, purpose, repeat, attempt, started, vref, r_m, r_m_src,
                    setup: V2TestSetup, rest_s=0.0, history=None, *, switch_timing: Optional[dict] = None,
-                   firmware: Optional[dict] = None, legacy_timing: Optional[dict] = None) -> V2Transient:
+                   firmware: Optional[dict] = None) -> V2Transient:
     transient = V2Transient(record, list(chunks), info, cond, tuple(route), purpose, int(repeat), int(attempt),
                             started, float(vref), float(r_m), r_m_src, float(rest_s), dict(history or {}))
     transient.sclk_high_fraction = setup.sclk_high_fraction
     transient.switch_timing = dict(switch_timing) if switch_timing else None
     transient.firmware = dict(firmware or {})
-    transient.legacy_timing = legacy_timing
     reanalyse(transient, setup)
     return transient
 
@@ -876,7 +869,6 @@ def timing_report(t: V2Transient) -> dict:
         "phase_periods": a.phases if a else {},
         "switch_delay": switch,
         "batch_check": a.batch if a else {},
-        "legacy_timing": t.legacy_timing,
         "statement": ("T_CS,l and T_CS,m are measured from the cycle-counter timestamps. delta_mux is a calculated "
                       "estimate (%s); T_m = T_CS,m - delta_mux and T_l = T_CS,l + delta_mux inherit its "
                       "uncertainty. The physical connection time is not independently verified."
@@ -917,9 +909,6 @@ def timing_report_text(t: V2Transient) -> str:
         lines.append("  (checks period bookkeeping only; delta_mux cancels in T_m + T_l)")
     else:
         lines.append("batch duration: %s (%s)" % (b.get("status", "UNAVAILABLE"), b.get("reason", "")))
-    if t.legacy_timing:
-        lines.append("legacy timing kept: %s, delta_mux %.1f ns" % (
-            t.legacy_timing.get("method", "legacy"), (t.legacy_timing.get("delta_mux_s") or float("nan")) * 1e9))
     return "\n".join(lines)
 
 
@@ -1162,12 +1151,13 @@ class ParamSnapshot:
     @classmethod
     def from_dict(cls, d: dict) -> "ParamSnapshot":
         p = d["params"]
-        params = ElectricalParams.from_dict(p)      # revision-1 snapshots: k_cd = 0
+        if "t_e_range_s" in d or "k_cd_per_v" not in p:
+            raise V2TestError("Obsolete parameter snapshot; repeat the measurement")
+        params = ElectricalParams.from_dict(p)
         return cls(d["id"], tuple(d["route"]), params, d["c_pz_origin"], d["c_d_origin"], d.get("r_m_source", ""),
                    d.get("source", ""), list(d.get("status", [])),
                    tuple(d["t_m_range_s"]) if d.get("t_m_range_s") else None,
-                   (tuple(d.get("t_l_range_s") or d.get("t_e_range_s"))       # t_e: before the T_l rename
-                    if (d.get("t_l_range_s") or d.get("t_e_range_s")) else None),
+                   tuple(d["t_l_range_s"]) if d.get("t_l_range_s") else None,
                    list(d.get("spi_hz_values", [])), tuple(d["v_vmid_ref"]) if d.get("v_vmid_ref") else None,
                    {k: tuple(v) for k, v in (d.get("v_inf_refs") or {}).items()},
                    {k: v for k, v in (d.get("uncertainty") or {}).items() if v is not None},
@@ -1298,7 +1288,9 @@ class V2Session:
 
     def __init__(self, board_id: str, vref: float, setup: V2TestSetup, *, created: Optional[datetime] = None,
                  folder=None, board_instance: str = "", firmware: Optional[dict] = None,
-                 capability: Optional[dict] = None):
+                 capability: Optional[dict] = None, array_labels=None):
+        from .array_labels import labels
+        self.array_labels = labels(array_labels or {"1": None, "2": None})
         self.board_id = board_id
         self.vref = float(vref)
         self.setup = setup
@@ -1353,6 +1345,7 @@ class V2Session:
         return v2_io.save_session(self)
 
     def add_transient(self, t: V2Transient, store: bool = True) -> None:
+        t.array_labels = dict(self.array_labels)
         self.transients.append(t)
         if store:
             from . import v2_io
@@ -1391,8 +1384,7 @@ class V2Session:
             "include_comparisons": include_comparisons,
             "timing": {"timing_revision": v2timing.TIMING_REVISION,
                        "switch_delay_revision": v2switch.SWITCH_DELAY_REVISION,
-                       "methods": sorted({t.analysis.switch.method for t in usable if t.analysis.switch}),
-                       "recalculated_legacy_records": sum(1 for t in usable if t.legacy_timing)},
+                       "methods": sorted({t.analysis.switch.method for t in usable if t.analysis.switch})},
             "loaded_snapshot_id": self.loaded.get("%d:%d" % tuple(route)).id
             if "%d:%d" % tuple(route) in self.loaded else None,
             "records_used": [t.fingerprint for t in usable],
@@ -1501,6 +1493,9 @@ def run_session(client, session: V2Session, *, clock, bias_lookup: Callable[[int
     before the next sensor. Other ADCs stay parked; afterwards every converter is parked and the
     prior SPI clock restored, also after an error or a cancellation."""
     setup = session.setup
+    from .array_labels import require_connected, connector_for_adc
+    for route in setup.routes:
+        require_connected(session.array_labels, connector_for_adc(route[0]))
     problems = [p for c in setup.conditions for p in validate_condition(c, setup)]
     if not setup.conditions or problems:
         raise V2TestError("invalid timing matrix: %s" % ("; ".join(sorted(set(problems))) or "no conditions"))
@@ -1521,6 +1516,7 @@ def run_session(client, session: V2Session, *, clock, bias_lookup: Callable[[int
     done = 0
 
     def stored(t: V2Transient) -> None:
+        t.array_labels = dict(session.array_labels)
         session.add_transient(t, store)
         on_transient(t)
 
@@ -1616,6 +1612,7 @@ def measure_and_compare(client, session: V2Session, snap: ParamSnapshot, cond: C
     session.routes_info.setdefault("%d:%d" % tuple(route), {"r_m_ohm": float(r_m), "r_m_source": r_m_source})
 
     def stored(t: V2Transient) -> None:
+        t.array_labels = dict(session.array_labels)
         session.add_transient(t, store)
         on_transient(t)
 

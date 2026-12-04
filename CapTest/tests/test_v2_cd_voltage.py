@@ -126,7 +126,7 @@ def test_session_shared_cd_revision_save_and_reload(tmp_path):
     setup = vt.V2TestSetup(routes=[(2, 5), (2, 6)], repeats=1, pilot=False, rest_s=0.5,
                            conditions=[vt.Condition(20_000_000, 0, 0, "production"),
                                        vt.Condition(20_000_000, 10, 0, "production")])
-    session = vt.V2Session("TestBoard_7953", 2.5, setup)
+    session = vt.V2Session("TestBoard_7953", 2.5, setup, array_labels={"1": "TEST-1", "2": "TEST-2"})
     vt.run_session(client, session, clock=clock, store=True,
                    bias_lookup=lambda a, c: (device.r_actual["%d:%d" % (a, c)], "simulated R_bias"))
     configs = {r: vt.fit_config_for(session, r) for r in setup.routes}
@@ -147,7 +147,7 @@ def test_session_shared_cd_revision_save_and_reload(tmp_path):
     assert snap.params.k_cd_per_v == result.k_cd_per_v
     # A parameter file carries k; a loaded C_d brings its own k into the fit configuration.
     path = tmp_path / "p.json"
-    v2_io.save_parameters(path, [snap])
+    v2_io.save_parameters(path, [snap], array_labels={"1": "TEST-1", "2": "TEST-2"})
     entry = v2_io.load_parameters(path).route(2, 5)
     assert entry.electrical.k_cd_per_v == result.k_cd_per_v
     loaded.set_loaded(snap)
@@ -155,8 +155,7 @@ def test_session_shared_cd_revision_save_and_reload(tmp_path):
     assert cfg.c_d_value_f == snap.params.c_d_f and cfg.k_cd_per_v == snap.params.k_cd_per_v
 
 
-def test_revision_1_snapshots_load_with_constant_c_d():
-    snap = vt.ParamSnapshot.from_dict({"id": "x", "route": [2, 5], "c_pz_origin": "fit", "c_d_origin": "fit",
-                                       "params": {"c_pz_f": 80e-12, "c_d_f": 14e-12, "r_m_ohm": 470e3,
-                                                  "r_l_ohm": 10e9, "gamma": 0.85}})
-    assert snap.params.k_cd_per_v == 0.0 and not snap.params.voltage_dependent
+def test_revision_1_snapshots_are_obsolete():
+    with pytest.raises(vt.V2TestError, match="Obsolete"):
+        vt.ParamSnapshot.from_dict({"id": "x", "route": [2, 5], "c_pz_origin": "fit", "c_d_origin": "fit",
+                                   "params": {"c_pz_f": 80e-12, "c_d_f": 14e-12, "r_m_ohm": 470e3}})
