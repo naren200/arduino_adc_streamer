@@ -362,12 +362,12 @@ def test_two_masses_two_repeats_fit_validate_and_save(gm, tmp_path):
     assert len(rec["trials"]) == 4
     assert fc.compatibility(rec, board_instance="b1", layout_hash=gm.layout_hash,
                             capture_signature=ctl.signature(),
-                            manifest_sha256=ctl.forces.electrical_hash()) == []
+                            manifest_sha256=ctl.forces.electrical_hash(GID)) == []
     # embedding the fitted sensitivity in the bundle keeps the record's link valid
     ctl.forces.set_d33_eff(GID, fit.d33_eff, {"record": path.name})
     assert fc.compatibility(rec, board_instance="b1", layout_hash=gm.layout_hash,
                             capture_signature=ctl.signature(),
-                            manifest_sha256=ctl.forces.electrical_hash()) == []
+                            manifest_sha256=ctl.forces.electrical_hash(GID)) == []
     # saving again produces a new revision of the same record, nothing else
     ctl.save(store)
     assert store.load(ctl.key)["revision"] == 2 and len(store.list()) == 1

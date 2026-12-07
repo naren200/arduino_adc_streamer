@@ -10,6 +10,7 @@ GUI never moves a window. Capturing never depends on plotting: ``tick`` only rea
 from __future__ import annotations
 
 from . import array_labels as arrays
+from .force_method import V1Backend
 
 import functools
 import copy
@@ -128,7 +129,7 @@ class ForceCalibrationController:
         self._trial_index = 0
         self._previous_record: Optional[dict] = None
         self._session_id = uuid.uuid4().hex
-        self._electrical_hash = forces.electrical_hash()
+        self._electrical_hash = forces.electrical_hash(self.group.group_id)
         self._model_provenance = forces.model_provenance(group_id)
         self._applied_leakage = None
         self.off_states: Dict[Channel, off.OffStateRecord] = {}     # per channel, never auto-applied
@@ -247,21 +248,21 @@ class ForceCalibrationController:
         base = self.base_model_revision()
         return digest({"base": base, "unloaded_correction": self.unloaded_correction}) if self.unloaded_correction else base
 
+    @property
+    def backend(self):
+        return V1Backend(self.models, positions={r.ref: r.position for r in self.group.routes},
+                         polarity=self.polarity, route_polarity=self.route_polarity,
+                         leakage=self.leakage_models, span_volts=self.settings.vref,
+                         inputs=self.forces, group_id=self.group.group_id, scan_signature=self.scan.signature())
+
     def base_model_revision(self):
-        value = {"electrical": self._electrical_hash,
-                       "models": {str(r): asdict(m) for r, m in self.models.items()},
-                       "leakage": {str(r): asdict(m) for r, m in self.leakage_models.items()},
-                       "correction_revision": self._correction_revision,
-                       "excursion_guard_v": self.excursion_guard_v}
-        if any(v != 1 for v in self.route_polarity.values()):
-            value["relative_polarity"] = self.route_polarity_json()
-        return digest(value)
+        return self.backend.basis_hash()
 
     def _basis(self):
         return digest({"model": self.model_revision(), "trials": [t.to_json() for t in self.trials],
                        "limits": self.limits, "reference": self.reference_kind,
                        "configured_relative_polarity": self.forces.relative_polarity(self.group.group_id),
-                       "electrical_current": self.forces.electrical_hash()})
+                       "electrical_current": self.forces.electrical_hash(self.group.group_id)})
 
     def invalidate(self, reason):
         had_fit = self.fit is not None or self.validation is not None
@@ -392,7 +393,7 @@ class ForceCalibrationController:
             raise SessionError("; ".join(self.forces.quality_issues(self.group.group_id)))
         if self.route_polarity != self.forces.route_polarity(self.group.group_id):
             raise SessionError("relative polarity differs from the force-input file; update the calibration")
-        if self.forces.electrical_hash() != self._electrical_hash:
+        if self.forces.electrical_hash(self.group.group_id) != self._electrical_hash:
             self.invalidate("electrical inputs changed; create a new calibration")
             raise SessionError(self._stale_reason)
         if not polarity_test:
@@ -625,7 +626,7 @@ class ForceCalibrationController:
                     model_basis=self.base_model_revision(), signature=self.signature(),
                     max_rate_error_c_per_s=self._linear_rate_budget,
                     leakage=self.leakage_models, polarity=self.polarity, span_volts=self.settings.vref,
-                    route_polarity=self.route_polarity, min_settle_s=force_zero.UNLOADED_SETTLE_S)
+                    route_polarity=self.route_polarity, min_settle_s=force_zero.UNLOADED_SETTLE_S, backend=self.backend)
                 # VD/reference validation is separate from the signed per-channel
                 # charge-rate fit and must still pass before applying a correction.
                 vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
@@ -669,7 +670,7 @@ class ForceCalibrationController:
             model_basis=self.base_model_revision(), signature=self.signature(),
             max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
             polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
-            min_settle_s=force_zero.UNLOADED_SETTLE_S)
+            min_settle_s=force_zero.UNLOADED_SETTLE_S, backend=self.backend)
         arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         record.update(training_mode="continuous_to_weight" if self._linear_pretest else "unloaded_only",
                       minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
@@ -751,7 +752,7 @@ class ForceCalibrationController:
             raise SessionError("the press test needs baseline, press and release marks")
         report = force_polarity.check_press(self.models, self.last_weight_result.samples, trial.marks,
             span_volts=self.settings.vref, window_s=self.window_s, guard_s=self.guard_s,
-            leakage=self.leakage_models or None)
+            leakage=self.leakage_models or None, backend=self.backend)
         report.update(group_id=self.group.group_id, created=fc._now(),
                       capture_file=trial.capture_file, capture_sha256=trial.capture_sha256,
                       sidecar=trial.sidecar, model_revision=self.model_revision(), marks_s=trial.to_json()["marks_s"])
@@ -772,7 +773,7 @@ class ForceCalibrationController:
         samples, _ = self.session.assembler.live_samples()
         try:
             self._polarity_progress = force_polarity.detect_press(self.models, samples,
-                span_volts=self.settings.vref, leakage=self.leakage_models or None)
+                span_volts=self.settings.vref, leakage=self.leakage_models or None, backend=self.backend)
         except (fm.ModelError, ValueError, ArithmeticError) as exc:
             self._finish_polarity(reason="polarity analysis: " + str(exc))
             return
@@ -794,7 +795,7 @@ class ForceCalibrationController:
                 row = rows.setdefault("%d:%d" % ref, {"status": "unclear", "suggested_sign": None, "reasons": []})
                 row.update(status="unclear", suggested_sign=None)
                 row["reasons"].extend(reasons or ["incomplete press/release"])
-                row.setdefault("range", fm.range_report(model, result.samples.get(ref, {}).get("volts", []), span_volts=self.settings.vref))
+                row.setdefault("range", self.backend.headroom(ref, result.samples.get(ref, {}).get("volts", [])))
         arrays.stamp(report, self.forces.data["array_labels"], self.group.array)
         report.update(format="captest-press-polarity-3", automatic=True, phase="complete",
             group_id=self.group.group_id, created=fc._now(), model_revision=self.model_revision(),
@@ -878,7 +879,7 @@ class ForceCalibrationController:
                                 position=self.contact_position if contact_position is None else contact_position,
                                 fixed_bias=force_zero.bias_values(self.unloaded_correction),
                                 fixed_drift=force_zero.drift_values(self.unloaded_correction),
-                                route_polarity=self.route_polarity,
+                                route_polarity=self.route_polarity, backend=self.backend,
                                 bias_source=digest(self.unloaded_correction) if self.unloaded_correction else "")
         trial.reference_kind = self.reference_kind
         trial.model_revision = self.model_revision()
@@ -954,9 +955,8 @@ class ForceCalibrationController:
         if self.capture_purpose == "polarity_test":
             resid, head = {}, {}
             for ref, d in samples.items():
-                resid[ref] = (d["t"], fm.residuals(self.models[ref], d["volts"], d["tc"], d.get("valid"),
-                    d.get("generation"), self.leakage_models.get(ref, fm.NO_LEAKAGE), d.get("toff")))
-                head[ref] = fm.range_report(self.models[ref], d["volts"], span_volts=self.settings.vref)
+                resid[ref] = (d["t"], self.backend.residual(ref, d)[0])
+                head[ref] = self.backend.headroom(ref, d["volts"])
             t = np.asarray(next(iter(samples.values()))["t"])
             blank = np.full(len(t), np.nan)
             return LiveView("polarity_test", self.polarity_prompt(), session.device_time_s,
@@ -964,7 +964,7 @@ class ForceCalibrationController:
                 fc.sampling_rates(samples, last=2000))
         try:
             measuring_linear = self._unloaded_duration_s is not None
-            charge = fm.accumulate(self.models, samples, {} if measuring_linear else self._live_bias(samples, marks),
+            charge = self.backend.accumulate(samples, {} if measuring_linear else self._live_bias(samples, marks),
                                    self.polarity, self.leakage_models or None,
                                    None if measuring_linear else force_zero.drift_values(self.unloaded_correction),
                                    self.route_polarity)
@@ -977,11 +977,10 @@ class ForceCalibrationController:
             range_start = max(force_zero.UNLOADED_SETTLE_S,
                               session.device_time_s - (self._unloaded_duration_s-force_zero.UNLOADED_SETTLE_S))
         for ref, d in samples.items():
-            e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
+            e = self.backend.residual(ref, {k: v for k, v in d.items() if k != "generation"})[0]
             resid[ref] = (d["t"], e)
             _, inputs = fm.range_window(d["t"], range_start)
-            head[ref] = fm.range_report(self.models[ref], np.asarray(d["volts"])[inputs], span_volts=self.settings.vref)
+            head[ref] = self.backend.headroom(ref, np.asarray(d["volts"])[inputs])
         origin = marks.get("baseline_end", None)
         force = charge.force(self.d33_initial, origin_t=origin if origin is not None else None)
         if origin is None and self.unloaded_correction is None and not self._linear_pretest:
@@ -1003,8 +1002,7 @@ class ForceCalibrationController:
         if end is None:
             return bias
         for ref, d in samples.items():
-            e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
+            e = self.backend.residual(ref, {k: v for k, v in d.items() if k != "generation"})[0]
             sel = (d["t"] >= start) & (d["t"] <= end) & np.isfinite(e)
             if sel.sum() >= 8:
                 bias[ref] = float(e[sel].mean())
@@ -1022,7 +1020,7 @@ class ForceCalibrationController:
         if self.route_polarity != self.forces.route_polarity(self.group.group_id):
             self.invalidate("relative channel polarity changed")
             raise SessionError(self._stale_reason)
-        if self.forces.electrical_hash() != self._electrical_hash:
+        if self.forces.electrical_hash(self.group.group_id) != self._electrical_hash:
             self.invalidate("electrical inputs changed")
             raise SessionError(self._stale_reason)
         self.validation = None
@@ -1036,7 +1034,7 @@ class ForceCalibrationController:
 
     def validate(self, test_repeats: Optional[Sequence[int]] = None,
                  limit_n: Optional[float] = None) -> fm.Validation:
-        if (self._analysis_error or self.forces.electrical_hash() != self._electrical_hash
+        if (self._analysis_error or self.forces.electrical_hash(self.group.group_id) != self._electrical_hash
                 or self.route_polarity != self.forces.route_polarity(self.group.group_id)):
             self.invalidate("trial reanalysis or electrical context is stale")
             raise SessionError(self._analysis_error or self._stale_reason)
@@ -1347,7 +1345,7 @@ class ForceCalibrationController:
             self.key, array=self.group.array, pzt=self.group.pzt, d33_initial=self.d33_initial,
             fit=self.fit, validation=self.validation, trials=self.trials, wizard=self.wizard,
             polarity=self.polarity, g=self.g,
-            manifest_sha256=self.forces.electrical_hash(),
+            manifest_sha256=self.forces.electrical_hash(self.group.group_id),
             leakage=self._applied_leakage, simulated=self.simulated, mounting_notes=self.mounting,
             schedule=self.scan.to_json(), previous=self._previous_record, limits=self.limits)
         record.update(model_revision=self.model_revision(), model_provenance=self._model_provenance,

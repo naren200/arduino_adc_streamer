@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from . import force_model as fm
+from .force_method import as_backend
 from pzt_force_engine.boards.testboard_7953.v1.corrections import bias_values, drift_values
 
 UNLOADED_SETTLE_S = 10.
@@ -39,7 +40,7 @@ def verify_source(record, directory=None):
 
 def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
                    max_rate_error_c_per_s, leakage=None, polarity=1., span_volts=2.5,
-                   route_polarity=None, min_settle_s=2.):
+                   route_polarity=None, min_settle_s=2., backend=None):
     """Search caller's recent tail for a line, then check its frozen slope on a later half.
 
     No fit uses the startup transient or a prior trial's baseline subtraction.
@@ -51,14 +52,15 @@ def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
     start, middle = end_s - window_s, end_s - window_s / 2
     if set(models) != set(samples):
         raise fm.ModelError("linear drift capture does not contain every selected route")
-    q = fm.accumulate(models, samples, polarity=polarity, leakage=leakage, route_polarity=route_polarity)
+    backend = as_backend(models, backend, polarity=polarity, leakage=leakage, route_polarity=route_polarity, span_volts=span_volts)
+    q = backend.accumulate(samples, polarity=polarity, leakage=leakage, route_polarity=route_polarity)
     routes, reasons = {}, []
     raw_rate = corrected_rate = bound_sum = 0.
     for ref, model in models.items():
         t, charge = q.per_route_q[ref]
         data = samples[ref]
         domain, inputs = fm.range_window(t, start, end_s)
-        report = fm.range_report(model, np.asarray(data["volts"])[inputs], span_volts=span_volts)
+        report = backend.headroom(ref, np.asarray(data["volts"])[inputs])
         bad_samples = "valid" in data and not np.all(np.asarray(data["valid"])[domain])
         bad_tc = np.any(~np.isfinite(np.asarray(data["tc"])[domain])) or np.any(np.asarray(data["tc"])[domain] <= 0)
         if report["invalid_input"] or report["clipped"] or report["outside_fitted_range"] or bad_samples or bad_tc:
@@ -119,7 +121,7 @@ def _blocks(t, e, window, block_s=.25):
 
 
 def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None,
-            polarity=1., span_volts=2.5, skip_s=2., route_polarity=None):
+            polarity=1., span_volts=2.5, skip_s=2., route_polarity=None, backend=None):
     """Legacy residual-bias estimate; new controller training uses analyse_linear.
 
     A constant voltage residual per visit produces dQ = Ctotal*e. Subtracting
@@ -129,6 +131,7 @@ def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None
     """
     if not math.isfinite(duration_s) or duration_s < 6:
         raise fm.ModelError("unloaded drift measurement must last at least 6 seconds")
+    backend = as_backend(models, backend, polarity=polarity, leakage=leakage, route_polarity=route_polarity, span_volts=span_volts)
     middle = (skip_s + duration_s) / 2
     fit_window, check_window = (skip_s, middle), (middle, duration_s)
     routes, reasons = {}, []
@@ -143,13 +146,12 @@ def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None
                 or not np.all(np.isfinite(v)) or not np.all(data.get("valid", True))):
             raise fm.ModelError("invalid unloaded samples/timestamps on %s" % (ref,))
         _, inputs = fm.range_window(t, skip_s, duration_s)
-        report = fm.range_report(model, v[inputs], span_volts=span_volts)
+        report = backend.headroom(ref, v[inputs])
         if report["clipped"]:
             reasons.append("%s: ADC headroom exceeded" % (ref,))
         if report["outside_fitted_range"]:
             reasons.append("%s: voltage fell below the electrical model's fitted range" % (ref,))
-        e = fm.residuals(model, v, data["tc"], data.get("valid"), data.get("generation"),
-                         leak.get(ref, fm.NO_LEAKAGE), data.get("toff"))
+        e, _ = backend.residual(ref, data)
         train = _blocks(t, e, fit_window)
         check = _blocks(t, e, check_window)
         bias, check_bias = float(train.mean()), float(check.mean())

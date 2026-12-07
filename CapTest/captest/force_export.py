@@ -512,7 +512,7 @@ class ForceInputs:
         self.data["force_inputs"]["d33_eff_c_per_n"][group_id] = {
             "value": d33_c_per_n, "provenance": provenance,
             "status": provenance.get("status", "fitted_provisional"),
-            "electrical_manifest_sha256": self.electrical_hash(),
+            "electrical_manifest_sha256": self.electrical_hash(group_id),
             "relative_polarity": self.relative_polarity(group_id),
             "off_leakage_pc_per_s": self.off_leakage_pc_per_s(group_id),
             "charge_conversion_model": force_model.CHARGE_MODEL,
@@ -630,8 +630,8 @@ class ForceInputs:
                 self.set_off_state(gid, ref, entry)
 
     def _refresh(self) -> None:
-        electrical = self.electrical_hash()
         for gid, entry in self.data["force_inputs"]["d33_eff_c_per_n"].items():
+            electrical = self.electrical_hash(gid)
             if entry.get("off_leakage_pc_per_s", 0) != self.off_leakage_pc_per_s(gid):
                 entry["status"] = "stale"
                 entry["stale_reason"] = "off leakage rate changed since force validation"
@@ -684,10 +684,26 @@ class ForceInputs:
         text = json.dumps(self._body(), sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    def electrical_hash(self) -> str:
+    def package_fingerprint(self, group_id):
+        """Calculation identity of the selected package, excluding history and clocks."""
+        group = self.data["mapping"]["groups"][group_id]
+        current = self.latest(group_id) or {}
+        fields = ("ref", "position", "r_bias_ohm", "c_total_f", "v_d_v", "c0", "c1_per_v", "qv_v",
+                  "d_min_v", "d_max_v", "voltage_model_revision", "t_l_range_s", "t_m_range_s")
+        routes = sorted(({key: row.get(key) for key in fields} for row in current.get("routes", [])),
+                        key=lambda row: row["position"])
+        body = sanitize({"group": group, "identity": arrays.entry_identity(self.data["array_labels"], group["array"]),
+                         "routes": routes, "model": self.data["charge_conversion_model"],
+                         "acquisition": self.data["acquisition"]["signature"],
+                         "board": {k: self.data["provenance"][k] for k in ("board_type", "board_instance", "origin")}})
+        return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def electrical_hash(self, group_id=None) -> str:
         """Hash of the electrical inputs only (mapping, acquisition, packages with their raw
         evidence). Calibration records refer to this, so embedding a fitted sensitivity or
         merge bookkeeping later does not make a record look stale; re-measuring does."""
+        if group_id is not None:
+            return self.package_fingerprint(group_id)
         packet_ids = set()
 
         def collect(value):
@@ -761,7 +777,7 @@ class ForceInputs:
             raise ForceExportError("unknown package %s" % group_id)
         key = "%d:%d" % tuple(ref)
         entry = dict(entry)
-        entry.setdefault("electrical_manifest_sha256", self.electrical_hash())
+        entry.setdefault("electrical_manifest_sha256", self.electrical_hash(group_id))
         self.data.setdefault("off_state", {}).setdefault(group_id, {})[key] = sanitize(entry)
         self.data["updated"] = _now()
         if self.source_path is not None:
@@ -769,7 +785,7 @@ class ForceInputs:
 
     def off_state_current(self, group_id: str, key: str) -> bool:
         entry = self.data.get("off_state", {}).get(group_id, {}).get(key)
-        return bool(entry) and entry.get("electrical_manifest_sha256") == self.electrical_hash()
+        return bool(entry) and entry.get("electrical_manifest_sha256") == self.electrical_hash(group_id)
 
     @classmethod
     def load(cls, path, group_map: Optional[sensor_groups.GroupMap] = None) -> "ForceInputs":

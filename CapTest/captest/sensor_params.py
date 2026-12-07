@@ -83,9 +83,10 @@ def _captest_status(route):
 def build(inputs):
     from .array_labels import entry_identity
     data = inputs.data
-    electrical = inputs.electrical_hash()
+    manifest_electrical = inputs.electrical_hash()
     groups = {}
     for gid, mapping in data["mapping"]["groups"].items():
+        electrical = inputs.electrical_hash(gid)
         revision = inputs.latest(gid)
         routes = {tuple(r["ref"]): r for r in revision["routes"]} if revision else {}
         state = data.get("sensor_params_state", {}).get(gid, {})
@@ -182,7 +183,7 @@ def build(inputs):
         "board": {k: data["provenance"].get(k) for k in ("board_type", "board_instance", "origin")},
         "firmware": data["provenance"].get("firmware", {}),
         "source_file": inputs.source_path.name if inputs.source_path else None,
-        "electrical_manifest_sha256": electrical,
+        "electrical_manifest_sha256": manifest_electrical,
         "charge_conversion_model": data["charge_conversion_model"],
         "adc_bits": data["acquisition"]["adc_bits"], "voltage_span_v": data["acquisition"]["voltage_span_v"],
         "electrical_acquisition_signature": data["acquisition"]["signature"],

@@ -94,7 +94,7 @@ def test_saved_tau_off_predictor_is_restored_with_its_drift(gm,tmp_path):
     ctl=make_controller(gm,rig,tmp_path)
     ctl.leakage_models={r:fm.LeakageModel.from_tau_off(.3,0.,"tau-test") for r in ctl.models}
     ctl.unloaded_correction=drift_for(ctl)
-    state={"electrical_manifest_sha256":rig[3].electrical_hash(),"route_polarity":ctl.route_polarity_json(),
+    state={"electrical_manifest_sha256":rig[3].electrical_hash(GID),"route_polarity":ctl.route_polarity_json(),
         "off_leakage_pc_per_s":0,"capture_signature":ctl.signature(),"unloaded_correction":ctl.unloaded_correction,
         "leakage":{"kind":"tau_off","channels":{"%d:%d"%r:{"tau_off_s":.3,"target_v":0.,"revision":"tau-test"}
                                                    for r in ctl.models}}}
@@ -109,7 +109,7 @@ def test_saved_correction_gain_and_legacy_scan_signature_are_restored(gm,tmp_pat
     ctl.unloaded_correction=drift_for(ctl)
     forces=rig[3]
     forces.set_d33_eff(GID,-330e-12,{"status":"validated"})
-    state={"electrical_manifest_sha256":forces.electrical_hash(),
+    state={"electrical_manifest_sha256":forces.electrical_hash(GID),
         "route_polarity":ctl.route_polarity_json(),"off_leakage_pc_per_s":150,
         "capture_signature":ctl.signature(),"force_status":"calibrated",
         "initial_d33_c_per_n":-600e-12,"unloaded_correction":ctl.unloaded_correction,

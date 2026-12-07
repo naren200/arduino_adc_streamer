@@ -4,15 +4,17 @@ from __future__ import annotations
 import numpy as np
 
 from . import force_model as fm
+from .force_method import as_backend
 
 AUTO_TIMEOUT_S = 20.
 AUTO_BIN_S = .01
 AUTO_BASELINE_BINS = 25
 
 
-def _polarity_range(model, volts, span_volts):
+def _polarity_range(model, volts, span_volts, backend=None):
     """Clipping is diagnostic for a direction check, not a rejection of its sign."""
-    report = fm.range_report(model, volts, span_volts=span_volts)
+    backend = as_backend({model.ref: model}, backend, span_volts=span_volts)
+    report = backend.headroom(model.ref, volts)
     v = np.asarray(volts)
     lsb = span_volts / (1 << fm.ADC_BITS_7953)
     report["saturated_sample_count"] = int(np.sum((v <= 0) | (v >= span_volts - lsb)))
@@ -26,7 +28,7 @@ def _polarity_range(model, volts, span_volts):
     return report, notes
 
 
-def detect_press(models, samples, *, span_volts=2.5, leakage=None):
+def detect_press(models, samples, *, span_volts=2.5, leakage=None, backend=None):
     """Listen for a short press and opposite release, with no action marks or hold.
 
     Use prediction innovations so ordinary RC relaxation after a press is not
@@ -34,6 +36,7 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
     until the first event; it freezes for the press/release pair. Detection uses
     absolute channel activity, never the signed group sum or existing signs.
     """
+    backend = as_backend(models, backend, leakage=leakage, span_volts=span_volts)
     pending = {"format": "captest-press-polarity-3", "automatic": True,
                "phase": "quiet", "status": "listening", "complete": False}
     if set(samples) != set(models) or not samples or any(not len(d["t"]) for d in samples.values()):
@@ -47,8 +50,7 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
     residuals, blocks = {}, []
     for ref in refs:
         d = samples[ref]
-        e = fm.residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                         (leakage or {}).get(ref, fm.NO_LEAKAGE), d.get("toff"))
+        e, _ = backend.residual(ref, d)
         residuals[ref] = e
         ix = np.floor(np.asarray(d["t"]) / AUTO_BIN_S).astype(int)
         use = (ix >= 0) & (ix < count) & np.isfinite(e)
@@ -113,7 +115,7 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
         row = {"status": "unclear", "reasons": [], "suggested_sign": None, "bias_v": bias}
         rows["%d:%d" % ref] = row
         active_samples, inputs = fm.range_window(t, p_start, r_end)
-        report, row["notes"] = _polarity_range(model, np.asarray(d["volts"])[inputs], span_volts)
+        report, row["notes"] = _polarity_range(model, np.asarray(d["volts"])[inputs], span_volts, backend)
         row["range"] = report
         if report["invalid_input"]:
             row["reasons"].append("non-finite voltage")
@@ -124,9 +126,8 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None):
         for name, a, b in (("press", p_start, p_end), ("release", r_start, r_end)):
             select = (t >= a) & (t < b)
             n = int(select.sum())
-            charge = float(np.nansum(e[select] - bias) * model.c_total)
-            bound = model.c_total * max(5 * noise * np.sqrt(n),
-                5 * noise * n / np.sqrt(max(1, len(quiet_values))), 3 * span_volts / 4096)
+            charge = backend.charge_sum(ref, e[select] - bias, d, select)
+            bound = backend.polarity_noise_bound(ref, noise, n, len(quiet_values), span_volts)
             sign = (1 if charge > 0 else -1) if abs(charge) > bound else 0
             row.update({name + "_q_c": charge, name + "_threshold_c": bound, name + "_direction": sign})
             if not sign:
@@ -155,7 +156,7 @@ def _suggest(rows):
 
 
 def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=.3,
-                leakage=None):
+                leakage=None, backend=None):
     """Suggest relative signs from marked press/release events, without fitting gain.
 
     The unloaded bias is measured per route. Each event uses its own pre-event
@@ -163,6 +164,7 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
     and opposite. The majority press direction defines relative +1; this does
     not determine absolute force polarity or distinguish wiring from mechanics.
     """
+    backend = as_backend(models, backend, leakage=leakage, span_volts=span_volts).unsigned()
     if set(models) != set(samples):
         raise fm.ModelError("polarity test needs every selected channel")
     windows = {
@@ -177,11 +179,10 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
     bias = {}
     for ref, model in models.items():
         d = samples[ref]
-        e = fm.residuals(model, d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                         (leakage or {}).get(ref, fm.NO_LEAKAGE), d.get("toff"))
-        bias[ref] = fm.estimate_bias(ref, d["t"], e, marks.baseline).bias_v
+        e, _ = backend.residual(ref, d)
+        bias[ref] = backend.estimate_bias(ref, d["t"], e, marks.baseline).bias_v
     # Deliberately omit existing common/relative signs and frozen signed drift.
-    charge = fm.accumulate(models, samples, bias, leakage=leakage)
+    charge = backend.accumulate(samples, bias, leakage=leakage)
     rows = {}
     for ref, model in models.items():
         d = samples[ref]
@@ -189,7 +190,7 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
         row = {"status": "unclear", "reasons": [], "suggested_sign": None}
         rows["%d:%d" % ref] = row
         active, inputs = fm.range_window(t, windows["pre_press"][0], windows["post_release"][1])
-        report, row["notes"] = _polarity_range(model, np.asarray(d["volts"])[inputs], span_volts)
+        report, row["notes"] = _polarity_range(model, np.asarray(d["volts"])[inputs], span_volts, backend)
         row["range"] = report
         row["bias_v"] = bias[ref]
         if (not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0)
@@ -208,7 +209,7 @@ def check_press(models, samples, marks, *, span_volts=2.5, window_s=.5, guard_s=
                 event = fm.event_step(t, q, pre, post, mode="pre")
                 # A conservative charge/noise floor avoids guessing a sign from
                 # quantisation, weak contact or strongly varying endpoint windows.
-                threshold = max(5 * event.rms, 5 * span_volts / 4096 * model.c_total)
+                threshold = max(5 * event.rms, 5 * span_volts / 4096 * backend.charge_scale(ref, d))
                 row[name + "_q_c"] = event.delta_q
                 row[name + "_threshold_c"] = threshold
                 row[name + "_direction"] = (1 if event.delta_q > 0 else -1) if abs(event.delta_q) > threshold else 0

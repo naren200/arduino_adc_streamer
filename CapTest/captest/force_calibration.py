@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import force_model as fm
+from .force_method import as_backend
 from .force_export import ForceExportError, ForceInputs, sanitize
 from . import array_labels as arrays
 
@@ -306,13 +307,15 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
                   fixed_bias: Optional[Dict[Channel, float]] = None, bias_source: str = "",
                   fixed_drift: Optional[Dict[Channel, float]] = None,
                   route_polarity: Optional[Dict[Channel, float]] = None,
-                  range_policy: str = RANGE_POLICY) -> TrialResult:
+                  range_policy: str = RANGE_POLICY, backend=None) -> TrialResult:
     """Placement and removal events of one mass from one continuous capture.
 
     The raw residuals are bias-corrected with a per-route bias frozen on the unloaded baseline
     window. A trial is rejected for clipping, a voltage outside the fitted range, an unstable
     window, or windows with too few samples; rejected trials keep their reasons.
     """
+    backend = as_backend(models, backend, polarity=polarity, route_polarity=route_polarity,
+                         leakage=leakage, span_volts=capture.span_volts)
     reasons: List[str] = []
     flags: List[str] = []
     ranges = {}
@@ -323,7 +326,7 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
     for ref, d in capture.samples.items():
         active, inputs = fm.range_window(d["t"], range_start)
         v = np.asarray(d["volts"])
-        rep = fm.range_report(models[ref], v[inputs], span_volts=capture.span_volts)
+        rep = backend.headroom(ref, v[inputs])
         if range_policy == RANGE_POLICY:
             rep.update(range_policy=range_policy, analysis_start_s=range_start,
                        checked_sample_count=int(inputs.sum()),
@@ -346,7 +349,7 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
         if not rep["coverage_known"]:
             flags.append("UNKNOWN_MODEL_DOMAIN")
         rep["above_vd_duration_s"] = float(np.sum(np.diff(d["t"]) * active[1:] *
-                                                    (v[1:] > models[ref].v_d)))
+                                                    (v[1:] > backend.reference_voltage(ref))))
         # Previous measured samples are also inputs to the nonlinear prediction.
         previous = v[:-1][active[1:]]
         rep["predictor_input_v_min"] = float(np.min(previous)) if len(previous) else None
@@ -375,12 +378,12 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
                 raise fm.ModelError("route %s: the tau_off model needs per-visit off times" % (ref,))
             toff_in = np.asarray(data["toff"])[1:][active[1:]]
             toff_in = np.where(np.isfinite(toff_in), toff_in, 0.0)     # an unlinked first visit
-        before = lk.apply(np.asarray(data["volts"])[:-1][active[1:]], models[ref].v_d, toff_in)
+        before = lk.apply(np.asarray(data["volts"])[:-1][active[1:]], backend.reference_voltage(ref), toff_in)
         rep = ranges["%d:%d" % ref]
         if len(before):
             rep["predictor_input_v_min"] = float(np.min(before))
             rep["predictor_input_v_max"] = float(np.max(before))
-            state_range = fm.range_report(models[ref], before, span_volts=capture.span_volts)
+            state_range = backend.headroom(ref, before)
             rep["predictor_outside_fitted_range"] = state_range["outside_fitted_range"]
             if state_range["outside_fitted_range"] or state_range["above_vd_count"]:
                 flags.append("PREDICTOR_EXTRAPOLATION")
@@ -388,9 +391,8 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
     bias_v: Dict[Channel, float] = {}
     try:
         for ref, d in capture.samples.items():
-            e = fm.residuals(models[ref], d["volts"], d["tc"], d.get("valid"), d.get("generation"),
-                             leak.get(ref, fm.NO_LEAKAGE), d.get("toff"))
-            est = fm.estimate_bias(ref, d["t"], e, marks.baseline)
+            e, _ = backend.residual(ref, d)
+            est = backend.estimate_bias(ref, d["t"], e, marks.baseline)
             bias["%d:%d" % tuple(ref)] = est.to_json()
             bias_v[ref] = est.bias_v
             if fixed_bias is not None:
@@ -404,7 +406,7 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
                 expected = value
                 if fixed_drift is not None:
                     dt = np.diff(d["t"])
-                    expected += fixed_drift[ref] * float(np.median(dt)) / (polarity * (route_polarity or {}).get(ref, 1) * models[ref].c_total)
+                    expected += fixed_drift[ref] * float(np.median(dt)) / (polarity * (route_polarity or {}).get(ref, 1) * backend.charge_scale(ref, d))
                     row["drift_rate_c_per_s"] = fixed_drift[ref]
                 if abs(est.bias_v - expected) > max(5 * est.std_v / math.sqrt(est.n), capture.span_volts / 4096 / 20):
                     flags.append("UNLOADED_DRIFT_SHIFT")
@@ -412,12 +414,12 @@ def analyze_trial(capture: Capture, models: Dict[Channel, fm.RouteModel], marks:
         return TrialResult(mass_g, repeat, False, reasons + ["BASELINE: %s" % exc], flags, [], {},
                            bias, None, None, ranges, {}, supports_mass=supports,
                            sampling=sampling_rates(capture.samples), marks=marks)
-    charge = fm.accumulate(models, capture.samples, bias_v, polarity, leak, fixed_drift, route_polarity)
+    charge = backend.accumulate(capture.samples, bias_v, polarity, leak, fixed_drift, route_polarity)
     noise = _block_diff_noise(charge.t, charge.q_proxy, marks.baseline)
     # Digitised data cannot be quieter than a fraction of one LSB of charge: a floor keeps the
     # stability test meaningful on a noiseless (synthetic) record.
     lsb_charge = (capture.span_volts / float(1 << fm.ADC_BITS_7953)
-                  * float(np.mean([m.c_total for m in models.values()])))
+                  * backend.mean_charge_factor(capture.samples))
     noise = max(noise, 0.05 * lsb_charge) if math.isfinite(noise) else noise
 
     windows: Dict[str, Tuple[float, float]] = {}

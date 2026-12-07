@@ -1704,7 +1704,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         electrical inputs and the record's link to them are unchanged)."""
         if ctl.fit is None or self.forces is None or self.forces_path is None or ctl.build_record()["status"] != "validated":
             return
-        if self.forces.electrical_hash() != ctl.forces.electrical_hash():
+        if self.forces.electrical_hash(ctl.group.group_id) != ctl.forces.electrical_hash(ctl.group.group_id):
             self.window.append_log("Force-input file changed; recalibrate before embedding this sensitivity.")
             return
         try:

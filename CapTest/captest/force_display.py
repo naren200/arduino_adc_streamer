@@ -133,7 +133,7 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
     if inputs.data["array_labels"] != arrays.labels(settings.array_labels):
         raise fm.ModelError("Array labels differ from the selected electrical inputs")
     models = inputs.route_models(group_id)
-    electrical_hash = inputs.electrical_hash()
+    electrical_hash = inputs.electrical_hash(group_id)
     group = group_map.get(group_id)
     signs = inputs.route_polarity(group_id)
     full_routes = capture.ScanConfig.for_routes([r for g in group_map.ordered() for r in g.refs]).routes

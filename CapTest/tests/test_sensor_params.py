@@ -64,7 +64,7 @@ def test_changing_off_current_withholds_gain_and_drift_in_compact_export(inputs)
 
 def snapshot(inputs, kind="charge_rate", status="workflow_tested"):
     signs = {"%d:%d" % ref: sign for ref, sign in inputs.route_polarity(GID).items()}
-    return {"electrical_manifest_sha256": inputs.electrical_hash(), "route_polarity": signs,
+    return {"electrical_manifest_sha256": inputs.electrical_hash(GID), "route_polarity": signs,
         "capture_signature": "scan-at-500us", "force_status": status,
         "off_leakage_pc_per_s": inputs.off_leakage_pc_per_s(GID),
         "tested_at": "2026-11-10T12:00:00Z", "drift_measured_at": "2026-11-10T11:59:00Z",
@@ -164,10 +164,10 @@ def test_exported_parameters_reproduce_signed_charge_and_force(inputs, kind):
 
 def test_state_is_persisted_without_changing_electrical_identity(inputs, tmp_path):
     path = inputs.save(tmp_path / "full.json")
-    electrical = inputs.electrical_hash()
+    electrical = inputs.electrical_hash(GID)
     inputs.update_sensor_params(GID, snapshot(inputs))
     reloaded = fx.ForceInputs.load(path)
-    assert reloaded.electrical_hash() == electrical
+    assert reloaded.electrical_hash(GID) == electrical
     group = load_small(reloaded)["groups"][GID]
     assert group["force_calibration_status"] == "workflow_tested"
     assert group["d33_eff_c_per_n"] is None
