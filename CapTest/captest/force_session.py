@@ -82,13 +82,15 @@ class ForceCalibrationController:
                  window_s: float = fc.DEFAULT_WINDOW_S, guard_s: float = fc.DEFAULT_GUARD_S,
                  contact_position: str = "", reference_kind: str = "known_mass",
                  limits: Optional[dict] = None, excursion_guard_v: Optional[float] = None,
-                 off_leakage_pc_per_s: Optional[float] = None):
+                 off_leakage_pc_per_s: Optional[float] = None, gate_threshold=0):
         if not (math.isfinite(d33_initial) and d33_initial != 0.0):
             raise SessionError("the initial d33_eff must be finite and nonzero")
         self.forces, self.group_map, self.client = forces, group_map, client
         self.settings = copy.deepcopy(settings)
         self.group = group_map.get(group_id)
         self.d33_initial = d33_initial
+        self.gate_threshold = gate_threshold
+        self._run_baselines = {}
         self.models = forces.route_models(group_id)          # raises unless the package is ready
         self.off_leakage_pc_per_s = (forces.off_leakage_pc_per_s(group_id)
                                     if off_leakage_pc_per_s is None else float(off_leakage_pc_per_s))
@@ -254,7 +256,8 @@ class ForceCalibrationController:
         return V1Backend(self.models, positions={r.ref: r.position for r in self.group.routes},
                          polarity=self.polarity, route_polarity=self.route_polarity,
                          leakage=self.leakage_models, span_volts=self.settings.vref,
-                         inputs=self.forces, group_id=self.group.group_id, scan_signature=self.scan.signature())
+                         inputs=self.forces, group_id=self.group.group_id, scan_signature=self.scan.signature(),
+                         gate_threshold=self.gate_threshold, baselines=self._run_baselines)
 
     def base_model_revision(self):
         return self.backend.basis_hash()
@@ -448,6 +451,7 @@ class ForceCalibrationController:
                           **meta, "models": {str(r): asdict(m) for r, m in self.models.items()},
                           "electrical_package": copy.deepcopy(self.forces.latest(self.group.group_id)),
                           "polarity": self.polarity, "span_volts": self.settings.vref,
+                          "gate_threshold": self.gate_threshold, "method": self.backend.method,
                           "route_polarity": self.route_polarity_json(),
                           "window_s": self.window_s, "guard_s": self.guard_s, "g": self.g,
                           "excursion_guard_v": self.excursion_guard_v,
@@ -699,6 +703,8 @@ class ForceCalibrationController:
                 record["status"] = "rejected"
                 record["reasons"].append("unloaded drift does not match the frozen correction; no automatic refit")
         self.last_unloaded = record
+        if record["status"] == "qualified":
+            self._run_baselines = dict(self.startup.baselines)
         if record["status"] != "qualified":
             self._evidence["linear_pretest_last_check"] = record
             if t >= max(LINEAR_SETTLE_TIMEOUT_S, minimum):
@@ -979,7 +985,7 @@ class ForceCalibrationController:
                 fc.sampling_rates(samples, last=2000))
         try:
             measuring_linear = self._unloaded_duration_s is not None
-            charge = self.backend.accumulate(samples, {} if measuring_linear else self._live_bias(samples, marks),
+            charge = (self.backend.accumulate_ungated if measuring_linear else self.backend.accumulate)(samples, {} if measuring_linear else self._live_bias(samples, marks),
                                    self.polarity, self.leakage_models or None,
                                    None if measuring_linear else force_zero.drift_values(self.unloaded_correction),
                                    self.route_polarity)

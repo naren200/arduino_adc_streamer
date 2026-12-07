@@ -51,6 +51,8 @@ def detect_press(models, samples, *, span_volts=2.5, leakage=None, backend=None)
     for ref in refs:
         d = samples[ref]
         e, _ = backend.residual(ref, d)
+        if backend.gate_threshold:
+            e = np.where(backend.gate_mask(ref, d), e, 0.)
         residuals[ref] = e
         ix = np.floor(np.asarray(d["t"]) / AUTO_BIN_S).astype(int)
         use = (ix >= 0) & (ix < count) & np.isfinite(e)

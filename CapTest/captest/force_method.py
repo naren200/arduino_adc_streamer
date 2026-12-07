@@ -7,6 +7,7 @@ independent-visit approximation for window noise.
 from __future__ import annotations
 
 from dataclasses import asdict
+import copy
 import hashlib
 import json
 import numpy as np
@@ -24,7 +25,7 @@ class V1Backend:
 
     def __init__(self, models, *, positions=None, polarity=1., route_polarity=None,
                  leakage=None, span_volts=2.5, inputs=None, group_id=None,
-                 scan_signature="", gate_threshold=0):
+                 scan_signature="", gate_threshold=0, baselines=None):
         self.models = models
         self.routes = tuple(models)
         self.positions = positions or {}
@@ -34,6 +35,7 @@ class V1Backend:
         self.span_volts = span_volts
         self.inputs, self.group_id = inputs, group_id
         self.scan_signature, self.gate_threshold = scan_signature, gate_threshold
+        self.baselines = dict(baselines or {})
 
     def basis_hash(self):
         electrical = (self.inputs.package_fingerprint(self.group_id) if self.inputs is not None else
@@ -95,14 +97,16 @@ class V1Backend:
             5 * noise_v * n / np.sqrt(max(1, n_baseline)), 3 * span_volts / 4096)
 
     def unsigned(self):
-        return V1Backend(self.models, leakage=self.leakage, span_volts=self.span_volts)
+        return V1Backend(self.models, leakage=self.leakage, span_volts=self.span_volts,
+                         gate_threshold=self.gate_threshold, baselines=self.baselines)
 
     def accumulate(self, samples, bias=None, polarity=None, leakage=None, drift_rate=None,
                    route_polarity=None):
-        return fm.accumulate(self.models, samples, bias,
+        charge = fm.accumulate(self.models, samples, bias,
                              self.polarity if polarity is None else polarity,
                              self.leakage if leakage is None else leakage, drift_rate,
                              self.route_polarity if route_polarity is None else route_polarity)
+        return self._gate_charge(charge, samples)
 
     def increments(self, ref, data, baseline=None, drift=None, gate=None):
         r, _ = self.residual(ref, data)
@@ -112,10 +116,55 @@ class V1Backend:
             float(self.polarity) * self.route_polarity.get(ref, 1.),
             rate_c_per_s=0. if drift is None else drift,
             dt_s=np.diff(t, prepend=t[0]) if len(t) else t), nan=0.)
+        if gate is None and self.gate_threshold:
+            gate = self.gate_mask(ref, data)
         return dq if gate is None else np.where(gate, dq, 0.)
 
     def readiness(self, group_id=None):
         return [] if self.inputs is None else self.inputs.quality_issues(group_id or self.group_id)
+
+    def gate_mask(self, ref, data):
+        from pzt_force_engine.integration.force_gate import gate_mask
+        return gate_mask(data['volts'], self.baselines.get(ref), self.gate_threshold,
+                         span_volts=self.span_volts)
+
+    def _gate_charge(self, charge, samples):
+        from pzt_force_engine.integration.force_gate import apply_gate
+        return apply_gate(charge, samples, self.baselines, self.gate_threshold, self.span_volts)
+
+    def accumulate_ungated(self, *args, **kwargs):
+        backend = copy.copy(self)
+        backend.gate_threshold = 0
+        return backend.accumulate(*args, **kwargs)
+
+    def gate_report(self, samples):
+        report = {}
+        for ref, data in samples.items():
+            mask = self.gate_mask(ref, data)[1:]
+            n = len(mask)
+            report['%d:%d' % ref] = dict(zeroed=int(np.count_nonzero(~mask)), transitions=n,
+                zeroed_fraction=float(np.mean(~mask)) if n else 0.)
+        return report
+
+    def equivalent_rates(self, samples, gain):
+        from pzt_force_engine.integration.force_gate import equivalent_1ch_rate
+        report = {}
+        for ref, data in samples.items():
+            if len(data['t']) < 2:
+                continue
+            baseline = self.baselines[ref]
+            dt = np.diff(data['t'])
+            if self.method == 'V2':
+                from pzt_force_engine.boards.testboard_7953.v2.force import charge_factor, retained_fraction
+                p = self.models[ref].params
+                tl, tm = np.asarray(data['t_l'])[1:], np.asarray(data['t_m'])[1:]
+                a, c = retained_fraction(p, tl, tm, baseline), charge_factor(p, tl, tm, baseline)
+            else:
+                a = self.retained_fraction(ref, baseline, np.asarray(data['tc'])[1:])
+                c = self.models[ref].c_total
+            report['%d:%d' % ref] = float(np.median(equivalent_1ch_rate(
+                self.gate_threshold, self.span_volts/4096, a, c, gain, dt)))
+        return report
 
     def startup(self, mode, **kwargs):
         from .force_startup import ForceStartup
@@ -206,14 +255,17 @@ class V2Backend(V1Backend):
             _, valid = self.residual(ref, data, baseline)
             dt = np.diff(data["t"], prepend=data["t"][0])
             dq -= np.where(valid, drift * dt, 0.)
+        if gate is None and self.gate_threshold:
+            gate = self.gate_mask(ref, data)
         return dq if gate is None else np.where(gate, dq, 0.)
 
     def accumulate(self, samples, bias=None, polarity=None, leakage=None, drift_rate=None, route_polarity=None):
         from pzt_force_engine.boards.testboard_7953.v2.force import accumulate
-        return accumulate(self.models, samples, self.baselines,
+        charge = accumulate(self.models, samples, self.baselines,
                           polarity=self.polarity if polarity is None else polarity,
                           route_polarity=self.route_polarity if route_polarity is None else route_polarity,
                           drift_rate=drift_rate)
+        return self._gate_charge(charge, samples)
 
     def visit_charge_sd(self, ref, data, window):
         r, valid = self.residual(ref, data)
@@ -238,4 +290,4 @@ class V2Backend(V1Backend):
                                            5 * noise_v * n / np.sqrt(max(1, n_baseline)), 3 * span_volts / 4096)
 
     def unsigned(self):
-        return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts)
+        return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts, gate_threshold=self.gate_threshold)

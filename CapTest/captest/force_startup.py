@@ -160,7 +160,8 @@ class ForceStartup:
                        'drift_key': drift_key(backend, gain, gain_source), 'checks': [], 'warnings': [],
                        'raw_reference': raw_reference, 'correction_kind': 'charge_rate', 'routes': {}}
         self.record['settings'].update(baseline_estimator=BASELINE_ESTIMATOR, clip_k=CLIP_K,
-            mad_floor_lsb=MAD_FLOOR_LSB, maximum_dropped_fraction=MAX_DROPPED_FRACTION)
+            mad_floor_lsb=MAD_FLOOR_LSB, maximum_dropped_fraction=MAX_DROPPED_FRACTION,
+            gate_threshold=backend.gate_threshold)
         self.record['array_labels'] = (backend.inputs.data['array_labels'] if backend.inputs is not None else
                                       getattr(backend, 'metadata', {}).get('array_labels', {'1': None, '2': None}))
         self.record['scan_signature'] = backend.scan_signature
@@ -259,14 +260,14 @@ class ForceStartup:
             self.record.update(check, state='completed', status='fitted', duration_s=end,
                                fit_duration_s=self.settings.fit_duration_s, report_only=True)
             # The deployed rate uses the entire requested duration, not its first half.
-            charge = self.backend.accumulate(self._prefix(end))
+            charge = self.backend.accumulate_ungated(self._prefix(end))
             for ref, (t, q) in charge.per_route_q.items():
                 stats = rate_statistics(t, q, start, end, self.settings)
                 self.record['routes']['%d:%d' % ref].update(q_rate_c_per_s=stats['rate'], rate_sd_c_per_s=stats['sd'])
             full = rate_statistics(charge.t, charge.q_proxy, start, end, self.settings)
             self.record['U_corr_n'] = self.settings.z_package * full['sd'] * self.settings.reference_s / abs(self.gain)
             return self.record
-        cached = self.backend.accumulate(self.samples) if self.backend.method == 'V1' else None
+        cached = self.backend.accumulate_ungated(self.samples) if self.backend.method == 'V1' else None
         while self.next_check <= min(latest, self.settings.timeout_s) + 1e-9:
             index = int(np.searchsorted(ends, self.next_check))
             end = float(ends[index])
@@ -312,7 +313,7 @@ class ForceStartup:
 
     def _statistics(self, start, middle, end, baselines, baseline_rows, charge=None):
         self.backend.baselines = dict(baselines)
-        charge = charge or self.backend.accumulate(self._prefix(end))
+        charge = charge or self.backend.accumulate_ungated(self._prefix(end))
         rows = {}
         for ref, (t, q) in charge.per_route_q.items():
             fit = rate_statistics(t, q, start, middle, self.settings)
