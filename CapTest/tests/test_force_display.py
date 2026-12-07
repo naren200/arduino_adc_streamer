@@ -72,20 +72,21 @@ def test_incremental_path_integrates_only_new_samples_and_keeps_bounded_live_vie
     ctl.unloaded_correction=drift_for(ctl)
     params=resolve(gm,rig,ctl)
     sizes=[]
-    accumulate=fm.accumulate
-    def observed(models,samples,*args,**kwargs):
-        sizes.append(max(len(d["t"]) for d in samples.values()))
-        return accumulate(models,samples,*args,**kwargs)
-    monkeypatch.setattr(fm,"accumulate",observed)
+    from captest.force_method import V1Backend
+    residual=V1Backend.residual
+    def observed(self,ref,data,*args,**kwargs):
+        sizes.append(len(data['t']))
+        return residual(self,ref,data,*args,**kwargs)
+    monkeypatch.setattr(V1Backend,'residual',observed)
     run=fd.ForceDisplaySession(params,rig[0],tmp_path,simulated=True)
     run.capture.max_chunks_per_poll=2
-    run.start(max_sweeps=1600)
+    run.start(max_sweeps=3200)
     while run.tick():
         assert len(run.frame.t)<=6001
     run.finish()
     assert max(sizes)<=17  # at most two 8-sweep chunks plus one preceding sample
-    assert len(run.frame.t)==1600*5
-    expected=fd.calculate_frame(params,run.result.samples)
+    assert len(run.frame.t)==sum(result_count-seed["sample_index"] for seed in run.parameters.startup["seeds"].values() for result_count in [3200])
+    expected=fd.calculate_frame(run.parameters,run.result.samples)
     np.testing.assert_allclose(run.frame.force,expected.force,atol=1e-12,rtol=1e-12)
 
 
@@ -143,19 +144,18 @@ def test_live_recording_and_portable_replay_reproduce_group_and_channels(gm,tmp_
     before=evidence.digest(rig[3].data)
     run=fd.ForceDisplaySession(params,rig[0],tmp_path/"recordings",simulated=True)
     run.capture.max_chunks_per_poll=2
-    run.start(max_sweeps=96)
+    run.start(max_sweeps=3200)
     while run.tick():pass
     result=run.finish()
-    assert result.valid and run.saved_path.exists() and result.sweeps==96
-    assert len(result.config.routes)==50 and len(result.config.wire_routes)==5
-    expected=fm.accumulate(params.models,result.samples,
-        polarity=params.polarity,leakage=params.leakage,
-        drift_rate={r:(i+1)*1e-12 for i,r in enumerate(params.models)},route_polarity=params.route_polarity)
+    assert result.valid and run.saved_path.exists() and result.sweeps==3200
+    assert len(result.config.routes)==50 and len(result.config.wire_routes)==6
+    seeded={r:{k:v[run.parameters.startup['seeds']['%d:%d'%r]['sample_index']:] for k,v in d.items()} for r,d in result.samples.items()}
+    expected=fm.accumulate(params.models,seeded,polarity=params.polarity,leakage=params.leakage,route_polarity=params.route_polarity)
     np.testing.assert_allclose(run.frame.force,expected.force(params.d33),atol=1e-12,rtol=1e-12)
     loaded,frame,body=fd.load_recording(run.saved_path)
     np.testing.assert_allclose(frame.force,run.frame.force,atol=1e-12,rtol=1e-12)
     for ref in params.models:np.testing.assert_allclose(frame.channels[ref][1],run.frame.channels[ref][1],atol=1e-12,rtol=1e-12)
-    assert body["parameters"]["correction_status"]=="included"
+    assert body["parameters"]["correction_status"]=="none"
     assert fd.save_recording(run,run.saved_path)==run.saved_path
     exported=fd.save_recording(run,tmp_path/"export"/"example.v1.force.json")
     assert fd.load_recording(exported)[2]["capture_valid"]
@@ -177,7 +177,7 @@ def test_gap_freezes_force_before_missing_samples_and_reopens_only_intact_prefix
     run.start(max_sweeps=64)
     assert run.tick()
     original=run.frame
-    assert len(original.t)>0
+    assert len(original.t)==0  # fault during the 3 s settle produces no force
     assert not run.tick()
     np.testing.assert_array_equal(run.frame.force,original.force)
     assert not run.finish().valid
@@ -192,6 +192,7 @@ def test_missing_raw_off_times_is_an_error_when_saved_current_is_active(gm,tmp_p
     ctl.unloaded_correction=drift_for(ctl)
     params=resolve(gm,rig,ctl)
     samples={r:{"t":np.arange(3)*.001,"volts":np.full(3,1.2),"tc":np.full(3,1.4e-6)} for r in params.models}
+    params.startup=dict(state="completed",mode="display_start",t0=0.,seeds={"%d:%d"%r:dict(sample_index=0,timestamp_s=0.) for r in params.models})
     with pytest.raises(fm.ModelError,match="off time"):
         fd.calculate_frame(params,samples)
 
@@ -216,7 +217,7 @@ def test_hardware_one_sweep_packets_at_50us_preserve_all_force_and_stop_cleanly(
             return cap.encode_chunk(cap.Chunk(1, 2, seq, seq, len(refs),
                 cap.FLAG_FINAL | cap.FLAG_STOPPED if final else 0, 0, 600_000_000,
                 conn, conn + 840, words, np.full(words.shape, (15 << 12) | 2048, dtype=np.uint16)))
-    client = FilteredClient(count=2000)
+    client = FilteredClient(count=18000)
     run = fd.ForceDisplaySession(params, client, tmp_path, simulated=False)
     run.start()
     try:
@@ -229,10 +230,10 @@ def test_hardware_one_sweep_packets_at_50us_preserve_all_force_and_stop_cleanly(
         if not run.capture.closed:
             run.finish()
     assert result.valid, result.reasons()
-    assert result.config.lag_us == 50 and len(result.config.wire_routes) == 5
+    assert result.config.lag_us == 50 and len(result.config.wire_routes) == 6
     assert result.sweeps == client.count
-    assert len(run.frame.t) == client.count * 5
-    expected = fd.calculate_frame(params, result.samples)
+    assert len(run.frame.t) == sum(client.count-seed["sample_index"] for seed in run.parameters.startup["seeds"].values())
+    expected = fd.calculate_frame(run.parameters, result.samples)
     np.testing.assert_allclose(run.frame.force, expected.force, atol=1e-12, rtol=1e-12)
     assert not run.capture._receiver.thread.is_alive()
     assert cap.replay_file(result.raw_file, keep_routes=list(params.models)).valid

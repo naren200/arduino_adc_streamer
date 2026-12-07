@@ -45,7 +45,7 @@ class V2CaptureTiming:
                     sd_s=CAPTURE_PATH_SD_S)])
         return cls(scan,per_adc)
 
-    def apply(self, samples):
+    def apply(self, samples, *, strict=True):
         result={}
         for ref,data in samples.items():
             if not all(k in data for k in ('ts_conn_s','ts_rel_s','previous_ts_rel_s')):
@@ -54,7 +54,7 @@ class V2CaptureTiming:
             d=dict(data)
             d['t_m']=np.asarray(data['ts_rel_s'])-np.asarray(data['ts_conn_s'])-delta
             d['t_l']=np.asarray(data['ts_conn_s'])+delta-np.asarray(data['previous_ts_rel_s'])
-            if np.any(~np.isfinite(d['t_m'])) or np.any(d['t_m']<=0):
+            if strict and (np.any(~np.isfinite(d['t_m'])) or np.any(d['t_m']<=0)):
                 raise CaptureError('V2 capture connected time must be positive')
             result[ref]=d
         return result
@@ -66,7 +66,7 @@ class V2CaptureTiming:
             finite=np.isfinite(tl)
             x=leak_approx_ratio(model.params,tl[finite])
             maximum=float(np.max(x)) if len(x) else 0.
-            self.block['leak_ratios']['%d:%d'%ref]=maximum
+            self.block['leak_ratios']['%d:%d'%ref]=max(maximum,self.block['leak_ratios'].get('%d:%d'%ref,0.))
             if maximum>MAX_LEAK_RATIO:
                 overhead=float(np.max(tl[finite]))-self.scan.lag_us*1e-6
                 supported=max(0.,(MAX_LEAK_RATIO*model.params.r_l_ohm*model.params.c_pz_f-overhead)*1e6)

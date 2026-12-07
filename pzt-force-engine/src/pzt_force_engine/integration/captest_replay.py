@@ -5,7 +5,7 @@ compact SensorParams calibration readiness to provisional/initial gains.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 from pzt_force_engine.boards.testboard_7953.v1 import (
     forward as fm,
@@ -20,12 +20,33 @@ class DisplayFrame:
     force: np.ndarray
     channels: dict
     warnings: list
+    param_force: object = None
+    drift_force: object = None
+    param_channels: object = None
+    drift_channels: object = None
+    zeroed_counts: object = None
+
+    def __post_init__(self):
+        if self.param_force is None:self.param_force=self.force
+        if self.drift_force is None:self.drift_force=np.zeros_like(self.force)
+        if self.param_channels is None:self.param_channels=self.channels
+        if self.drift_channels is None:self.drift_channels={r:(t,np.zeros_like(y)) for r,(t,y) in self.channels.items()}
+        if self.zeroed_counts is None:self.zeroed_counts={}
+
+    def for_correction(self,enabled=True):
+        channels={r:(t,y-self.drift_channels[r][1] if enabled else y) for r,(t,y) in self.param_channels.items()}
+        return replace(self,force=self.param_force-self.drift_force if enabled else self.param_force,channels=channels)
+
 
 
 class ForceAccumulator:
     """Incremental shared-model integration; keep full traces but thin live views."""
 
     def __init__(self, parameters):
+        self.bridge=None
+        if hasattr(parameters,'backend'):
+            from .captest_accumulator import BackendAccumulator
+            self.bridge=BackendAccumulator(parameters,parameters.backend())
         self.parameters = parameters
         self.previous = {}
         self.route_q = {r: 0.0 for r in parameters.models}
@@ -36,6 +57,7 @@ class ForceAccumulator:
         self.count = 0
 
     def append(self, samples):
+        if self.bridge is not None:return self.bridge.append(samples)
         combined = {}
         carry = {}
         for ref, data in samples.items():
@@ -128,6 +150,7 @@ class ForceAccumulator:
         return np.concatenate(times), np.concatenate(values)
 
     def frame(self, full=False):
+        if self.bridge is not None:return self.bridge.frame(full)
         t, q = self._joined(self.group, None if full else 6000)
         channels = {
             r: self._joined(parts, None if full else 3000)
@@ -143,6 +166,10 @@ class ForceAccumulator:
 
 
 def calculate_frame(parameters, samples):
+    if hasattr(parameters,"backend"):
+        accumulator=ForceAccumulator(parameters)
+        accumulator.append(samples)
+        return accumulator.frame(full=True)
     if not samples or not any(len(d["t"]) for d in samples.values()):
         return DisplayFrame(np.zeros(0), np.zeros(0), {}, [])
     charge = fm.accumulate(

@@ -88,6 +88,8 @@ def reject_obsolete_tree(value, source="file", *, error=ValueError):
         fmt = value.get("format", "")
         if fmt == "captest-unloaded-drift-1":
             raise error("Obsolete: %s was written by an earlier version. Repeat the measurement." % source)
+        if fmt == 'captest-force-display-2' and any(k not in value for k in ('method','gate_threshold','display_start')):
+            raise error('Obsolete: %s uses the earlier force start model. Repeat the measurement.' % source)
         for expected in CURRENT_FORMATS:
             if isinstance(fmt, str) and fmt.rpartition("-")[0] == expected.rpartition("-")[0]:
                 check_format(value, expected, source, error=error)

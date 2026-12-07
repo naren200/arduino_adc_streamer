@@ -99,7 +99,7 @@ class Capture:
             valid = d.get("valid")
             arrays["ok_" + tag] = (np.ones(len(d["t"]), dtype=bool) if valid is None
                                    else np.asarray(valid, dtype=bool))
-            for name in ("generation", "vmid_volts"):
+            for name in ("generation", "vmid_volts", "ts_conn_s", "ts_rel_s", "previous_ts_rel_s", "sweep_end_s", "t_l", "t_m"):
                 if name in d:
                     arrays[name + "_" + tag] = np.asarray(d[name])
         arrays["meta"] = np.array(json.dumps({"span_volts": self.span_volts, "source": self.source,
@@ -136,7 +136,7 @@ class Capture:
                                        "tc": z["tc_" + tag], "valid": z["ok_" + tag]}
                 if "toff_" + tag in z:
                     samples[tuple(ref)]["toff"] = z["toff_" + tag]
-                for name in ("generation", "vmid_volts"):
+                for name in ("generation", "vmid_volts", "ts_conn_s", "ts_rel_s", "previous_ts_rel_s", "sweep_end_s", "t_l", "t_m"):
                     if name + "_" + tag in z:
                         samples[tuple(ref)][name] = z[name + "_" + tag]
         return cls(samples, meta["span_volts"], meta["source"], meta.get("array_labels", {"1": None, "2": None}))

@@ -25,7 +25,7 @@ class V1Backend:
 
     def __init__(self, models, *, positions=None, polarity=1., route_polarity=None,
                  leakage=None, span_volts=2.5, inputs=None, group_id=None,
-                 scan_signature="", gate_threshold=0, baselines=None):
+                 scan_signature="", gate_threshold=0, baselines=None, metadata=None):
         self.models = models
         self.routes = tuple(models)
         self.positions = positions or {}
@@ -36,17 +36,25 @@ class V1Backend:
         self.inputs, self.group_id = inputs, group_id
         self.scan_signature, self.gate_threshold = scan_signature, gate_threshold
         self.baselines = dict(baselines or {})
+        self.metadata = metadata or {}
 
     def basis_hash(self):
         electrical = (self.inputs.package_fingerprint(self.group_id) if self.inputs is not None else
                       {str(ref): {k: v for k, v in asdict(model).items()
                                   if not isinstance(v, float) or np.isfinite(v)}
                        for ref, model in self.models.items()})
-        return fingerprint({"method": self.method, "electrical": electrical,
+        basis = {"method": self.method, "electrical": electrical,
                             "polarity": self.polarity,
                             "relative_polarity": {str(r): self.route_polarity.get(r, 1) for r in self.routes},
                             "leakage": {str(r): m.to_json() for r, m in self.leakage.items()},
-                            "scan_signature": self.scan_signature, "gate_threshold": self.gate_threshold})
+                            "scan_signature": self.scan_signature, "gate_threshold": self.gate_threshold}
+        if self.metadata:
+            from .array_labels import connector_for_adc
+            c=connector_for_adc(self.routes[0][0])
+            basis['context']={k:self.metadata.get(k) for k in ('board','board_instance','origin','layout_hash','group_id')}
+            basis['context']['array_label']=(self.metadata.get('array_labels') or {}).get(str(c))
+            basis['context']['mapping']={str(r):self.positions.get(r) for r in self.routes}
+        return fingerprint(basis)
 
     def residual(self, ref, data, baseline=None):
         result = fm.residuals(self.models[ref], data["volts"], data["tc"],
@@ -165,6 +173,10 @@ class V1Backend:
             report['%d:%d' % ref] = float(np.median(equivalent_1ch_rate(
                 self.gate_threshold, self.span_volts/4096, a, c, gain, dt)))
         return report
+
+    def drift_increments(self,ref,data,record):
+        from .force_startup import drift_increments
+        return drift_increments(self,ref,data,record)
 
     def startup(self, mode, **kwargs):
         from .force_startup import ForceStartup
