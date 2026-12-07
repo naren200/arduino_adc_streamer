@@ -68,7 +68,8 @@ def analyse_linear(models, samples, *, end_s=None, window_s=None, model_basis, s
         domain, inputs = fm.range_window(t, start, end_s)
         report = backend.headroom(ref, np.asarray(data["volts"])[inputs])
         bad_samples = "valid" in data and not np.all(np.asarray(data["valid"])[domain])
-        bad_tc = np.any(~np.isfinite(np.asarray(data["tc"])[domain])) or np.any(np.asarray(data["tc"])[domain] <= 0)
+        timing = np.asarray(data["tc" if backend.method == "V1" else "t_m"])
+        bad_tc = np.any(~np.isfinite(timing[domain])) or np.any(timing[domain] <= 0)
         if report["invalid_input"] or report["clipped"] or report["outside_fitted_range"] or bad_samples or bad_tc:
             reasons.append("%s: invalid samples, ADC headroom or electrical range exceeded" % (ref,))
         slopes = []
@@ -181,3 +182,9 @@ def analyse(models, samples, *, duration_s, model_basis, signature, leakage=None
             "settle_s": skip_s, "fit_window_s": fit_window, "check_window_s": check_window,
             "check_raw_q_rate_c_per_s": raw_rate, "check_corrected_q_rate_c_per_s": corrected_rate,
             "note": "Frozen unloaded residual bias per visit; does not identify voltage-dependent leakage"}
+
+
+def analyse_deployed(*args, **kwargs):
+    """Threshold zero retains the extended linear calculation exactly."""
+    from .force_drift import analyse_deployed as deployed
+    return deployed(*args, **kwargs)

@@ -51,7 +51,7 @@ class SessionDriftFits:
         self.records.clear()
 
     def put(self, record):
-        if record.get('status') not in ('fitted', 'qualified'):
+        if record.get('status') not in ('fitted', 'qualified') or not record.get('correction_enabled', True):
             raise ValueError('drift fit is not usable')
         self.records[record['drift_key']] = copy.deepcopy(record)
 
@@ -62,6 +62,8 @@ class SessionDriftFits:
 
 def drift_increments(backend, ref, data, record):
     """Signed fitted charge rate, rebased per visit to this run's V_inf."""
+    if not record.get('correction_enabled', True):
+        return np.zeros(len(data['t']))
     row = record['routes']['%d:%d' % ref]
     t = np.asarray(data['t'])
     dt = np.diff(t, prepend=t[0]) if len(t) else t
@@ -72,7 +74,7 @@ def drift_increments(backend, ref, data, record):
         a = backend.retained_fraction(ref, previous, t_l=data['t_l'], t_m=data['t_m'])
         delta = backend.baselines[ref] - row['baseline_v']
         correction = correction - backend.polarity * backend.route_polarity.get(ref, 1) * backend.charge_factor(ref, data) * (1 - a) * delta
-    return np.where(valid, correction, 0.)
+    return np.where(valid & backend.gate_mask(ref, data), correction, 0.)
 
 
 def _bootstrap_sd(increments, settings, *, endpoint=False):
@@ -266,6 +268,7 @@ class ForceStartup:
                 self.record['routes']['%d:%d' % ref].update(q_rate_c_per_s=stats['rate'], rate_sd_c_per_s=stats['sd'])
             full = rate_statistics(charge.t, charge.q_proxy, start, end, self.settings)
             self.record['U_corr_n'] = self.settings.z_package * full['sd'] * self.settings.reference_s / abs(self.gain)
+            self._deploy_drift(start, (start+end)/2, end, full_window=True)
             return self.record
         cached = self.backend.accumulate_ungated(self.samples) if self.backend.method == 'V1' else None
         while self.next_check <= min(latest, self.settings.timeout_s) + 1e-9:
@@ -297,6 +300,7 @@ class ForceStartup:
                 self.record.update({k: v for k, v in check.items() if k != 'checks'})
                 if check['qualified'] and self._freeze(end, index, baselines, rows):
                     self.record.update(state='completed', status='qualified', duration_s=end)
+                    self._deploy_drift(fit_start, fit_end, end)
                     return self.record
                 if not check['checks_passed']['P']:
                     self.requested_fit_step = max(self.requested_fit_step, min(self.fit_step + 1, len(fit_ladder) - 1))
@@ -344,6 +348,33 @@ class ForceStartup:
                 'check_raw_q_rate_c_per_s': package['check']['rate'],
                 'check_corrected_q_rate_c_per_s': package['check']['rate'] - package['fit']['rate'],
                 'rate_error_budget_c_per_s': abs(self.gain) * self.settings.systematic_n / self.settings.reference_s}
+
+    def _deploy_drift(self, start, middle, end, *, full_window=False):
+        from . import force_zero
+        if full_window and self.backend.gate_threshold == 0:
+            self.record.update(gated_fit={'status': 'not_applicable', 'gate_threshold': 0}, correction_enabled=True)
+            return
+        fitted = force_zero.analyse_deployed(self.backend.models, self._prefix(end),
+            fit_start=start, fit_end=middle, check_end=end, model_basis=self.backend.basis_hash(),
+            signature=self.backend.scan_signature, backend=self.backend,
+            polarity=self.backend.polarity, route_polarity=self.backend.route_polarity,
+            leakage=self.backend.leakage, span_volts=self.backend.span_volts,
+            max_rate_error_c_per_s=abs(self.gain)*self.settings.systematic_n/self.settings.reference_s,
+            fit_full_window=full_window)
+        self.record['gated_fit'] = fitted
+        if self.backend.gate_threshold == 0:
+            # Rates already use this exact interpolation/polyfit. Statistical
+            # qualification replaces the old deterministic rejection criterion.
+            self.record['correction_enabled'] = True
+            return
+        enabled = fitted['status'] == 'qualified'
+        self.record['correction_enabled'] = enabled
+        for key, row in self.record['routes'].items():
+            row['ungated_q_rate_c_per_s'] = row['q_rate_c_per_s']
+            row['q_rate_c_per_s'] = fitted['routes'][key]['q_rate_c_per_s'] if enabled else 0.
+            row['rate_sd_c_per_s'] = fitted['routes'][key]['rate_sd_c_per_s'] if enabled else None
+        if not enabled:
+            self.record['warnings'].append('Gated drift: insufficient evidence; correction off')
 
     def cancel(self):
         if self.record['state'] == 'running':
