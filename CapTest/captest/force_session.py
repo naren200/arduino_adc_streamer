@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from . import array_labels as arrays
 from .force_method import V1Backend
+from .force_startup import StartupSettings
 
 import functools
 import copy
@@ -38,7 +39,7 @@ BASELINE_SKIP_S = 0.3          # first part of the baseline is settling, not use
 DEFAULT_BASELINE_S = 3.0
 DEFAULT_UNLOADED_S = 3.0
 VIEW_INTERVAL_S = 0.25        # plot snapshots are computed at most this often
-LINEAR_SETTLE_TIMEOUT_S = 120.
+LINEAR_SETTLE_TIMEOUT_S = StartupSettings.timeout_s
 
 
 def _locked(method):
@@ -423,6 +424,8 @@ class ForceCalibrationController:
         self._unloaded_duration_s = unloaded_duration_s
         self._linear_pretest = linear_pretest
         self._linear_last_check_s = 0.
+        self.startup = self.backend.startup(
+            "continuous_to_weight" if linear_pretest else "unloaded_only", gain=self.d33_initial) if unloaded_duration_s is not None else None
         error_n = self.limits["max_error_n"] or (min(self.wizard.masses) * 1e-3 * self.g * self.limits["hold_drift_fraction"])
         self._linear_rate_budget = abs(self.d33_initial) * error_n / self.wizard.hold_s
         self.capture_purpose = "polarity_test" if polarity_test else "unloaded_drift" if unloaded_duration_s is not None else "weight_trial"
@@ -581,6 +584,8 @@ class ForceCalibrationController:
                 self._evidence["companion_sha256"] = fc.Capture(
                     result.samples, self.settings.vref, result.raw_file).save(companion)
                 self._evidence["companion"] = companion.name
+            if getattr(self, "startup", None) is not None:
+                self._evidence["startup"] = copy.deepcopy(self.startup.cancel())
             self._persist("cancelled", result=result)
         if self.capture_purpose == "unloaded_drift":
             self._unloaded_duration_s = None
@@ -666,11 +671,13 @@ class ForceCalibrationController:
         self._linear_last_check_s = t
         session = self._need_session()
         result = session.assembler.result(str(session.recorder.path) if session.recorder else "", include_timing=False)
-        record = force_zero.analyse_linear(self.models, result.samples, end_s=fit_end_s, window_s=window,
-            model_basis=self.base_model_revision(), signature=self.signature(),
-            max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
-            polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
-            min_settle_s=force_zero.UNLOADED_SETTLE_S, backend=self.backend)
+        record = copy.deepcopy(self.startup.update(result.samples))
+        if not record['checks']:
+            return
+        record['status'] = 'qualified' if record['qualified'] else 'rejected'
+        record.update(model_basis=self.base_model_revision(), signature=self.signature(),
+                      reasons=[] if record['status'] == 'qualified' else ['Waiting for S1, S2, R and P: ' + str(record['checks_passed'])],
+                      slope_change_bound_c_per_s=record['D_pkg_n'] * abs(self.d33_initial) / self.startup.settings.reference_s)
         arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         record.update(training_mode="continuous_to_weight" if self._linear_pretest else "unloaded_only",
                       minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
@@ -923,6 +930,14 @@ class ForceCalibrationController:
         record = self.last_unloaded if record is None else record
         if not record:
             return "Waiting for enough quiet samples to check drift."
+        if 'checks_passed' in record:
+            message = ('%s. U_corr %.1f mN/60 s; resolution %.1f mN; demonstrated bound %.1f mN. '
+                    'Checks %s. Confidence is per check.' %
+                    (record.get('demonstrated_status', 'Checking'), record['U_corr_n'] * 1000,
+                     record['R_n'] * 1000, record['D_pkg_n'] * 1000, record['checks_passed']))
+            if 'frozen_rate_mismatch_c_per_s' in record:
+                message += ' Mismatch from saved drift %.3g pC/s.' % (record['frozen_rate_mismatch_c_per_s'] * 1e12)
+            return message + (' Waiting: ' + '; '.join(record['reasons']) if record.get('reasons') else '')
         parts = []
         if "slope_change_bound_c_per_s" in record:
             parts.append("Slope-change bound %.3g pC/s; allowed %.3g pC/s." % (

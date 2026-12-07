@@ -117,6 +117,10 @@ class V1Backend:
     def readiness(self, group_id=None):
         return [] if self.inputs is None else self.inputs.quality_issues(group_id or self.group_id)
 
+    def startup(self, mode, **kwargs):
+        from .force_startup import ForceStartup
+        return ForceStartup(self, mode, **kwargs)
+
 
 def as_backend(models, backend=None, **context):
     return backend if backend is not None else V1Backend(models, **context)

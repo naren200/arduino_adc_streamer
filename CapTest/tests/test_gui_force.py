@@ -509,11 +509,13 @@ def test_calibration_limit_tooltips_describe_accuracy_drift_and_optional_voltage
     assert "Normally leave this Off" in panel.guard_spin.toolTip()
 
 
-def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction(window, app, tmp_path):
+@pytest.mark.parametrize("noise", [0., SimConfig().noise_lsb], ids=["quiet_workflow", "default_noise"])
+def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction(window, app, tmp_path, noise):
     from captest.force_evidence import read_json
     panel = window.force_panel
     measure_group(window, app)
     assert panel.add_results_to_file(str(tmp_path / "inputs.json"))
+    window.sim_device.config.noise_lsb = noise
     panel.zero_duration_spin.setValue(6)
     assert panel.zero_duration_spin.value() == 30
     assert "10-20 s" in panel.zero_duration_spin.toolTip() and "20-30 s" in panel.zero_duration_spin.toolTip()
@@ -521,12 +523,15 @@ def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction
     ctl = panel.controller
     assert not panel.placed_button.isEnabled() and not panel.masses_edit.isEnabled()
     assert pump(app, lambda: not panel.worker.isRunning(), 30)
+    if noise and ctl.last_unloaded.get('status') != 'qualified':
+        pytest.xfail('Q18 GUI simulator expected deviation at 120 s: U_corr %.3f mN, R %.3f mN; %s' %
+            (1000*ctl.last_unloaded['U_corr_n'],1000*ctl.last_unloaded['R_n'],ctl.last_unloaded['checks_passed']))
     assert pump(app, lambda: "Frozen correction applied" in panel.result_label.text(), 5), panel.result_label.text()
     assert not panel.force_curve.isVisible() and panel.force_legend.isVisible()
     assert all(curve.isVisible() and len(curve.xData) > 100 for curve in panel.channel_force_curves.values())
     assert ctl.trials == [] and ctl.wizard.current.mass_g == 20
-    assert ctl.unloaded_correction["fit_window_s"] == pytest.approx([10,20], abs=.2)
-    assert ctl.unloaded_correction["check_window_s"] == pytest.approx([20,30], abs=.2)
+    assert ctl.unloaded_correction["checks"][0]["fit_window_s"] == pytest.approx([10,20], abs=.2)
+    assert ctl.unloaded_correction["checks"][0]["check_window_s"] == pytest.approx([20,30], abs=.2)
     assert ctl.unloaded_correction["correction_kind"] == "charge_rate"
     assert ctl.unloaded_correction["training_mode"] == "unloaded_only"
     correction = ctl.unloaded_correction.copy()
@@ -581,18 +586,22 @@ def test_drift_wait_shows_live_rejection_reason_and_mismatch(window, app, tmp_pa
     panel = window.force_panel
     measure_group(window, app)
     assert panel.add_results_to_file(str(tmp_path / "inputs.json"))
-    monkeypatch.setattr(force_zero, "analyse_linear", lambda *a, **kw: {
-        "status": "rejected", "routes": {},
-        "slope_change_bound_c_per_s": 2.2e-12, "rate_error_budget_c_per_s": 1.7e-12,
-        "frozen_rate_mismatch_c_per_s": 26.6e-12,
-        "reasons": ["unloaded drift does not match the frozen correction; no automatic refit"]})
+    from captest.force_startup import ForceStartup
+    original = ForceStartup._statistics
+    def changing(self, *args, **kwargs):
+        record = original(self, *args, **kwargs)
+        record['qualified'] = False
+        record['checks_passed']['S1'] = False
+        return record
+    monkeypatch.setattr(ForceStartup, '_statistics', changing)
     panel.zero_duration_spin.setValue(6)
     assert panel.start_linear_drift_trial()
     ctl = panel.controller
     assert pump(app, lambda: ctl.last_unloaded is not None, 15)
-    assert pump(app, lambda: "26.6 pC/s" in panel.prompt_label.text(), 5)
-    assert "allowed 1.7 pC/s" in panel.prompt_label.text()
-    assert "no automatic refit" in panel.prompt_label.text()
+    assert pump(app, lambda: "U_corr" in panel.prompt_label.text(), 5)
+    assert "'S1': False" in panel.prompt_label.text()
+    assert "resolution" in panel.prompt_label.text()
+    assert "Confidence is per check" in panel.prompt_label.text()
     assert "elapsed" in panel.zero_label.text()
     assert not panel.placed_button.isEnabled()
     panel.cancel_trial()

@@ -8,10 +8,11 @@ import numpy as np
 
 from . import force_model as fm
 from .force_method import as_backend
+from .force_startup import StartupSettings
 from pzt_force_engine.boards.testboard_7953.v1.corrections import bias_values, drift_values
 
-UNLOADED_SETTLE_S = 10.
-UNLOADED_MIN_WINDOW_S = 20.  # independent fit/check halves of at least 10 s
+UNLOADED_SETTLE_S = StartupSettings.settle_s
+UNLOADED_MIN_WINDOW_S = StartupSettings.fit_ladder_s[0] + StartupSettings.check_ladder_s[0]  # independent fit/check halves of at least 10 s
 UNLOADED_MIN_DURATION_S = UNLOADED_SETTLE_S + UNLOADED_MIN_WINDOW_S
 
 
@@ -38,18 +39,23 @@ def verify_source(record, directory=None):
         raise fm.ModelError("unloaded correction source recording hash changed")
 
 
-def analyse_linear(models, samples, *, end_s, window_s, model_basis, signature,
+def analyse_linear(models, samples, *, end_s=None, window_s=None, model_basis, signature,
                    max_rate_error_c_per_s, leakage=None, polarity=1., span_volts=2.5,
-                   route_polarity=None, min_settle_s=2., backend=None):
+                   route_polarity=None, min_settle_s=2., backend=None, fit_start=None, fit_end=None, check_end=None):
     """Search caller's recent tail for a line, then check its frozen slope on a later half.
 
     No fit uses the startup transient or a prior trial's baseline subtraction.
     The charge-rate correction uses actual inter-visit times, not a display detrend.
     """
+    explicit = any(x is not None for x in (fit_start, fit_end, check_end))
+    if explicit:
+        if any(x is None or not math.isfinite(x) for x in (fit_start, fit_end, check_end)) or not min_settle_s <= fit_start < fit_end < check_end:
+            raise fm.ModelError("explicit drift windows must be finite, contiguous and after settling")
+        end_s, window_s = check_end, check_end - fit_start
     if (not all(math.isfinite(x) for x in (window_s, end_s, max_rate_error_c_per_s, min_settle_s))
             or min_settle_s < 0 or window_s < 6 or end_s < window_s + min_settle_s or max_rate_error_c_per_s <= 0):
         raise fm.ModelError("linear drift test needs its settling interval plus the fit/check window")
-    start, middle = end_s - window_s, end_s - window_s / 2
+    start, middle = (fit_start, fit_end) if explicit else (end_s - window_s, end_s - window_s / 2)
     if set(models) != set(samples):
         raise fm.ModelError("linear drift capture does not contain every selected route")
     backend = as_backend(models, backend, polarity=polarity, leakage=leakage, route_polarity=route_polarity, span_volts=span_volts)
