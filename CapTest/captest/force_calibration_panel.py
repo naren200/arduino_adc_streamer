@@ -24,7 +24,7 @@ from . import capture as capture_module
 from . import force_calibration as fc, force_export, force_model as fm, force_session, sensor_groups
 from . import settings as settings_module, force_estimates, force_zero
 from . import offstate, offstate_run
-from . import force_sources
+from . import force_sources, force_controls
 
 PLOT_REFRESH_MS = 100
 MAX_PLOT_POINTS = 1500
@@ -60,10 +60,12 @@ def _thin(t: np.ndarray, y: np.ndarray, limit: int = MAX_PLOT_POINTS):
     return t[::step], y[::step]
 
 
-def _residual_data(models, samples, leakage=None):
-    return {ref: (np.asarray(d["t"]), fm.residuals(models[ref], d["volts"], d["tc"],
-                d.get("valid"), d.get("generation"), (leakage or {}).get(ref, fm.NO_LEAKAGE), d.get("toff")))
-            for ref, d in samples.items() if ref in models}
+def _residual_data(models, samples, leakage=None, backend=None):
+    from .force_method import as_backend
+    backend=as_backend(models,backend,leakage=leakage)
+    if backend.method=='V2' and not backend.baselines:return {}
+    return {ref:(np.asarray(d['t']),backend.residual(ref,d)[0])
+            for ref,d in samples.items() if ref in models}
 
 
 class CaptureWorker(QtCore.QThread):
@@ -143,8 +145,13 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self._latest_error = ""
         self._source_error = ""
         self._input_load_error = ""
+        self.sources={}
+        self.source_errors={}
         self._build()
+        self._active_method=self.method_combo.currentText()
         self._load_groups()
+        self.method_combo.currentTextChanged.connect(self._method_changed)
+        self.gate_spin.valueChanged.connect(self._gate_changed)
         self.update_rate_label()
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh_plots)
@@ -164,6 +171,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(controls)
         layout.setContentsMargins(4, 4, 4, 4)
 
+        force_controls.install(self,layout,"calibration")
         inputs = QtWidgets.QGroupBox("1. Electrical inputs of the package")
         form = QtWidgets.QGridLayout(inputs)
         self.array_combo = QtWidgets.QComboBox()
@@ -334,6 +342,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                                                ("", self.workflow_check)]
         for row, (label, widget) in enumerate(fields):
             caption = QtWidgets.QLabel(label)
+            if widget is self.off_leakage_spin:self.off_leakage_label=caption
             caption.setToolTip(widget.toolTip())
             grid.addWidget(caption, row, 0)
             grid.addWidget(widget, row, 1)
@@ -548,6 +557,59 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         for combo in self.polarity_combos.values():
             combo.currentIndexChanged.connect(self._polarity_changed)
 
+    def source_for(self,method):
+        if method==self.method_combo.currentText():return self.forces
+        return self.sources.get(method)
+
+    def _accept_source(self,source,path,method,selection):
+        source.source_selection=selection
+        self.sources[method]=source
+        self.source_errors.pop(method,None)
+        if method==self.method_combo.currentText():self._select_inputs(source,path,selection)
+        display=getattr(self.window,'force_display',None)
+        if display is not None:display._selection_changed()
+
+    def _method_changed(self,*_):
+        previous=getattr(self,'_active_method','V1')
+        if self.forces is not None:self.sources[previous]=self.forces
+        method=self.method_combo.currentText();self._active_method=method
+        self.forces=self.sources.get(method)
+        self.forces_path=self.forces.source_path if self.forces else None
+        self.controller=None;self._controllers.clear();self._input_load_error=self.source_errors.get(method,'')
+        self.pzt_combo.setCurrentIndex(-1)
+        self._load_polarity_controls();self.clear_displays()
+        force_controls.remember(self)
+        if self.forces is None:self.use_latest_measurements()
+        self.refresh_state()
+
+    def _gate_changed(self,*_):
+        force_controls.remember(self)
+        self._configuration_changed()
+
+    def load_method_source(self,method,path):
+        if method==self.method_combo.currentText():return self.load_inputs(path)
+        try:
+            if method=='V2':
+                from .v2_force_inputs import V2ForceInputs
+                source=V2ForceInputs.load(path,self.group_map,self.window.settings,board_instance=self.instance(),
+                    simulated=self.window.sim_check.isChecked(),v1=self.source_for('V1'))
+            else:source=force_export.ForceInputs.load(path,self.group_map)
+            self._accept_source(source,path,method,'loaded file (user override)')
+            return True
+        except (OSError,ValueError) as exc:
+            self.source_errors[method]=str(exc)
+            self.window.append_log(str(exc));return False
+
+    def latest_for_method(self,method):
+        if method==self.method_combo.currentText():return self.use_latest_measurements()
+        if method=='V2':
+            from .v2_io import latest_path
+            v2=getattr(self.window,'v2_panel',None)
+            if v2 and v2.latest_error and not v2._save_latest():return False
+            return self.load_method_source(method,latest_path(self.instance(),self.window.sim_check.isChecked()))
+        path=self._latest_path or self.automatic_inputs_path()
+        return self.load_method_source(method,path)
+
     def _limits_changed(self, *_):
         if self.controller is not None:
             self.controller.invalidate("acceptance limits changed; replay, refit and validate")
@@ -557,7 +619,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     def _context_key(self):
         return (tuple(sorted(self.window.settings.array_labels.items())), self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
                 self.hold_spin.value(), self.instance(), self.workflow_check.isChecked(), self.guard_spin.value(),
-                self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value())
+                self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value(), self.method_combo.currentText(), self.gate_spin.value())
 
     def _off_leakage_changed(self, *_):
         value = self.off_leakage_spin.value()
@@ -909,6 +971,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
 
     def _select_inputs(self, inputs, path, selection):
         inputs.activate_labels(self.window.settings.array_labels)
+        self.sources[self.method_combo.currentText()]=inputs
         inputs.source_selection = selection
         self.forces, self.forces_path = inputs, Path(path)
         self._source_error = ""
@@ -926,9 +989,12 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         v2=getattr(self.window,'v2_panel',None)
         if v2 is not None and getattr(v2,'latest_error',''):
             retried=v2._save_latest()
-            if self._latest_inputs is None and not self.automatic_inputs_path().exists():
+            if self.method_combo.currentText()=="V1" and self._latest_inputs is None and not self.automatic_inputs_path().exists():
                 self.refresh_state()
                 return retried
+        if self.method_combo.currentText()=='V2':
+            from .v2_io import latest_path
+            return self.load_inputs(latest_path(self.instance(),self.window.sim_check.isChecked()))
         try:
             inputs = self._latest_inputs
             path = self._latest_path or self.automatic_inputs_path()
@@ -950,6 +1016,10 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         return True
 
     def restore_latest_if_available(self):
+        from .v2_io import latest_path
+        path=latest_path(self.instance(),self.window.sim_check.isChecked())
+        if self.source_for('V2') is None and path.exists():self.load_method_source('V2',path)
+        if self.method_combo.currentText()=='V2':return
         if self.forces is None and not self._source_error and not self.automatic_inputs_path().exists():
             legacy = self.automatic_inputs_path().with_name(
                 self.automatic_inputs_path().name.replace("_v2_latest.json", "_latest.json"))
@@ -1104,6 +1174,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     def _reject_input_load(self, path, reason):
         self._input_load_error = "File not loaded: %s. %s%s" % (
             Path(path).name, reason, " Current source unchanged." if self.forces is not None else "")
+        self.source_errors[self.method_combo.currentText()]=self._input_load_error
         self.window.append_log(self._input_load_error)
         self.refresh_state()
         display = getattr(self.window, "force_display", None)
@@ -1115,11 +1186,18 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         if self.window.is_force_busy() or (self.window.worker is not None and self.window.worker.isRunning()):
             return self._reject_input_load(path, "Finish or stop the current measurement before loading inputs.")
         try:
-            forces = force_export.ForceInputs.load(path, self.group_map)
+            if self.method_combo.currentText()=='V2':
+                from .v2_force_inputs import V2ForceInputs
+                forces=V2ForceInputs.load(path,self.group_map,self.window.settings,board_instance=self.instance(),
+                    simulated=self.window.sim_check.isChecked(),v1=self.source_for('V1'))
+            else:forces = force_export.ForceInputs.load(path, self.group_map)
             forces.activate_labels(self.window.settings.array_labels)
-        except force_export.ForceExportError as exc:
+        except (OSError,ValueError) as exc:
+            self.source_errors[self.method_combo.currentText()]=str(exc)
             return self._reject_input_load(path, "Force-input file refused: %s" % exc)
         self.forces, self.forces_path = forces, Path(path)
+        self.sources[self.method_combo.currentText()]=forces
+        self.source_errors.pop(self.method_combo.currentText(),None)
         forces.source_selection = "loaded file (user override)"
         self._source_error = ""
         self._input_load_error = ""
@@ -1131,7 +1209,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.steps_table.setRowCount(0)
         self.instance_edit.setText(forces.data["provenance"].get("board_instance", ""))
         self.window.append_log("Loaded %s: %s" % (Path(path).name, forces.summary_text()))
-        self.window.tau_results.load_results(forces)
+        if self.method_combo.currentText()=="V1":self.window.tau_results.load_results(forces)
         self.refresh_state()
         display = getattr(self.window, "force_display", None)
         if display is not None:
@@ -1148,7 +1226,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             self.controller = force_session.ForceCalibrationController(
                 self.forces, self.group_map, gid, self.window.session.client, self.window.settings,
                 d33_initial=self.d33_spin.value() * 1e-12, scan_lag_us=self.lag_spin.value(),
-                off_leakage_pc_per_s=self.off_leakage_spin.value(),
+                off_leakage_pc_per_s=self.off_leakage_spin.value() if self.method_combo.currentText()=="V1" else 0,
+                gate_threshold=self.gate_spin.value(),
                 masses=fc.parse_masses(self.masses_edit.text()),
                 repeats=self.repeats_spin.value(), hold_s=self.hold_spin.value(),
                 board_instance=self.instance(),
@@ -1294,7 +1373,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                 self.window.append_log(self.result_label.text())
             if ctl.last_polarity_result is not None:
                 self._draw_traces([], [], _residual_data(ctl.models, ctl.last_polarity_result.samples,
-                    ctl.leakage_models), reset_x=True)
+                    ctl.leakage_models,backend=ctl.backend), reset_x=True)
             self.refresh_state()
             return
         if ctl is not None and ctl.capture_purpose == "unloaded_drift":
@@ -1305,11 +1384,11 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                     text += " Frozen correction applied to plots and force calculation. Held-out drift %.4g → %.4g N/s (initial display sensitivity)." % (
                         result["check_raw_q_rate_c_per_s"] / ctl.d33_initial,
                         result["check_corrected_q_rate_c_per_s"] / ctl.d33_initial)
-                    q = fm.accumulate(ctl.models, ctl.last_unloaded_result.samples,
+                    q = ctl.backend.accumulate(ctl.last_unloaded_result.samples,
                         force_zero.bias_values(ctl.unloaded_correction), ctl.polarity, ctl.leakage_models,
                         force_zero.drift_values(ctl.unloaded_correction), ctl.route_polarity)
                     self._draw_traces(q.t, q.force(ctl.d33_initial, result["fit_window_s"][1]),
-                        _residual_data(ctl.models, ctl.last_unloaded_result.samples, ctl.leakage_models), reset_x=True,
+                        _residual_data(ctl.models, ctl.last_unloaded_result.samples, ctl.leakage_models,backend=ctl.backend), reset_x=True,
                         channel_forces=self._label_channel_forces(
                             q.channel_forces(ctl.d33_initial, result["fit_window_s"][1])))
                 else:
@@ -1317,12 +1396,12 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                     last_check = ctl._evidence.get("linear_pretest_last_check")
                     if last_check:
                         text += " Last drift check: " + ctl.drift_precheck_message(last_check)
-                    self._failure = text
-                    if ctl.last_unloaded_result is not None:
-                        q = fm.accumulate(ctl.models, ctl.last_unloaded_result.samples,
+                    self._failure = failure_text(ctl.trials[-1]) if ctl._linear_pretest and ctl.trials else text
+                    if ctl.last_unloaded_result is not None and (ctl.method=="V1" or ctl._run_baselines):
+                        q = ctl.backend.accumulate(ctl.last_unloaded_result.samples,
                             polarity=ctl.polarity, leakage=ctl.leakage_models, route_polarity=ctl.route_polarity)
                         self._draw_traces(q.t, [], _residual_data(ctl.models, ctl.last_unloaded_result.samples,
-                            ctl.leakage_models), reset_x=True,
+                            ctl.leakage_models,backend=ctl.backend), reset_x=True,
                             channel_forces=self._label_channel_forces(q.channel_forces(ctl.d33_initial)))
                 self.result_label.setText(text)
                 self.window.append_log(text)
@@ -1607,12 +1686,19 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         if ctl is None or not ctl.trials or ctl.last_weight_result is None:
             return
         trial = ctl.trials[-1]
-        residuals = _residual_data(ctl.models, ctl.last_weight_result.samples, ctl.leakage_models)
+        from .force_evidence import read_json,backend_from_evidence,display_frame
+        body=read_json(trial.sidecar) if trial.sidecar else None
+        backend=backend_from_evidence(body,ctl.models,ctl.leakage_models) if body else ctl.backend
+        residuals = _residual_data(ctl.models, ctl.last_weight_result.samples, ctl.leakage_models,backend=backend)
+        frame=display_frame(body,ctl.models,ctl.last_weight_result.samples,ctl.fit.d33_eff if ctl.fit else ctl.d33_initial) if body else None
+        if frame is not None:
+            self._draw_traces(frame.t,frame.force,residuals,reset_x=True)
+            return
         if not trial.bias:
             self._draw_traces([], [], residuals, reset_x=True)
             return
         bias = {tuple(int(n) for n in key.split(":")): value["bias_v"] for key, value in trial.bias.items()}
-        q = fm.accumulate(ctl.models, ctl.last_weight_result.samples, bias, ctl.polarity, ctl.leakage_models,
+        q = ctl.backend.accumulate(ctl.last_weight_result.samples, bias, ctl.polarity, ctl.leakage_models,
                           force_zero.drift_values(ctl.unloaded_correction), ctl.route_polarity)
         force = q.force(ctl.fit.d33_eff if ctl.fit else ctl.d33_initial,
                         trial.marks.baseline[1] if trial.marks else None)
@@ -1634,11 +1720,13 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             channel_forces = None
             correction = (body["analyses"][-1].get("applied_correction") if trial is not None else body.get("applied_leakage"))
             leaks = fm.leakage_from_json(correction, models)
-            residuals = _residual_data(models, result.samples, leaks)
+            from .force_evidence import backend_from_evidence
+            backend=backend_from_evidence(body,models,leaks)
+            residuals = _residual_data(models, result.samples, leaks,backend=backend)
             if trial is not None:
                 bias = {tuple(int(n) for n in key.split(":")): value["bias_v"] for key, value in trial.bias.items()}
                 if bias:
-                    q = fm.accumulate(models, result.samples, bias, body["polarity"], leaks,
+                    q = backend.accumulate(result.samples, bias, body["polarity"], leaks,
                                       force_zero.drift_values(body["analyses"][-1].get("unloaded_correction")),
                                       fm.route_signs_from_json(body["analyses"][-1].get("route_polarity", body.get("route_polarity"))))
                     keep = q.t >= trial.marks.baseline[0]
@@ -1646,7 +1734,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             elif body.get("unloaded_measurement", {}).get("status") == "qualified":
                 measured = body["unloaded_measurement"]
                 # The saved unloaded bias was measured against the recorded electrical/leakage model.
-                q = fm.accumulate(models, result.samples, force_zero.bias_values(measured),
+                q = backend.accumulate(result.samples, force_zero.bias_values(measured),
                                   body["polarity"], leaks, force_zero.drift_values(measured),
                                   fm.route_signs_from_json(body.get("route_polarity")))
                 keep = (q.t >= measured["fit_window_s"][0]) & (q.t <= measured["check_window_s"][1])
@@ -1657,11 +1745,15 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                              for row in body["electrical_package"]["routes"]}
                 channel_forces = {positions[ref]: (t[(t >= start) & (t <= end)], f[(t >= start) & (t <= end)])
                                   for ref, (t, f) in traces.items()}
-            elif body.get("purpose") == "unloaded_drift":
-                q = fm.accumulate(models, result.samples, polarity=body["polarity"], leakage=leaks,
+            elif body.get("purpose") == "unloaded_drift" and (backend.method=="V1" or backend.baselines):
+                q = backend.accumulate(result.samples, polarity=body["polarity"], leakage=leaks,
                                   route_polarity=fm.route_signs_from_json(body.get("route_polarity")))
                 positions = {tuple(row["ref"]): row["position"] for row in body["electrical_package"]["routes"]}
                 channel_forces = {positions[ref]: values for ref, values in q.channel_forces(body["initial_d33_c_per_n"]).items()}
+            if trial is not None:
+                from .force_evidence import display_frame
+                frame=display_frame(body,models,result.samples)
+                if frame is not None:curve=(frame.t,frame.force)
             return body, result, trial, curve, residuals, channel_forces
         def completed(value):
             body, result, trial, curve, residuals, channel_forces = value
@@ -1716,7 +1808,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         try:
             self.forces.set_d33_eff(ctl.group.group_id, ctl.fit.d33_eff, {
                 "record": record_path.name, "capture_signature": ctl.signature(),
-                "status": "validated", "charge_conversion_model": fm.CHARGE_MODEL, "origin": "simulated"
+                "status": "validated", "gate_threshold":ctl.gate_threshold, "method":ctl.method,
+                "charge_conversion_model": ctl.forces.data["charge_conversion_model"], "origin": "simulated"
                 if ctl.simulated else "hardware"})
             self.forces.save(self.forces_path)
         except (force_export.ForceExportError, OSError) as exc:
@@ -1849,6 +1942,22 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                        self.instance_edit, self.contact_edit, self.workflow_check, self.guard_spin, self.load_inputs_button,
                        self.error_limit_spin, self.drift_limit_spin):
             widget.setEnabled(not running)
+        self.method_combo.setEnabled(not running and not busy)
+        self.gate_spin.setEnabled(not running and not busy)
+        is_v1=self.method_combo.currentText()=='V1'
+        label=self.off_leakage_spin.parentWidget().layout().labelForField(self.off_leakage_spin) if isinstance(self.off_leakage_spin.parentWidget().layout(),QtWidgets.QFormLayout) else None
+        if label is not None:label.setVisible(is_v1)
+        if hasattr(self,"off_leakage_label"):self.off_leakage_label.setVisible(is_v1)
+        for widget in (self.off_leakage_spin,self.tau_measure_button,self.tau_cancel_button,self.tau_apply_button,
+                       self.tau_rollback_button,self.tau_label,self.leak_button,self.apply_leak_button,self.rollback_leak_button,
+                       self.estimate_button,self.measure_button,self.add_button):widget.setVisible(is_v1)
+        if not is_v1:
+            from .v2_io import latest_path
+            self.latest_button.setEnabled(not running and not busy and
+                (latest_path(self.instance(),self.window.sim_check.isChecked()).exists() or bool(getattr(v2,'latest_error',''))))
+        force_controls.eligibility(self.pzt_combo,self.forces)
+        if ctl is not None and ctl._run_baselines and ctl.last_unloaded_result is not None:
+            force_controls.rates(self.equivalent_rate_label,ctl.backend,ctl.last_unloaded_result.samples,ctl.d33_initial,'initial')
         if ctl is not None:
             prompt = ctl.wizard.prompt()
             if finger:

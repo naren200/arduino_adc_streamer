@@ -121,7 +121,7 @@ def test_remeasurement_invalidates_persisted_drift_and_validated_gain(window):
     cal.forces.set_d33_eff(gid, -300e-12, {"status": "validated"})
     cal.forces.save(cal.forces_path)
     before = display._resolve()
-    assert before.drift is not None and before.gain_status == "calibrated"
+    assert before.drift is None and before.gain_status == "calibrated"
     measure(window)
     after = display._resolve()
     assert after.drift is None and after.gain_status == "initial"

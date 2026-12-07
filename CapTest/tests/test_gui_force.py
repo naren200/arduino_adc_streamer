@@ -33,6 +33,8 @@ def window(app, tmp_path, monkeypatch):
     win.sim_virtual_clock = True
     win.sim_check.setChecked(True)
     win.connect_device()
+    # Quiet waveform for wizard mechanics; the explicit default-noise case below is unchanged.
+    win.sim_device.config.noise_lsb=0.
     yield win
     win.disconnect_device()
     win.close()
@@ -260,7 +262,7 @@ def test_saving_a_calibration_embeds_the_sensitivity_without_changing_the_electr
     path = tmp_path / "f.json"
     assert panel.add_results_to_file(str(path))
     link = panel.forces.electrical_hash()
-    stub = SimpleNamespace(fit=SimpleNamespace(d33_eff=7.5e-9), simulated=True,
+    stub = SimpleNamespace(fit=SimpleNamespace(d33_eff=7.5e-9), simulated=True,gate_threshold=0,method="V1",
                            forces=panel.forces,
                            build_record=lambda: {"status": "validated"},
                            group=panel.group_map.get("A1_PZT1"), signature=lambda: "sig")
@@ -432,7 +434,7 @@ def test_completed_trial_without_stable_events_still_shows_force_and_full_residu
         panel._show_last_trial()
         assert len(panel.force_curve.xData) > 100
         for curve in panel.resid_curves:
-            assert curve.xData[0] < 1. and curve.xData[-1] > 17.
+            assert curve.xData[0] >= ctl.startup.record["t0"]-.002 and curve.xData[-1] > 47.
     finally:
         panel.controller = previous
 
@@ -513,6 +515,7 @@ def test_calibration_limit_tooltips_describe_accuracy_drift_and_optional_voltage
 def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction(window, app, tmp_path, noise):
     from captest.force_evidence import read_json
     panel = window.force_panel
+    window.sim_device.config.noise_lsb = noise
     measure_group(window, app)
     assert panel.add_results_to_file(str(tmp_path / "inputs.json"))
     window.sim_device.config.noise_lsb = noise
@@ -539,7 +542,7 @@ def test_measure_unloaded_drift_then_start_weight_trial_with_a_frozen_correction
     assert evidence["purpose"] == "unloaded_drift" and evidence["state"] == "unloaded_qualified"
     assert panel.clear_zero_button.isEnabled() and "active" in panel.zero_label.text()
     assert panel.start_trial()
-    assert pump(app, lambda: ctl.now >= .5)
+    assert pump(app, lambda: ctl.wizard.phase == fc.PLACE_ARMED,30)
     view = ctl.live_view()
     import numpy as np
     assert view is not None and np.isfinite(view.force_n).all()

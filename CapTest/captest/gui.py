@@ -1362,6 +1362,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return bool(fw is not None and fw.kind == "captest" and fw.board_id in ("", self.driver.id))
 
     def disconnect_device(self) -> None:
+        if self.force_display is not None:self.force_display.drift_fits.clear()
         if self.force_display is not None and not self.force_display.stop_capture():
             self.append_log("Wait for Force Display to finish saving before disconnecting.")
             return

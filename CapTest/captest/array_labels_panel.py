@@ -72,7 +72,7 @@ class ConnectedArrays(QtCore.QObject):
             cal = w.force_panel
             if cal is not None:
                 seen = set()
-                for inputs in (cal.forces, cal._latest_inputs):
+                for inputs in (cal.forces, cal._latest_inputs, *cal.sources.values()):
                     if inputs is not None and id(inputs) not in seen:
                         seen.add(id(inputs))
                         inputs.activate_labels(value)

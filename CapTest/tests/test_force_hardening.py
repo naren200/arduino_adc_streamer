@@ -197,14 +197,15 @@ def test_cancel_and_new_session_preserve_raw_hashes_and_marks(tmp_path):
     rig = make_rig(gm)
     ctl = make_controller(gm, rig, tmp_path)
     ctl.start_trial()
-    advance_to(ctl, 3.1)
-    ctl.mark_placement(3.0)
+    from test_force_session import T_PLACE
+    advance_to(ctl, T_PLACE+.1)
+    ctl.mark_placement(T_PLACE)
     ctl.cancel_trial()
     files = list(tmp_path.glob("*.cap"))
     assert len(files) == 1
     before = files[0].read_bytes()
     metadata = read_json(files[0].with_suffix(".trial.json"))
-    assert metadata["state"] == "cancelled" and metadata["marks_s"]["place"] == 3
+    assert metadata["state"] == "cancelled" and metadata["marks_s"]["place"] == T_PLACE
     assert metadata["raw_sha256"] == hashlib.sha256(before).hexdigest()
     other = make_controller(gm, rig, tmp_path)
     other.start_trial()

@@ -27,27 +27,27 @@ def drift_for(ctl):
                   for i,r in enumerate(ctl.models)}}
 
 
-def test_no_drift_disables_both_drift_and_off_current_and_uses_current_gain(gm,tmp_path):
+def test_no_session_drift_preserves_off_current_and_uses_current_gain(gm,tmp_path):
     rig=make_rig(gm,firmware_version="1.7.0")
     ctl=make_controller(gm,rig,tmp_path,off_leakage_pc_per_s=150,d33_initial=-450e-12)
     assert ctl.leakage_models
     before=evidence.digest(rig[3].data)
     params=resolve(gm,rig,ctl)
-    assert params.drift is None and not params.leakage and params.d33 == -450e-12
+    assert params.drift is None and len(params.leakage)==5 and params.d33 == -450e-12
     assert params.gain_status=="initial" and params.correction_status=="none"
     assert evidence.digest(rig[3].data)==before and not ctl.trials
     assert len(params.scan.routes)==50
 
 
-def test_qualified_drift_and_its_predictor_are_frozen_together(gm,tmp_path):
+def test_calibration_drift_is_not_borrowed_and_off_state_is_frozen(gm,tmp_path):
     rig=make_rig(gm)
     ctl=make_controller(gm,rig,tmp_path,off_leakage_pc_per_s=150)
     ctl.unloaded_correction=drift_for(ctl)
     params=resolve(gm,rig,ctl)
-    assert params.correction_status=="included" and params.drift
+    assert params.correction_status=="none" and params.drift is None
     assert len(params.leakage)==5
     ctl.unloaded_correction["routes"]["2:0"]["q_rate_c_per_s"]=999
-    assert params.drift["routes"]["2:0"]["q_rate_c_per_s"]==1e-12
+    assert params.drift is None
     restored=fd.DisplayParameters.from_json(params.to_json())
     assert restored.scan==params.scan and restored.d33==params.d33
     assert restored.leakage==params.leakage and restored.drift==params.drift
@@ -101,7 +101,7 @@ def test_saved_tau_off_predictor_is_restored_with_its_drift(gm,tmp_path):
                                                    for r in ctl.models}}}
     rig[3].update_sensor_params(GID,state)
     params=resolve(gm,rig)
-    assert params.drift and all(m.tau_off_s==.3 for m in params.leakage.values())
+    assert params.drift is None and all(m.tau_off_s==.3 for m in params.leakage.values())
 
 
 def test_saved_correction_gain_and_legacy_scan_signature_are_restored(gm,tmp_path):
@@ -118,11 +118,11 @@ def test_saved_correction_gain_and_legacy_scan_signature_are_restored(gm,tmp_pat
     forces.update_sensor_params(GID,state)
     params=resolve(gm,rig)
     assert params.scan.lag_us==500 and params.d33==-330e-12
-    assert params.gain_status=="calibrated" and params.drift and len(params.leakage)==5
+    assert params.gain_status=="calibrated" and params.drift is None and len(params.leakage)==5
     state["route_polarity"]["2:2"]=-1
     forces.update_sensor_params(GID,state)
     params=resolve(gm,rig)
-    assert not params.drift and not params.leakage
+    assert not params.drift and len(params.leakage)==5
 
 
 def test_incomplete_or_stale_drift_is_never_partially_applied(gm,tmp_path):

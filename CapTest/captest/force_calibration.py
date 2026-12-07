@@ -771,7 +771,7 @@ def build_record(key: CalibrationKey, *, array: int, pzt: str, d33_initial: floa
     revision = (previous["revision"] + 1) if previous else 1
     masses = sorted({t.mass_g for t in accepted})
     record = {
-        "format": SCHEMA, "schema_version": 3, "charge_conversion_model": fm.CHARGE_MODEL,
+        "format": SCHEMA, "schema_version": 3, "method":"V1", "gate_threshold":0, "charge_conversion_model": fm.CHARGE_MODEL,
         "key": key.to_json(), "group": {"array": array, "pzt": pzt, "group_id": key.group_id},
         "revision": revision, "created": previous["created"] if previous else _now(),
         "updated": _now(), "origin": "simulated" if simulated else "hardware",
@@ -904,7 +904,12 @@ def read_record(path) -> dict:
     text = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if stored != hashlib.sha256(text.encode("utf-8")).hexdigest():
         raise CalibrationError("content hash mismatch: the record was modified or damaged")
-    if data.get("charge_conversion_model") != fm.CHARGE_MODEL:
+    from pzt_force_engine.boards.testboard_7953.v2 import FORCE_MODEL_REVISION
+    method=data.get('method')
+    if method not in ('V1','V2'):
+        raise CalibrationError('Obsolete calibration method; repeat the measurement')
+    expected=fm.CHARGE_MODEL if method=='V1' else FORCE_MODEL_REVISION
+    if data.get("charge_conversion_model") != expected:
         raise CalibrationError("charge conversion model %r is not supported by this version "
                                "(recalibrate)" % data.get("charge_conversion_model"))
     data["content_sha256"] = stored

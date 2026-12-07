@@ -12,6 +12,8 @@ import pyqtgraph as pg
 
 from . import force_display as fd, force_evidence, force_sources, settings as settings_module
 from .force_calibration_panel import AnalysisWorker
+from . import force_controls
+from .force_startup import StartupSettings,SessionDriftFits,MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S
 
 
 class DisplayWorker(QtCore.QThread):
@@ -34,6 +36,7 @@ class DisplayWorker(QtCore.QThread):
                              (len(cfg.routes), len(cfg.wire_routes)))
             while not self.stop_requested.is_set():
                 running = self.session.tick()
+                if hasattr(self.session,"status"):self.status.emit(self.session.status)
                 if self.session.frame is not last_frame:
                     last_frame = self.session.frame
                     self.frame_ready.emit(last_frame)
@@ -72,8 +75,11 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.opened_path = None
         self.opened_body = None
         self._operation_completed = None
+        self.drift_fits=SessionDriftFits()
         self._build()
         self._load_groups()
+        self.method_combo.currentTextChanged.connect(self._method_changed)
+        self.gate_spin.valueChanged.connect(self._gate_changed)
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._idle_refresh)
         self._timer.start(1000)
@@ -89,6 +95,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.controls_scroll.setWidget(controls);outer.addWidget(self.controls_scroll)
         layout = QtWidgets.QVBoxLayout(controls)
         layout.setContentsMargins(5, 5, 5, 5)
+        force_controls.install(self,layout,"display")
         form = QtWidgets.QFormLayout()
         self.array_combo = QtWidgets.QComboBox()
         self.pzt_combo = QtWidgets.QComboBox()
@@ -117,6 +124,21 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.correction_label = QtWidgets.QLabel(); self.correction_label.setWordWrap(True)
         self.scan_label = QtWidgets.QLabel(); self.scan_label.setWordWrap(True)
         for widget in (self.gain_label, self.correction_label, self.scan_label): layout.addWidget(widget)
+        self.fit_drift_button=QtWidgets.QPushButton('Fit drift')
+        self.fit_duration_spin=QtWidgets.QSpinBox()
+        self.fit_duration_spin.setRange(MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S)
+        saved=self.window.settings.force_views.get('display',{})
+        self.fit_duration_spin.setValue(saved.get('fit_duration_s',int(StartupSettings().fit_duration_s)))
+        self.fit_duration_spin.setSuffix(' s')
+        self.fit_drift_button.clicked.connect(lambda:self.start(mode='drift_fit'))
+        fit_form=QtWidgets.QFormLayout();fit_form.addRow(self.fit_drift_button,self.fit_duration_spin)
+        layout.addLayout(fit_form)
+        self.fit_report_label=QtWidgets.QLabel();self.fit_report_label.setWordWrap(True);layout.addWidget(self.fit_report_label)
+        self.drift_check=QtWidgets.QCheckBox('Drift correction')
+        self.drift_check.setChecked(False);self.drift_check.setEnabled(False)
+        self.drift_check.setToolTip('No session Fit drift measurement attached')
+        self.drift_check.toggled.connect(self._drift_view_changed)
+        layout.addWidget(self.drift_check)
         buttons = QtWidgets.QHBoxLayout()
         self.start_button = QtWidgets.QPushButton("Start")
         self.stop_button = QtWidgets.QPushButton("Stop")
@@ -169,6 +191,32 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.array_combo.currentIndexChanged.connect(self._array_changed)
         self.pzt_combo.currentIndexChanged.connect(self._selection_changed)
 
+    def _source(self):
+        return self.window.force_panel.source_for(self.method_combo.currentText())
+
+    def _method_changed(self,*_):
+        self.pzt_combo.setCurrentIndex(-1)
+        force_controls.remember(self)
+        self._selection_changed()
+        if self._source() is None:self.use_latest_measurements()
+
+    def _gate_changed(self,*_):
+        force_controls.remember(self)
+        self._selection_changed()
+
+    def _drift_view_changed(self,*_):
+        if self.drift_check.isEnabled():force_controls.remember(self,drift_visible=self.drift_check.isChecked())
+        self._draw(self.frame)
+
+    def _drift_available(self,parameters):
+        valid=bool(parameters.drift and parameters.drift.get('correction_enabled',True))
+        self.drift_check.blockSignals(True)
+        self.drift_check.setEnabled(valid)
+        self.drift_check.setChecked(valid and self.window.settings.force_views.get('display',{}).get('drift_visible',True))
+        self.drift_check.setToolTip('Show the attached session drift correction' if valid else
+                                  'No usable session Fit drift measurement attached')
+        self.drift_check.blockSignals(False)
+
     def _load_groups(self):
         gm = self.window.force_panel.group_map
         if gm is None:return
@@ -202,18 +250,28 @@ class ForceDisplayPanel(QtWidgets.QWidget):
 
     def _resolve(self):
         cal = self.window.force_panel
-        if cal.forces is None:raise ValueError("Load the full force-input JSON first.")
+        source=self._source()
+        if source is None:raise ValueError("Load electrical inputs for method "+self.method_combo.currentText())
         gid = self.group_id()
-        controller = cal.controller if cal.controller and cal.controller.group.group_id == gid else None
+        controller = cal.controller if cal.controller and cal.controller.forces is source and cal.controller.group.group_id == gid else None
         if controller is None:
             for item in reversed(list(cal._controllers.values())):
-                if item.group.group_id == gid:
+                if item.forces is source and item.group.group_id == gid:
                     controller=item;break
-        return fd.parameters_from_calibration(cal.forces,cal.group_map,gid,self.window.settings,
-            controller=controller,current_d33=cal.d33_spin.value()*1e-12 if cal.group_id()==gid else None,
+        parameters=fd.parameters_from_calibration(source,cal.group_map,gid,self.window.settings,
+            controller=controller,current_d33=cal.d33_spin.value()*1e-12 if cal.forces is source and cal.group_id()==gid else None,
             fallback_lag=cal.lag_spin.value())
+        parameters.gate_threshold=self.gate_spin.value()
+        entry=source.data['force_inputs']['d33_eff_c_per_n'].get(gid,{})
+        calibration_gate=entry.get('provenance',{}).get('gate_threshold',0)
+        if parameters.gain_status!='initial' and calibration_gate!=parameters.gate_threshold:
+            parameters.notes.append('gate %d LSB; d33_eff calibrated at gate %d LSB'%(parameters.gate_threshold,calibration_gate))
+        parameters.drift=self.drift_fits.get(parameters.backend(),parameters.d33,parameters.gain_source)
+        parameters.correction_status="included" if parameters.drift else "none"
+        return parameters
 
     def _describe(self, parameters):
+        self._drift_available(parameters)
         measured = force_sources.measurement_text(parameters.provenance)
         self.measurement_label.setText(measured)
         self.measurement_label.setToolTip("\n".join("%s: %s" % (p, t or "unknown")
@@ -222,13 +280,23 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             (parameters.d33*1e12,parameters.gain_status,parameters.gain_source))
         self.gain_label.setToolTip("Without a fitted package gain, this uses the current initial d33 in Force Calibration.")
         if parameters.drift:
-            types = sorted({m.kind for m in parameters.leakage.values() if m.active})
-            currents=sorted({m.current_c_per_s*1e12 for m in parameters.leakage.values() if m.current_c_per_s})
-            leakage = ("%g pC/s per channel" % currents[0] if len(currents)==1 else ", ".join(types) or "off")
-            self.correction_label.setText("Drift: saved unloaded correction included. Off leakage: %s." % leakage)
-        else:self.correction_label.setText("Drift: off. Off leakage: off (no valid unloaded correction).")
+            import time
+            age=max(0.,time.time()-parameters.drift.get('completed_wall_time_s',time.time()))
+            self.correction_label.setText('Drift: %.0f s session fit, %.1f min ago.' %
+                (parameters.drift.get('fit_duration_s',0),age/60))
+        else:self.correction_label.setText('Drift: none. Use Fit drift to measure a session correction.')
         self.correction_label.setToolTip("\n".join(parameters.notes))
-        self.scan_label.setText("Added lag: %d us. Parameters frozen for each recording." % parameters.scan.lag_us)
+        text="Added lag: %d us. Parameters frozen for each recording." % parameters.scan.lag_us
+        if parameters.method=='V2':
+            text+='\nCapture-path timing assumed; measured at each Start. Per-route electrical values and fitted ranges:'
+            for ref,model in parameters.models.items():
+                p=model.params
+                text+='\n%d:%d: C_pz %.4g pF, C_d0 %.4g pF, k_cd %.4g /V, R_m %.4g ohm; V %s, T_l %s, T_m %s'%(
+                    *ref,p.c_pz_f*1e12,p.c_d_f*1e12,p.k_cd_per_v,p.r_m_ohm,model.v_fit_range_v,model.t_l_range_s,model.t_m_range_s)
+                record=parameters.provenance.get('record_metadata',{}).get('%d:%d'%ref,{})
+                text+='; %s, fitted %s, acquired %s; snapshot %s'%(record.get('status',''),
+                    record.get('fitted_at',''),record.get('acquired_at_range',''),record.get('snapshot_id',''))
+        self.scan_label.setText(text)
         self.context_label.setText("%s | d33 %+.3f pC/N (%s) | drift %s | relative zero at Start\n%s" %
             (parameters.group_id,parameters.d33*1e12,parameters.gain_status,parameters.correction_status,measured))
         for ref, position in parameters.positions.items():
@@ -243,14 +311,15 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         busy = self.is_busy()
         cal = self.window.force_panel
         v2=getattr(self.window,"v2_panel",None)
-        error="\n".join(filter(None,(cal._input_load_error,getattr(v2,"latest_error",""))))
+        error="\n".join(filter(None,(cal.source_errors.get(self.method_combo.currentText(),
+            cal._input_load_error if self.method_combo.currentText()==cal.method_combo.currentText() else ""),getattr(v2,"latest_error",""))))
         self.file_error_label.setText(error)
         self.file_error_label.setVisible(bool(error))
         other_busy = bool(cal and cal.is_busy()) or bool(self.window.worker and self.window.worker.isRunning())
         other_busy |= bool(self.window.script_worker and self.window.script_worker.isRunning())
         ready=False
         if not busy and not other_busy and (self.opened_path is not None or self.run_session is not None):
-            ready=bool(cal and cal.forces and not cal.forces.quality_issues(self.group_id()))
+            ready=bool(self._source() and not self._source().quality_issues(self.group_id()))
         elif not busy and not other_busy:
             try:
                 params=self._resolve();ready=True
@@ -261,14 +330,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                     self.parameters=None;self.gain_label.setText(str(exc));self.correction_label.setText("");self.scan_label.setText("")
                     self.context_label.setText("")
                     self.measurement_label.setText(force_sources.measurement_text(
-                        force_sources.measurement_provenance(cal.forces, self.group_id()))
-                        if cal and cal.forces else "Electrical measurement time: unavailable.")
+                        force_sources.measurement_provenance(self._source(), self.group_id()))
+                        if self._source() else "Electrical measurement time: unavailable.")
         source = (self.parameters.provenance.get("source_file") if self.parameters and
                   (self.run_session is not None or self.opened_path is not None) else
-                  str(cal.forces_path) if cal and cal.forces_path else None)
+                  str(self._source().source_path) if self._source() and self._source().source_path else None)
         selection = (self.parameters.provenance.get("source_selection", "recorded parameters")
                      if self.parameters and (self.run_session is not None or self.opened_path is not None)
-                     else getattr(cal.forces, "source_selection", "loaded file") if cal and cal.forces else "")
+                     else getattr(self._source(), "source_selection", "loaded file") if self._source() else "")
         self.source_label.setText("Source: %s — %s" % (selection,Path(source).name) if source
                                  else cal._source_error or "Measure a package or load a full force-input file.")
         self.source_label.setToolTip(source or "")
@@ -279,6 +348,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.load_button.setEnabled(not busy and not other_busy)
         self.latest_button.setEnabled(not busy and not other_busy and cal.latest_button.isEnabled())
         self.array_combo.setEnabled(not busy);self.pzt_combo.setEnabled(not busy)
+        self.method_combo.setEnabled(not busy and not other_busy);self.gate_spin.setEnabled(not busy and not other_busy)
+        self.fit_drift_button.setEnabled(self.start_button.isEnabled())
+        self.fit_duration_spin.setEnabled(not busy and not other_busy)
+        force_controls.eligibility(self.pzt_combo,self._source())
+        if self.method_combo.currentText()=='V2':
+            from .v2_io import latest_path
+            self.latest_button.setEnabled(not busy and not other_busy and
+                (latest_path(cal.instance(),self.window.sim_check.isChecked()).exists() or bool(getattr(v2,'latest_error',''))))
 
     def load_inputs(self,path=None):
         if self.is_busy():return False
@@ -287,18 +364,18 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                 str(settings_module.results_dir(self.window.driver.id)),
                 "Force-input JSON (force_inputs*.json);;All JSON (*.json)")
             if not path:return False
-        result=self.window.force_panel.load_inputs(path)
+        result=self.window.force_panel.load_method_source(self.method_combo.currentText(),path)
         if result:
             self._selection_changed()
         return result
 
     def use_latest_measurements(self, _checked=False):
         if self.is_busy():return False
-        result = self.window.force_panel.use_latest_measurements()
+        result = self.window.force_panel.latest_for_method(self.method_combo.currentText())
         if result:self._selection_changed()
         return result
 
-    def start(self):
+    def start(self,*,mode="display_start"):
         if not self.window.connected_arrays.ready():return False
         if self.is_busy() or self.window.is_force_busy() or self.window.session is None:return False
         if self.window.worker and self.window.worker.isRunning():return False
@@ -308,10 +385,13 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             parameters=self._resolve()
             self.run_session=fd.ForceDisplaySession(parameters,self.window.session.client,
                 settings_module.results_dir(self.window.driver.id)/"force_display",
-                simulated=self.window.sim_check.isChecked())
+                simulated=self.window.sim_check.isChecked(),mode=mode,
+                startup_settings=StartupSettings(fit_duration_s=self.fit_duration_spin.value()),
+                drift_fit=parameters.drift if mode=="display_start" else None)
         except Exception as exc:
             self.status_label.setText("Cannot start: "+str(exc));return False
-        self.parameters=parameters;self.opened_path=self.opened_body=None;self.frame=None
+        force_controls.remember(self,fit_duration_s=self.fit_duration_spin.value())
+        self.parameters=self.run_session.parameters;parameters=self.parameters;self.opened_path=self.opened_body=None;self.frame=None
         self._describe(parameters)
         for curve in self.curves.values():curve.setData([],[])
         self.quality_label.setText("; ".join(parameters.notes))
@@ -337,6 +417,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         path=self.run_session.saved_path if self.run_session else None
         self.status_label.setText(("Stopped with capture/recording error: "+error+". " if error else "Stopped. ")+
             ("Recording saved: "+str(path) if path else "Recording was not saved; see the log."))
+        if self.run_session and self.run_session.mode=='drift_fit':
+            record=self.run_session.parameters.startup
+            self.fit_report_label.setText('Drift fit: '+record.get('status',record.get('state','unknown'))+'; '+
+                '; '.join(record.get('warnings',[])))
+            if record.get('state')=='completed' and not error:
+                if record.get('correction_enabled',True):self.drift_fits.put(record)
+                else:self.drift_fits.records.pop(record.get('drift_key'),None)
+            self.run_session=None;self.frame=None
         self.window.append_log("Force Display: "+self.status_label.text())
         self.refresh_state()
 
@@ -352,6 +440,17 @@ class ForceDisplayPanel(QtWidgets.QWidget):
     def _draw(self,frame):
         if frame is None or self.parameters is None:return
         self.frame=frame
+        if self.run_session:self._drift_available(self.run_session.parameters)
+        frame=frame.for_correction(self.drift_check.isChecked())
+        off='' if self.drift_check.isChecked() else ' | drift correction off'
+        for name,plot in self.plots.items():plot.setTitle((self.parameters.group_id+' - package sum' if name=='SUM' else name)+off)
+        self.context_label.setText('%s | %s | d33 %+.3f pC/N (%s) | gate %d LSB | arrays %s%s' %
+            (self.parameters.method,self.parameters.group_id,self.parameters.d33*1e12,self.parameters.gain_status,
+             self.parameters.gate_threshold,self.parameters.provenance['array_labels'],off))
+        if self.run_session and self.run_session.parameters.baselines:
+            self._drift_available(self.run_session.parameters)
+            force_controls.rates(self.equivalent_rate_label,self.run_session.backend,self.run_session.startup.samples,
+                                 self.parameters.d33,self.parameters.gain_status)
         def show(name,t,y):
             step=max(1,len(t)//3000)
             ix=np.arange(0,len(t),step)
@@ -363,7 +462,13 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             end=float(frame.t[-1]);history=self.history_spin.value()
             self.plots["SUM"].setXRange(max(float(frame.t[0]),end-history) if history else float(frame.t[0]),
                                        max(end,float(frame.t[0])+.001),padding=.015)
-        self.quality_label.setText("; ".join(self.parameters.notes+frame.warnings))
+        detail=self.parameters.notes+frame.warnings
+        if frame.zeroed_counts:detail=detail+['Zeroed '+', '.join('%s: %.1f%%'%(r,v['zeroed_fraction']*100) for r,v in frame.zeroed_counts.items())]
+        if self.run_session and self.run_session.parameters.timing:
+            timing=self.run_session.parameters.timing
+            detail=detail+['capture-path timing assumed; x '+str(timing['leak_ratios']),
+                'delta / sigma: '+', '.join('ADC%s %.3g / %.3g ns'%(a,row['delta_v2_s']*1e9,row['sigma_delta_s']*1e9) for a,row in timing['per_adc'].items())]
+        self.quality_label.setText('; '.join(detail))
 
     def _operate(self,operation,completed):
         if self.is_busy():return False
@@ -394,7 +499,8 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                 self.status_label.setText("Data saved, but the graph PNG could not be written.");return
             body=force_evidence.read_json(target);body["graph_png"]={"file":png.name}
             body["graph_view"]={"ranges":{name:plot.viewRange() for name,plot in self.plots.items()},
-                                "follow_live":self.follow_check.isChecked(),"history_s":self.history_spin.value()}
+                                "follow_live":self.follow_check.isChecked(),"history_s":self.history_spin.value(),
+                                "drift_visible":self.drift_check.isChecked()}
             force_evidence.write_json(target,body)
             self.status_label.setText("Saved graphs, raw data, CSV and parameters: "+str(target))
         return self._operate(lambda:fd.save_recording(self.run_session,path),completed)
@@ -408,6 +514,8 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         def completed(value):
             parameters,frame,body=value
             self.run_session=None;self.parameters=parameters;self.opened_path=Path(path);self.opened_body=body
+            self.method_combo.blockSignals(True);self.method_combo.setCurrentText(parameters.method);self.method_combo.blockSignals(False)
+            self.gate_spin.blockSignals(True);self.gate_spin.setValue(parameters.gate_threshold);self.gate_spin.blockSignals(False)
             gm=self.window.force_panel.group_map
             group=next((g for g in gm.ordered() if g.group_id==parameters.group_id),None) if gm else None
             if group:
@@ -422,6 +530,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             for curve in self.curves.values():curve.setData([],[])
             self._describe(parameters);self.follow_check.setChecked(True);self._draw(frame)
             view=body.get("graph_view",{})
+            if self.drift_check.isEnabled():self.drift_check.setChecked(view.get("drift_visible",True))
             for name,ranges in view.get("ranges",{}).items():
                 if name in self.plots:self.plots[name].setRange(xRange=ranges[0],yRange=ranges[1],padding=0)
             self.status_label.setText("Opened "+parameters.group_id+" recording using its saved parameters. "+

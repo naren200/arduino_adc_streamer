@@ -157,12 +157,7 @@ class V2DisplayParameters(DisplayParameters):
 
 def parameters_from_calibration(inputs, group_map, group_id, settings, *, controller=None,
                                 current_d33=None, fallback_lag=1500):
-    """Freeze a package's current settings without mutating calibration or input files.
-
-    A qualified unloaded correction and the off-state predictor it used are one
-    snapshot. Without that correction, both empirical drift and off leakage are
-    off (the explicitly requested uncompensated display mode).
-    """
+    """Freeze electrical/gain/off-state parameters; session drift is attached at Start."""
     if inputs.data["array_labels"] != arrays.labels(settings.array_labels):
         raise fm.ModelError("Array labels differ from the selected electrical inputs")
     models = inputs.route_models(group_id)
@@ -177,53 +172,37 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
               and controller.route_polarity == signs
               and controller.off_leakage_pc_per_s == inputs.off_leakage_pc_per_s(group_id))
     drift, leaks, source_signature = None, {}, ""
+    method = getattr(inputs, 'method', 'V1')
     if active:
         scan = copy.deepcopy(controller.scan)
         if current_d33 is None:current_d33 = controller.d33_initial
-        candidate = controller.unloaded_correction
         source_signature = controller.signature()
-        valid_drift = (candidate and candidate.get("status") == "qualified"
-            and candidate.get("signature") == source_signature
-            and candidate.get("model_basis") == controller.base_model_revision())
-        if valid_drift:
-            drift = copy.deepcopy(candidate)
-            leaks = copy.deepcopy(controller.leakage_models)
-        elif candidate:
-            notes.append("The package's unloaded correction is stale; corrections are off.")
+        if method == 'V1':leaks = copy.deepcopy(controller.leakage_models)
     else:
-        scan_compatible = True
         try:
             scan = _saved_scan(state, full_routes, settings, fallback_lag)
         except (KeyError, ValueError, TypeError):
             scan = _saved_scan({}, full_routes, settings, fallback_lag)
-            scan_compatible = False
-            notes.append("Saved scan context is incompatible; using the current scan without drift.")
+            notes.append("Saved scan is incompatible; using the current scan.")
         if current_d33 is None:current_d33 = state.get("initial_d33_c_per_n") or 600e-12
         source_signature = state.get("capture_signature", "")
-        candidate = state.get("unloaded_correction")
-        current = (scan_compatible and state.get("electrical_manifest_sha256") == electrical_hash
-                   and state.get("route_polarity") == {"%d:%d" % r: v for r, v in signs.items()}
-                   and state.get("off_leakage_pc_per_s", 0) == inputs.off_leakage_pc_per_s(group_id))
-        if candidate and candidate.get("status") == "qualified" and current and candidate.get("signature") == source_signature:
-            drift = copy.deepcopy(candidate)
-            leaks = _leakage_snapshot(state.get("leakage"), models)
-            if state.get("off_leakage_pc_per_s", 0) and not leaks:
-                drift = None
-                notes.append("Saved drift lacks the off-leakage model it used; corrections are off.")
-        elif candidate:
-            notes.append("Saved drift does not match this package's current calibration; corrections are off.")
-    mismatch = capture.schedule_mismatches(inputs.data["acquisition"]["signature"], scan)
-    if mismatch:
-        raise fm.ModelError("force scan does not match electrical inputs: " + "; ".join(mismatch))
+        current = (state.get("electrical_manifest_sha256") == electrical_hash
+                   and state.get("route_polarity") == {"%d:%d" % r: v for r, v in signs.items()})
+        if method == 'V1' and current:leaks = _leakage_snapshot(state.get("leakage"), models)
+        if method == 'V1' and inputs.off_leakage_pc_per_s(group_id) and not leaks:
+            from .offstate_compare import sensor_capacitance_from_route
+            rows={tuple(r['ref']):r for r in inputs.latest(group_id)['routes']}
+            leaks={ref:fm.LeakageModel(kind='constant_current',
+                current_c_per_s=inputs.off_leakage_pc_per_s(group_id)*1e-12,
+                capacitance_f=sensor_capacitance_from_route(rows[ref]).get('value_f',m.c_total),
+                capacitance_source='electrical source') for ref,m in models.items()}
+    if method == 'V1':
+        mismatch = capture.schedule_mismatches(inputs.data["acquisition"]["signature"], scan)
+        if mismatch:raise fm.ModelError("force scan does not match electrical inputs: " + "; ".join(mismatch))
     if scan.spi_clock_hz != settings.spi_clock_hz or inputs.data["acquisition"]["voltage_span_v"] != settings.vref:
         raise fm.ModelError("restore the SPI clock and ADC span used in this package's calibration")
-    if drift and set(force_zero.bias_values(drift) or {}) != set(models):
-        drift = None; notes.append("The unloaded correction is incomplete; corrections are off.")
-    if drift and leaks and set(leaks) != set(models):
-        drift = None; notes.append("The saved off-leakage model is incomplete; corrections are off.")
-    if not drift:
-        leaks = {}
-        notes.append("No valid unloaded drift: empirical drift and off-time leakage are disabled.")
+    notes.append("Display drift uses only an explicit session Fit drift measurement.")
+    if method == 'V2':notes.extend(inputs.data.get('polarity_warnings',{}).get(group_id, '').splitlines())
     gain, gain_status, gain_source = current_d33, "initial", "current initial d33"
     if active and controller.fit is not None and controller._fit_basis == controller._basis():
         gain = controller.fit.d33_eff
@@ -240,7 +219,8 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
             gain, gain_status, gain_source = entry["value"], ("calibrated" if entry["status"] == "validated" else "provisional"), "saved package force fit"
     if not math.isfinite(gain) or gain == 0:
         raise fm.ModelError("current d33 must be finite and nonzero")
-    return DisplayParameters(group_id, copy.deepcopy(models), {r.ref: r.position for r in group.routes},
+    factory = V2DisplayParameters if method=='V2' else DisplayParameters
+    return factory(group_id, copy.deepcopy(models), {r.ref: r.position for r in group.routes},
         copy.deepcopy(signs), -1. if group_map.reverse_polarity else 1., scan, gain, gain_status,
         gain_source, drift, leaks, "included" if drift else "none", notes,
         {"array_labels": inputs.data["array_labels"], **arrays.entry_identity(inputs.data["array_labels"], group.array),
@@ -249,7 +229,11 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
          "source_file": str(inputs.source_path) if inputs.source_path else None,
          "calibration_signature": source_signature, "span_volts": settings.vref,
          **force_sources.measurement_provenance(inputs, group_id),
-         "force_tested_at": state.get("tested_at")})
+         "force_tested_at": state.get("tested_at"),
+         "board_instance":inputs.data["provenance"]["board_instance"],
+         "origin":inputs.data["provenance"]["origin"],"voltage_span_v":settings.vref,
+         **({'record_metadata':{'%d:%d'%r:copy.deepcopy(inputs._entries['%d:%d'%r]) for r in models}}
+            if method=='V2' else {})})
 
 
 

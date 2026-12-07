@@ -12,6 +12,10 @@ from pzt_force_engine.integration.baseline_stats import (clipped_mean, MAX_DROPP
 from .force_method import fingerprint
 
 
+MIN_DRIFT_FIT_S=10
+MAX_DRIFT_FIT_S=600
+
+
 @dataclass(frozen=True)
 class StartupSettings:
     settle_s: float = 10.
@@ -149,7 +153,7 @@ class ForceStartup:
             raise ValueError("start-up requires a known mode and a finite nonzero gain")
         self.backend, self.mode, self.gain, self.gain_source = backend, mode, gain, gain_source
         self.settings = settings or StartupSettings()
-        if mode == 'drift_fit' and not 10 <= self.settings.fit_duration_s <= 600:
+        if mode == 'drift_fit' and not MIN_DRIFT_FIT_S <= self.settings.fit_duration_s <= MAX_DRIFT_FIT_S:
             raise ValueError("drift fit duration must be 10–600 s")
         self.samples = {}
         self.baselines = {}

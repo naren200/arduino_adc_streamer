@@ -63,12 +63,12 @@ def test_start_stop_save_and_reopen_preserve_raw_and_all_six_curves(window,app,t
     cal=measured(window,app,tmp_path)
     panel=window.force_display
     assert panel.start_button.isEnabled()
-    assert "off" in panel.correction_label.text()
-    # No unloaded measurement: even configured 150 pC/s must not be used.
+    assert "none" in panel.correction_label.text()
+    # Off-state parameters remain in parameter force even without a drift fit.
     assert cal.forces.off_leakage_pc_per_s(panel.group_id())==150
     assert panel.start()
     assert pump(app,lambda:panel.frame is not None and len(panel.frame.t)>20)
-    assert not panel.run_session.parameters.leakage and panel.run_session.parameters.drift is None
+    assert len(panel.run_session.parameters.leakage)==5 and panel.run_session.parameters.drift is None
     assert not window.run_auto_button.isEnabled() and not window.flash_test_button.isEnabled()
     assert not cal.start_trial() and not window.tau_results.run_selected(False)
     assert not window.start_job(lambda session:None)
@@ -95,7 +95,7 @@ def test_start_stop_save_and_reopen_preserve_raw_and_all_six_curves(window,app,t
     assert "saved parameters" in panel.status_label.text()
 
 
-def test_display_reuses_active_package_drift_and_sensitivity_without_new_baseline(window,app,tmp_path):
+def test_display_reuses_gain_and_off_state_but_measures_new_baselines(window,app,tmp_path):
     cal=measured(window,app,tmp_path)
     assert cal.prepare()
     ctl=cal.controller
@@ -105,7 +105,7 @@ def test_display_reuses_active_package_drift_and_sensitivity_without_new_baselin
         "model_basis":ctl.base_model_revision(),"correction_kind":"charge_rate",
         "routes":{"%d:%d"%ref:{"bias_v":0.,"q_rate_c_per_s":0.} for ref in ctl.models}}
     panel=window.force_display;panel.refresh_state()
-    assert "included" in panel.correction_label.text() and "150" in panel.correction_label.text()
+    assert "none" in panel.correction_label.text() and not panel.drift_check.isEnabled()
     assert "-250.000" in panel.gain_label.text()
     assert panel.start()
     assert pump(app,lambda:panel.frame is not None and len(panel.frame.t)>0)

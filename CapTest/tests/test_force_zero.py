@@ -99,9 +99,9 @@ def test_controller_unloaded_stage_preserves_plan_raw_evidence_and_replay(tmp_pa
     assert sidecar.with_suffix(".json").exists()
     rig[1].scan.force = lambda t: 0.
     ctl.start_trial()
-    advance_to(ctl, .5)
+    advance_to(ctl, 33.)
     view = ctl.live_view()
-    assert np.all(np.isfinite(view.force_n))  # already corrected from the beginning
+    assert np.all(np.isfinite(view.force_n))  # force follows qualification at the saved sweep
     assert ctl._live_bias(ctl.session.assembler.live_samples()[0], {}) == zero.bias_values(correction)
     ctl.cancel_trial()
     assert ctl.unloaded_correction == correction
@@ -160,7 +160,7 @@ def test_startup_plot_waits_for_a_bias_estimate_instead_of_showing_raw_drift(tmp
     ctl.start_trial()
     advance_to(ctl, .5)
     assert np.all(np.isnan(ctl.live_view().force_n))
-    advance_to(ctl, 3.)
+    advance_to(ctl, 33.)
     assert np.all(np.isfinite(ctl.live_view().force_n))
     ctl.cancel_trial()
 
