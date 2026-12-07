@@ -120,3 +120,118 @@ class V1Backend:
 
 def as_backend(models, backend=None, **context):
     return backend if backend is not None else V1Backend(models, **context)
+
+
+class V2Backend(V1Backend):
+    """Run baselines are separate from the immutable electrical/calibration basis."""
+    method = "V2"
+
+    def __init__(self, models, *, baselines=None, metadata=None, **context):
+        super().__init__(models, **context)
+        self.baselines = dict(baselines or {})
+        self.metadata = metadata or {}
+        self.leakage = None
+        self._data = {}
+        for model in models.values():
+            model.validate_span()
+
+    def basis_hash(self):
+        from pzt_force_engine.boards.testboard_7953.v2 import MODEL_REVISION, FORCE_MODEL_REVISION, TIMING_REVISION, SWITCH_DELAY_REVISION
+        from .array_labels import connector_for_adc
+        connector = connector_for_adc(self.routes[0][0])
+        metadata = {key: self.metadata.get(key) for key in
+                    ("board_instance", "origin", "layout_hash", "voltage_span_v", "group_id")}
+        metadata["connector"] = connector
+        metadata["array_label"] = (self.metadata.get("array_labels") or {}).get(str(connector))
+        metadata["mapping"] = {str(r): self.positions.get(r) for r in self.routes}
+        models = {str(r): {"params": m.params.as_dict(), "v_fit_range_v": m.v_fit_range_v,
+                           "t_l_range_s": m.t_l_range_s, "t_m_range_s": m.t_m_range_s}
+                  for r, m in self.models.items()}
+        return fingerprint({"method": self.method, "models": models,
+                            "metadata": metadata, "model_revision": MODEL_REVISION,
+                            "force_model_revision": FORCE_MODEL_REVISION, "timing_revision": TIMING_REVISION,
+                            "switch_delay_revision": SWITCH_DELAY_REVISION, "timing_equivalence": "assumed",
+                            "polarity": self.polarity, "route_polarity": {str(r): self.route_polarity.get(r, 1) for r in self.routes},
+                            "scan": self.scan_signature, "gate": self.gate_threshold})
+
+    def _visit(self, ref, data, baseline=None):
+        from pzt_force_engine.boards.testboard_7953.v2 import force
+        if baseline is None:
+            baseline = self.baselines.get(ref)
+        if baseline is None:
+            raise fm.ModelError("V2 requires a frozen per-run baseline")
+        self._data[ref] = data
+        try:
+            return force.route_increments(self.models[ref], data, baseline)
+        except ValueError as exc:
+            raise fm.ModelError(str(exc)) from exc
+
+    def residual(self, ref, data, baseline=None):
+        _, r, _ = self._visit(ref, data, baseline)
+        return r, np.isfinite(r)
+
+    def charge_factor(self, ref, data):
+        return self._visit(ref, data)[2]
+
+    def charge_scale(self, ref, data=None):
+        values = self.charge_factor(ref, data if data is not None else self._data[ref])
+        return float(np.nanmean(values))
+
+    def retained_fraction(self, ref, baseline, tc=None, *, t_l=None, t_m=None):
+        from pzt_force_engine.boards.testboard_7953.v2.force import retained_fraction
+        if t_l is None or t_m is None:
+            data = self._data[ref]
+            t_l, t_m = np.nanmedian(data["t_l"]), np.nanmedian(data["t_m"])
+        return retained_fraction(self.models[ref].params, t_l, t_m, baseline)
+
+    def reference_voltage(self, ref):
+        return self.baselines[ref]
+
+    def mean_charge_factor(self, samples):
+        return float(np.mean([self.charge_scale(ref, data) for ref, data in samples.items()]))
+
+    def headroom(self, ref, volts):
+        from pzt_force_engine.boards.testboard_7953.v2.force import range_report
+        model = self.models[ref]
+        return range_report(model.params, volts, span_volts=self.span_volts, v_fit_range_v=model.v_fit_range_v)
+
+    def increments(self, ref, data, baseline=None, drift=None, gate=None):
+        dq, _, _ = self._visit(ref, data, baseline)
+        dq = dq * self.polarity * self.route_polarity.get(ref, 1)
+        if drift is not None:
+            _, valid = self.residual(ref, data, baseline)
+            dt = np.diff(data["t"], prepend=data["t"][0])
+            dq -= np.where(valid, drift * dt, 0.)
+        return dq if gate is None else np.where(gate, dq, 0.)
+
+    def accumulate(self, samples, bias=None, polarity=None, leakage=None, drift_rate=None, route_polarity=None):
+        from pzt_force_engine.boards.testboard_7953.v2.force import accumulate
+        return accumulate(self.models, samples, self.baselines,
+                          polarity=self.polarity if polarity is None else polarity,
+                          route_polarity=self.route_polarity if route_polarity is None else route_polarity,
+                          drift_rate=drift_rate)
+
+    def visit_charge_sd(self, ref, data, window):
+        r, valid = self.residual(ref, data)
+        products = self.charge_factor(ref, data) * r
+        t = np.asarray(data["t"])
+        values = products[valid & (t >= window[0]) & (t < window[1])]
+        return float(1.4826 * np.median(abs(values - np.median(values))))
+
+    def window_charge_sd(self, ref, data, window, n):
+        from pzt_force_engine.boards.testboard_7953.v2.force import window_charge_sd
+        r, valid = self.residual(ref, data)
+        products = self.charge_factor(ref, data) * r
+        t = np.asarray(data["t"])
+        return window_charge_sd(products[valid & (t >= window[0]) & (t < window[1])], n)
+
+    def charge_sum(self, ref, residual, data=None, select=None):
+        c = self.charge_factor(ref, data)
+        return float(np.nansum(c[select] * residual))
+
+    def polarity_noise_bound(self, ref, noise_v, n, n_baseline, span_volts):
+        return self.charge_scale(ref) * max(5 * noise_v * np.sqrt(n),
+                                           5 * noise_v * n / np.sqrt(max(1, n_baseline)), 3 * span_volts / 4096)
+
+    def unsigned(self):
+        return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts)

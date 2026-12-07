@@ -1,4 +1,4 @@
-"""TestBoard_7953 v2: voltage-only model of one sensor alternating with Vmid.
+"""TestBoard_7953 V2 voltage prediction and explicit charge-equivalent force APIs.
 
 Selected directly (``from pzt_force_engine.boards.testboard_7953 import v2``); it is not
 registered as a force stage and existing force profiles never route to it. ``VoltageRouteModel``
@@ -10,6 +10,9 @@ from __future__ import annotations
 from .forward import (DEFAULT_R_L_OHM, DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPORTED_MODEL_REVISIONS,
                       ElectricalParams, ModelError, decay_factor,
                       log_decay, predict_next, predict_recursive, sensitivity_report)
+from .force import (FORCE_MODEL_REVISION, RouteForceModel, force_gain, charge_factor,
+                    retained_fraction, residual, charge_increment, leak_approx_ratio,
+                    accumulate, window_charge_sd)
 from .sensor_params import (FORMAT as PARAMS_FORMAT, V2RouteParams, V2SensorParams, load_v2_params,
                             parse_v2_params, save_v2_params)
 from .switch_delay import (SWITCH_DELAY_REVISION, LpspiClock, SoftwareLaunch, SwitchDelayEstimate,
@@ -51,6 +54,8 @@ class VoltageRouteModel:
 
 
 __all__ = [
+    "FORCE_MODEL_REVISION", "RouteForceModel", "force_gain", "charge_factor", "retained_fraction",
+    "residual", "charge_increment", "leak_approx_ratio", "accumulate", "window_charge_sd",
     "BOARD_BACKEND_VERSION", "DEFAULT_R_L_OHM", "DEFAULT_V_CD_REF_V", "MODEL_REVISION",
     "SUPPORTED_MODEL_REVISIONS", "PARAMS_FORMAT", "SUPPORTS_FORCE",
     "SWITCH_DELAY_REVISION", "SWITCH_EDGE_CONVENTION", "TIMING_REVISION", "LpspiClock",

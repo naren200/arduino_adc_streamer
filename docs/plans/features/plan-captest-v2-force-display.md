@@ -1,6 +1,6 @@
 # CapTest TestBoard_7953: V2 force calculation, shared Force Calibration, and Force Display method selection
 
-Status: Partially implemented through slice 1 (2026-12-07); slices 2–12 pending.
+Status: Partially implemented through slice 2 (2026-12-07); slices 3–12 pending.
 
 Plan history: Proposed 2026-12-03. Revised the same day after an independent review, again on 2026-12-04 with the user's decisions, a third time on 2026-12-04 after a second review (section 15.2), a fourth time the same day with the user's Force Display start-up decision (section 15.3), and a fifth time after a third review (section 15.4). **Ready for implementation** (user, 2026-12-04). Slice 0 is implemented. No open question blocks the remaining implementation: the numeric values (Q18, Q19) are tested on hardware after implementation, with the defaults given here. Several results are simulation-only and are listed as pending validation in section 15.2. Section 10 gives the implementation order and the rules for the coding agent.
 
@@ -762,6 +762,8 @@ Rules:
 Validation: `uv run python -m pytest CapTest/tests pzt-force-engine/tests -q --disable-warnings --tb=short` — **1027 passed, 13 skipped in 338.21 s**. The pre-change baseline was 995 passed, 13 skipped. V1 pinned numerical/packet regressions pass. No numeric defaults were adjusted and there were no expected simulation deviations in this slice. Firmware files are unchanged. Physical array-swap/reconnect validation remains pending. Stopped before slice 1.
 
 **Slice 1 implementation record (2026-12-07).** Added the V1 charge backend and moved trial, drift, polarity and controller calculation paths onto it. Package fingerprints exclude unrelated packages, branches, history and timestamps; gain and drift identity now uses the selected package. Trial analysis, both polarity paths and linear drift results were compared directly with slice 0 and reproduced bit for bit. Stabilized the Windows test QApplication lifetime. Validation (complete CapTest and pzt-force-engine suites): **1029 passed, 13 skipped in 337.95s**.
+
+**Slice 2 implementation record (2026-12-07).** Added the vectorized V2 force gain, residual, charge factor, inversion, retained fraction, leak ratio, ADC-span checks and linked accumulation using the shared GroupCharge structure. Added the V2 backend and robust autocovariance window noise in coulombs. Verified independent-forward round trips, fixed point, short-step behavior, voltage-dependent capacitance, polarity/linkage and correlated noise. Registry routing remains unchanged. Validation (complete CapTest and pzt-force-engine suites): **1036 passed, 13 skipped in 339.60s**.
 
 0. **Array labels, branches and formats** (8.4, 8.5). The Connected arrays box, the connection dialog, locking, labels in every writer, branches, format bumps with board-scoped checks, obsolete detection in every reader, and removal of the old compatibility paths and their documentation. Tests:
    - each writer records the labels;
