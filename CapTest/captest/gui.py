@@ -461,9 +461,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tau_results.table.setRowCount(0)
         self.tau_results.summary.setText("tau_off: not measured. Measurements are not applied automatically.")
         self.tabs.clear()
-        self.tabs.addTab(self._build_auto_tab(), "Automatic")
-        self.tabs.addTab(self._build_manual_tab(), "Manual")
-        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.tabs.addTab(self._build_auto_tab(), "V1 Fit - Auto" if driver.id=="TestBoard_7953" else "Automatic")
+        self.tabs.addTab(self._build_manual_tab(), "V1 Fit - Manual" if driver.id=="TestBoard_7953" else "Manual")
+        settings_tab=self._build_settings_tab()
+        self.tabs.addTab(settings_tab, "Settings")
         if self.force_display is not None:
             self.force_display.shutdown()
             self.right_stack.removeWidget(self.force_display.workspace)
@@ -511,6 +512,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs.addTab(self.v2_panel, TAB_TITLE)
             self.right_stack.addWidget(self.v2_panel.workspace)
         self.tabs.addTab(self._build_help_tab(), "Help")
+        if driver.id == "TestBoard_7953":
+            if self.v2_panel is not None:
+                self.tabs.removeTab(self.tabs.indexOf(self.v2_panel))
+                self.tabs.insertTab(2,self.v2_panel,"V2 Fit")
+            self.tabs.removeTab(self.tabs.indexOf(settings_tab))
+            self.tabs.insertTab(self.tabs.count()-1,settings_tab,"Settings")
         if driver.id == "TestBoard_7953":
             for panel in (self.tabs.widget(0), self.tabs.widget(1), self.force_panel,
                           self.force_display, self.scope_panel, self.v2_panel):
@@ -1456,7 +1463,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.force_display is not None and self.force_display.is_busy():
             text, style = "Force Display is recording or saving. Use Stop in the Force Display tab.", ok
         else:
-            text, style = "Ready: use 'Run automatic' (Automatic tab) or 'Measure selected' (Manual tab).", ok
+            text, style = "Ready: use Run automatic (%s tab) or Measure selected (%s tab)." % (self.tabs.tabText(0),self.tabs.tabText(1)), ok
         self.reason_label.setText(text)
         self.reason_label.setStyleSheet(style)
         for button in (self.run_auto_button, self.measure_selected_button, self.discharge_button,

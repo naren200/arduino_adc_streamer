@@ -1574,7 +1574,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                     lines.append("%d:%d %s: %s" % (ref[0], ref[1], (fit.status if fit else "failed").replace("_", " "),
                                                    fit.reason if fit else ""))
             self.result_label.setText("tau_off measured; nothing is applied yet. " + " | ".join(lines) +
-                                     " Diagnostics and residual plots: Automatic/Manual > tau_off results.")
+                                     " Diagnostics and residual plots: V1 Fit - Auto / V1 Fit - Manual > tau_off results.")
         return self._run_analysis(measure, completed)
 
     def apply_tau_off(self, rollback=False):

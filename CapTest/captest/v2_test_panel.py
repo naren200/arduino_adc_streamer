@@ -21,7 +21,7 @@ from . import v2_fit, v2_io
 from . import v2_test as vt
 from pzt_force_engine.boards.testboard_7953.v2.forward import ElectricalParams, ModelError
 
-TAB_TITLE = "v2_test"
+TAB_TITLE = "V2 Fit"
 MODES = (("Fit", v2_fit.FIT), ("Use entered value", v2_fit.ENTERED), ("Use loaded value", v2_fit.LOADED))
 COLORS = ["#facc15", "#38bdf8", "#f472b6", "#4ade80", "#fb923c", "#a78bfa", "#f87171", "#2dd4bf", "#e879f9",
           "#a3e635", "#fbbf24", "#60a5fa"]
@@ -494,7 +494,7 @@ class V2TestPanel(QtWidgets.QWidget):
             return False, "The capacitance-test firmware is not running; acquisition is disabled."
         version = getattr(getattr(w.firmware, "status", None), "version", "")
         if vt.firmware_version_tuple(version) < vt.v2_protocol.V2_MIN_FIRMWARE:
-            return False, ("v2_test needs CapTest firmware %s or newer with the capv2 two-lag capability "
+            return False, ("V2 Fit needs CapTest firmware %s or newer with the capv2 two-lag capability "
                            "(independent Lag_m and Lag_l); the board runs %s. Use 'Flash test firmware'. A single "
                            "common gap is never substituted." % (".".join(map(str, vt.v2_protocol.V2_MIN_FIRMWARE)),
                                                                    version or "unknown"))
@@ -997,7 +997,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.image_area = QtWidgets.QWidget()
         image_layout = QtWidgets.QVBoxLayout(self.image_area)
         image_layout.setContentsMargins(0, 0, 0, 0)
-        self.title_label = QtWidgets.QLabel("No v2 measurement yet.")
+        self.title_label = QtWidgets.QLabel("No V2 Fit measurement yet.")
         self.title_label.setWordWrap(True)
         self.title_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         image_layout.addWidget(self.title_label)
@@ -1066,7 +1066,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self._clear_plots()
         data = self.view_combo.currentData()
         if self.session is None or data is None:
-            self.title_label.setText("No v2 measurement yet.")
+            self.title_label.setText("No V2 Fit measurement yet.")
             self.results_view.setPlainText("")
             return
         kind, ref = data

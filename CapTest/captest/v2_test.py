@@ -989,7 +989,7 @@ def firmware_version_tuple(text: str) -> Tuple[int, ...]:
 def require_capability(client) -> Dict[str, str]:
     caps = client.v2_caps()
     if not caps or int(caps.get("layout", 0)) != v2_protocol.LAYOUT or caps.get("lags") != "independent":
-        raise V2TestError("v2_test needs CapTest firmware %s or newer with the capv2 two-lag capability "
+        raise V2TestError("V2 Fit needs CapTest firmware %s or newer with the capv2 two-lag capability "
                           "(independent Lag_m and Lag_l); press 'Flash test firmware'. A single common gap is "
                           "never substituted." % ".".join(str(p) for p in v2_protocol.V2_MIN_FIRMWARE))
     return caps

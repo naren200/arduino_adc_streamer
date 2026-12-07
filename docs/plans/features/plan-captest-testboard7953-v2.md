@@ -2,7 +2,7 @@
 
 > **Naming, 2026-11-24:** the disconnected interval is `T_l` (`Lag_l`, `T_CS,l`); it was `T_e` (`Lag_e`, `T_CS,e`) when this plan was written, and the plan text has been renamed. Timing additions of the same date (configuration-specific `delta_mux`, `capv2timing`, batch check, 95 % fit window, per-channel loaded parameters, Vmid rejection, identifiability over `T_m` and `T_l`) are described in `docs/architecture/firmware/TESTBOARD_7953_CAPTEST.md` and `CapTest/README.md`.
 
-Status: Implemented 2026-11-23 (engine v2, firmware 1.11.0 `capv2`, CapTest `v2_test` tab).
+Status: Implemented 2026-11-23 (engine v2, firmware 1.11.0 `capv2`, CapTest **V2 Fit** tab).
 
 Firmware:
 
@@ -13,12 +13,12 @@ Hardware: the 2026-11-24 session ran on A1:0 and A1:2 (R_l 1 GΩ, R_m 1 MΩ). Bo
 
 > **Model revision 2 (2026-11-24), which supersedes the constant-`C_d` text below:**
 >
-> - `C_d` depends on voltage: `C_d(V) = C_d0 * (1 + k_cd * (V_ref - V_t))`, with `V_ref` = 1.25 V, evaluated at the sensor voltage `V_t` before reconnection. `C_tot`, `gamma` and the connected decay use `C_d(V_t)` (`MODEL_REVISION = testboard7953-v2-redistribution-rc-2`). Revision-1 files are obsolete under the no-compatibility decision (follow-on plan, section 8.5); the code that still loads them as `k_cd = 0` is removed in that plan's slice 0.
+> - `C_d` depends on voltage: `C_d(V) = C_d0 * (1 + k_cd * (V_ref - V_t))`, with `V_ref` = 1.25 V, evaluated at the sensor voltage `V_t` before reconnection. `C_tot`, `gamma` and the connected decay use `C_d(V_t)` (`MODEL_REVISION = testboard7953-v2-redistribution-rc-2`). Revision-1 files are obsolete under the no-compatibility decision (follow-on plan, section 8.5); the rev-1 compatibility code was removed in that plan's slice 0.
 > - The fit has three parameters per route: `C_pz`, `C_d0` and `k_cd`. `k_cd` is fitted with `C_d0`, or fixed (entered, loaded, or off for constant `C_d`). A shared-`C_d` test per ADC (`fit_shared_cd`) checks whether `C_d0` and `k_cd` are common to an ADC's channels.
 > - Identifiability is judged on the full Jacobian (`C_pz`, `C_d0`, `k_cd`). Variation in `T_m` or `T_l` separates `C_pz` from `C_d0`. `k_cd` additionally needs transitions over a sufficient span of `V_t`, which the start-up transient from about 0 V provides. A standard error of `k_cd` above `max_k_se_per_v` (default 0.25 /V) is `UNDERDETERMINED`.
 > - The `log(a_k)` initializer in "Fitting both capacitances" holds only for constant `C_d`. Under revision 2 it is evaluated at a representative `V_t` and serves only as a starting point.
 > - `C_d(V) <= 0` is mathematically invalid. For force use, a record must have `C_d > 0` over the whole ADC span; see the follow-on plan, section 2.5.
-> - The fitted voltage range (`v_fit_range_v`), the electrical acquisition times, and the other metadata in the follow-on plan, section 8.2, are to be added to the parameter schema (`captest-7953-v2-params-2`).
+> - The fitted voltage range (`v_fit_range_v`), the electrical acquisition times, and the other metadata in the follow-on plan, section 8.2, are implemented in the parameter schema (`captest-7953-v2-params-2`).
 >
 > **Follow-on phase, proposed 2026-12-03:** [V2 force calculation, shared Force Calibration, and Force Display method selection](plan-captest-v2-force-display.md) adds a force term to this voltage model, inverts it into a charge-equivalent stream, and lets the common Force Calibration (d33_eff, drift, polarity) and Force Display tabs run with either V1 or V2.
 >
@@ -57,7 +57,7 @@ Date: 2026-11-23.
 
 Revision: Independent connected/disconnected lags, datasheet SCLK edge reference, and measurement comparisons at new timing settings using fitted parameters.
 
-Scope: TestBoard_7953 at rest, the CapTest `v2_test` tab, and a new voltage prediction model in the shared engine.
+Scope: TestBoard_7953 at rest, the CapTest **V2 Fit** tab, and a new voltage prediction model in the shared engine.
 
 Implement a separate v2 measurement workflow that alternates one sensor channel with vmid, measures its settled baseline, and jointly fits sensor-side and drain-side capacitance across sampling settings. Finish every condition and repeat for one sensor channel before selecting another sensor channel. This phase predicts voltage and evaluates the model with the sensor unloaded; it does not calculate force (force is the follow-on plan linked above).
 

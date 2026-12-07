@@ -159,7 +159,7 @@ def build_help_html(driver, columns, field_specs):
                "not used, so the Vs0 check is skipped. The ln(d) tab (below the plots) shows ln of the distance d = V_D - sensor at the end of "
                "each cycle against the connected time only, with the fitted model run freely from the first cycle and a dashed line of slope -1/tau; "
                "the burst plot's red line instead predicts each point from the previous measured one."),
-        _entry("Vinf mode (TestBoard_7953, Manual tab)", "A separate process from the capacitance measurement. "
+        _entry("Vinf mode (TestBoard_7953, V1 Fit - Manual tab)", "A separate process from the capacitance measurement. "
                "Per selected channel and repeat it takes three bursts. (1) A Vmid-between-samples burst: its fit gives the "
                "calculated Vinf. (2) A long burst that alternates the sensor with Vmid, one connected time, the way production "
                "runs the channels; the median of the sensor samples in its last quarter, the quiet period after the sensor has "
@@ -241,31 +241,9 @@ def build_help_html(driver, columns, field_specs):
     if getattr(driver, "supports_force_calibration", False):
         parts.append('<h2><a name="force"></a>Force export and Force Calibration</h2>')
         parts.append(_entry(
-            "Force Display", "Use the latest measured inputs automatically, or load a full force-input JSON. Check "
-            "the electrical measurement date/source, choose Array/PZT, "
-            "then Start/Stop to view the package sum and B/L/C/R/T contributions on six synchronized plots. "
-            "The gain, polarity, scan and correction parameters are frozen for each recording. A fitted gain "
-            "awaiting validation is labelled provisional; without a current fit, the initial d33 from Force "
-            "Calibration is used and labelled initial. Each channel uses the common package gain. "
-            "A qualified unloaded correction includes its off-leakage predictor; without it, both empirical "
-            "drift and off-leakage compensation are off. Start sets relative zero without measuring drift. "
-            "Stop automatically saves raw cap/npz, a force CSV and parameter/quality JSON in the board's "
-            "force_display results folder. Save display also writes a graph PNG and optionally copies the bundle. "
-            "Keep companion files together; Open recording reproduces all six graphs offline. Follow live and "
-            "Visible history change only the view. Stream faults stop integration at the last intact prefix; "
-            "clipping/extrapolation warnings remain visible. The display does not modify calibration results."))
+            'Force Display', 'Choose Calculation method V1 or V2 independently in each force tab; sources are shared within each method. Select a qualified package and Start. Start settles for 3 s, measures a clipped-mean baseline over its final 2 s and freezes the final physical sweep as t0. It does not qualify or fit drift. No force is shown before t0. All five route seeds are zero; the whole first transition after t0 is counted. Each route uses the common package d33_eff, labelled calibrated, provisional or initial. Fit drift is optional: while stopped choose 10–600 s, default 30 s; acquisition lasts 3 s plus that duration. The report includes halves, uncertainty and gated evidence. Only this session fit may correct display drift; calibration drift is never borrowed. Changes to its basis, polarity, scan, gate or gain invalidate it; reconnect clears it. Drift correction redraws the whole live or reopened history immediately, without changing the raw data or saved force. When off, every title and the context say drift correction off. With no usable fit it is disabled with a reason. V1 off-state parameters stay active in parameter force. Stop saves raw cap/npz, force/drift CSV and captest-force-display-2 JSON. Save display adds a PNG and graph view. Keep companion files together; Open recording uses saved timing, baseline, t0, seeds, gate and drift exactly. Follow live and Visible history affect only the view. Stream faults retain the last intact prefix; clipping/extrapolation remain warnings.'))
         parts.append(_entry(
-            "Force-input file", "Automatic, Manual and package measurements are saved and selected automatically "
-            "in a force_inputs_*_latest.json file, with a compact SensorParams companion. Export can save another copy. "
-            "Load requires the full force_inputs JSON, not the compact SensorParams export for downstream apps. "
-            "A rejected load shows its reason in both force tabs and leaves any current source unchanged. "
-            "Load file explicitly overrides the source until a new electrical acquisition or Use latest measurements. "
-            "Both force tabs show actual acquisition time/range in UTC and revision, with channel times in the tooltip. "
-            "Legacy times are unverified. A new electrical model invalidates dependent drift/gain; measure those again. "
-            "A save failure disables force calculation; Use latest measurements retries the save. "
-            "Partial files are allowed; remeasuring replaces only acquired channels and adds a revision. Failed channels are marked, "
-            "never replaced by zero. Complete coverage does not imply qualified electrical fits; "
-            "HIGH_RESIDUAL blocks ordinary force readiness."))
+            'Force-input file', 'V1 Fit - Auto, V1 Fit - Manual and package measurements publish full captest-force-inputs-2 files and a compact SensorParams companion. V1 requires the full evidence file. V2 loads captest-7953-v2-params-2 or captest-7953-v2-latest-1; Use latest measurements retries a failed automatic save. V2 needs five current usable ACCEPTED route fits with compatible board instance, origin, mapping, span, model revision and connector/printed label. Failed packages are disabled with reasons. A failed latest fit invalidates an older success; history is retained. Wrong-method and obsolete files are refused while keeping the previous source. Both tabs show acquisition times, fit times, revisions and source. Hardware and simulated latest files are separate. Gain and calibration records are method-specific. Changing a source clears dependent controller/frame selection.'))
         parts.append(_entry(
             "Estimated electrical recovery", "Select healthy measured donors with explicitly matching "
             "sensor size/type, wiring and strips-off boundary. The estimate is median(loaded minus "
@@ -291,24 +269,7 @@ def build_help_html(driver, columns, field_specs):
             "Live plots show the same last 30 seconds; completed trials and saved evidence show their full selected interval. "
             "Brief residual spikes are preserved when viewing long recordings. Residuals keep the original electrical signs."))
         parts.append(_entry(
-            "Relative channel polarity", "Each B/L/C/R/T channel has a fixed +1 or -1 sign before group charge is summed. "
-            "Use Record press test, then Review press signs to compare each channel's press and release independently "
-            "of the group sum. After a brief noise sample, simply press and release the intended plate once. "
-            "Both actions are detected automatically and recording stops shortly after release. No stage buttons "
-            "or minimum hold are required; the weight plan and workflow-only selection are unchanged. "
-            "If no pair is detected, the listener stops after 20 seconds and you can retry. "
-            "Clipping/headroom is allowed in this direction-only check and shown in Notes / reason with "
-            "the clipped sample count; clipped charge magnitudes are unreliable. Force calibration retains its clipping checks. "
-            "Weak, invalid or conflicting responses stay unclear; Apply is enabled only when every channel is clear. "
-            "No centre reversal is assumed. Apply signs to this package saves the reviewed check and raw recording hash. "
-            "Repeat at other intended contact positions: the response may depend on bending or mounting. "
-            "For a centre channel opposite to its neighbours, select C = -1 and keep confirmed matching channels at +1. "
-            "Settings are saved independently for each Array/PZT group in the force-input file. "
-            "The raw ADC voltages and residual plot keep their electrical signs; the correction acts on charge contributions. "
-            "It is applied to both loading and removal, with no absolute values. The signed group sensitivity supplies "
-            "the overall force direction. Sign changes replay preserved captures, clear drift/leakage corrections and "
-            "invalidate the gain/validation. Reset trials, measure drift again, then recalibrate with known weights. "
-            "Verify unclipped loading and removal for the intended mounting and contact positions."))
+            'Relative channel polarity', 'Each B/L/C/R/T route has a fixed +1 or -1 sign before package summation, with no second sign on the sum. V2 initially copies V1 signs when available, otherwise uses +1 with a warning. Record press test and Review press signs to confirm them. V1 listens from Start as before; V2 settles for 3 s, freezes its baseline and starts detection and its 20 s timeout at t0. Press and release naturally; no stage buttons or minimum hold are required. Clipping/headroom is reported for this direction-only check; clipped magnitudes are unreliable. Weak or conflicting channels remain unclear. Apply is enabled only when every route is clear. Raw voltages retain their electrical signs. Signs are saved per method/package/connector/label; a change invalidates gain and drift. V2 old trials retain their own baseline and correction and must be repeated after a basis change.'))
         parts.append(_entry(
             "Notes and acceptance controls", "Mounting notes describe the fixture or plate; contact position "
             "describes where the weight touches it. Both are optional annotations, logged and saved with "
@@ -319,43 +280,11 @@ def build_help_html(driver, columns, field_specs):
             "correcting it. The optional excursion guard is an experimental above-VD voltage cutoff; "
             "normally leave it Off. Hover the field or its label for more detail."))
         parts.append(_entry(
-            "Drift test → first weight trial", "Recommended for startup settling: before collecting weights, "
-            "keep hands off and run a continuous drift test. The app excludes the initial transient, "
-            "searches for a linear section of raw accumulated charge, fits the first half of the selected "
-            "window and checks the frozen slope on the later half. A nonzero slope is expected; its change "
-            "must fit the configured drift budget. The budget uses Max. validation error, or Hold drift / "
-            "step limit times the smallest planned mass force, over the hold duration, scaled by the "
-            "initial sensitivity. This is a planning check, not known-force validation. "
-            "Default minimum is 30 s: exclude 10 s startup, fit 10-20 s, check 20-30 s. "
-            "Both halves must be stable for every channel; opposite signs cannot cancel in the combined budget. "
-            "Unstable windows move later, up to 120 s. On success acquisition "
-            "continues directly into the first weight trial. The correction subtracts charge drift rate "
-            "times actual elapsed time; it is never refitted during placement, hold or removal. "
-            "Raw training and weight samples share the same recording, with verified prefix/full hashes. "
-            "Reset trials before beginning another continuous drift-to-weight run."))
+            'Drift test → first weight trial', 'Force Calibration performs unloaded start-up qualification before force, for V1 and V2. Defaults: settle 10 s, measure the preceding 2 s baseline, fit 10–20 s and check 20–30 s. At each check it reports route and signed-package stationarity, resolution R, precision U_corr and the demonstrated bound D. Fit and check windows grow only on their respective failed tests, up to the 120 s timeout. All confidence claims are per check. The package drift-correction budgets are 10 mN systematic and 10 mN statistical over 60 s; the resolution limit is 30 mN. They do not bound integrated measurement noise. On success the saved final-sweep t0 and seeds define zero and acquisition continues to the weight prompts. V2 fits and verifies a new correction for every trial. V1 standalone and frozen-correction verification remain available. Capture faults retain raw evidence and allow retry; a qualification timeout saves its report with no force.'))
         parts.append(_entry(
-            "Measure unloaded drift", "Before the weight trials, keep the same wiring and plate with no added mass, "
-            "hands off. The force graph shows separate B/L/C/R/T traces with a legend, using the initial package d33. "
-            "This also applies during the linear drift pretest and in completed/offline unloaded results. "
-            "Weight trials return to the group sum. Minimum unloaded time defaults to 30 seconds: "
-            "exclude 10 s startup, fit each channel's charge drift over 10-20 s, then independently check 20-30 s. "
-            "For longer minimum times, split the post-startup data equally into fit and check windows. "
-            "If any slope changes, slide both windows later and keep waiting up to 120 s. "
-            "Acceptance uses force-equivalent drift, including absolute channel changes so signs cannot cancel. "
-            "Timeout, ADC headroom or a capture problem rejects the measurement while retaining "
-            "any previous correction. A qualified correction is subtracted before charge integration "
-            "in both live plots and trial analysis, and stays frozen through loading and holding. "
-            "It measures constant drift/bias, not voltage-dependent leakage or physical Roff. "
-            "Clear unloaded correction replays trials using their own unloaded baseline. "
-            "Changing the leakage predictor clears this correction and requires a new unloaded measurement."))
+            'Measure unloaded drift', 'Keep the same wiring and plate, with no added mass and hands off. This uses the same adaptive calibration qualification, with its recorded baselines, windows and uncertainties. A nonzero stable slope is allowed. Threshold 0 preserves the linear drift calculation; a nonzero gate fits accumulated passed charge against passed exposure. Insufficient gated exposure, blocks or rank disables correction and records the reason without blocking ungated start-up qualification. This calibration correction is not reused by Force Display. Clear unloaded correction and V1 leakage changes invalidate the gain and replay the preserved V1 evidence; V2 trials keep their own correction.'))
         parts.append(_entry(
-            "Off-time charge loss", "t_off leakage defaults to an assumed 150 pC/s PER CHANNEL; "
-            "set it to 0 to disable. Positive current drains charge only during the actual disconnected time. "
-            "The predictor uses V_before = V_previous - I_off*Toff/C, then the connected read map. "
-            "C is extracted sensor Cs when available, otherwise a labelled loaded-C_total approximation. "
-            "This current and tau_off/fixed lambda are alternatives: zero the current before applying those "
-            "models, or roll them back before enabling current. Editing the rate replays trials, clears "
-            "unloaded drift and invalidates the force fit. Values are saved per package in full/compact exports."))
+            'Off-time charge loss', 'V1 only: t_off leakage defaults to an assumed 150 pC/s per channel; set 0 to disable. It uses actual disconnected time and sensor capacitance where available, otherwise a labelled C_total approximation. It is an alternative to tau_off/fixed-lambda correction. Editing it clears drift and replays V1 trials. This parameter term stays active when the display Drift correction box is off. V2 hides these controls and uses only R_l for leakage. V2 measures capv2timing at each Start (firmware 1.12.0 or newer); capture-path timing is assumed equivalent with 50 ns added uncertainty, never substituted by the legacy first-clock delay. T_l/(R_l*C_pz) above 0.02 blocks force with a supported-lag explanation; timing and voltage extrapolation warn.'))
         parts.append(_entry(
             "Leakage and validation", "Evaluate leakage proposes a correction; Apply correction and "
             "Rollback replay the original recordings and re-estimate then freeze unloaded bias. "
@@ -364,10 +293,13 @@ def build_help_html(driver, columns, field_specs):
             "status. Drift, load/removal disagreement and unstable VD keep a fit provisional. "
             "Deployed force errors do not subtract the fitted event intercept."))
         parts.append(_entry(
-            "What the result means", "d33_eff is an effective system sensitivity for the "
-            "capacitance-proxy conversion, valid for the tested package, schedule (including the "
-            "added lag) and mounting. It is not a material d33 and not proof of a calibrated "
-            "charge measurement. Effective leakage is schedule-specific; a hold slope alone does "
-            "not measure physical Roff. Only a validated gain is embedded in force inputs."))
+            'What the result means', 'd33_eff is an effective system sensitivity for the selected method, package, scan and mounting. V1 converts a capacitance proxy; V2 uses a charge-equivalent force inversion. Neither is a material d33 measurement or a claim of independently calibrated charge. Only validated gains are embedded for downstream use. Simulation verifies mechanics and stated force tolerances; physical timing, array swaps and noise still require hardware validation.'))
+    if getattr(driver,'supports_force_calibration',False):
+        parts.append(_entry('Gate and equivalent 1-channel loading rate',
+            'Gate threshold is an integer 0–5 LSB per tab, default 0 (off). A transition is zeroed only when both samples are inside the frozen baseline band. Entry and exit transitions count in full. The quality line reports zeroed fractions. Equivalent 1-channel loading rate uses the package gain and measured run timing, per route and as its maximum. Assumes one channel produces the package full calibrated response. Actual package loading sensitivity depends on how the response is distributed across channels; this is not a package minimum. A route outside its band for 10 s warns without re-zeroing.'))
+        parts.append(_entry('Connected arrays and obsolete files',
+            'Confirm each printed array label at every connection. Labels allow 1–32 ASCII letters, digits, spaces, . _ - /, for example v12d 7/28/26. Settings and fit/force headers show them. Not connected disables that connector. Labels are locked while busy. Results and gains belong to a connector/label branch; swapping labels never deletes the old branch. Moving an array to the other connector needs new fits. Earlier formats are greyed as obsolete, left untouched and refused; repeat their measurements.'))
+        parts.append(_entry('TestBoard_7953 tabs',
+            'V1 Fit - Auto, V1 Fit - Manual, V2 Fit, Force Calibration, Force Display, Scope Test, Settings, Help. V2 Fit stays voltage-only. ADC124 keeps Automatic and Manual.'))
     parts.append("</body></html>")
     return "".join(parts)

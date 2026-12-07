@@ -177,7 +177,7 @@ A cancelled settling run answers `#NOT_OK` with `cancelled=1` and no packet. The
 
 ## v2 test (`capv2`, firmware 1.11.0; timing additions 1.12.0)
 
-`capv2` drives the `v2_test` tab of the CapTest application (plan: [`plan-captest-testboard7953-v2.md`](../../plans/features/plan-captest-testboard7953-v2.md)). It runs one sensor alternating with Vmid, with **two independent added waits**, and records every frame from a pre-switch Vmid group through the settled tail. The legacy `CB` burst packet, its flags and the other commands are unchanged.
+`capv2` drives the **V2 Fit** tab of the CapTest application (plan: [`plan-captest-testboard7953-v2.md`](../../plans/features/plan-captest-testboard7953-v2.md)). It runs one sensor alternating with Vmid, with **two independent added waits**, and records every frame from a pre-switch Vmid group through the settled tail. The legacy `CB` burst packet, its flags and the other commands are unchanged.
 
 **Voltage model (application side).** Since 2026-11-24 the application's v2 model has a
 voltage-dependent drain capacitance, `C_d(V) = C_d0 (1 + k (V_ref - V_t))`, evaluated at the sensor
@@ -424,7 +424,7 @@ The two-exponential shape described below was recorded with one connection per b
 
 ### Vinf mode (measured settling voltage)
 
-A separate process from the capacitance measurement (Manual tab, `Measure Vinf of selected`; CLI `--vinf --channels`). For each channel and repeat it takes three bursts:
+A separate process from the capacitance measurement (V1 Fit - Manual tab, `Measure Vinf of selected`; CLI `--vinf --channels`). For each channel and repeat it takes three bursts:
 
 1. A Vmid-between-samples burst (see above): the fit gives the **calculated** `Vinf`.
 2. A long **alternating** burst (`capalt`, one sensor frame and the Vmid frames, no long gap), the way production runs the channels. Its length comes from the fitted `C_total` and `C_share`: the distance below `V_D` shrinks by `exp(-T / tau) * (1 - C_share / C_total)` per cycle, the burst is twice the cycles needed to get within 3 mV, at least 64 cycles and at most 2048 frames. The **alternating `Vinf`** is the median of the sensor samples in the last quarter, the quiet period after the sensor has settled, which is the baseline production uses. `VINF_ALT_NOT_SETTLED` is set when the quarter before differs by more than 3 LSB; `VMID_RESET_FAILED` when a Vmid reading in the tail is more than 5 mV from `V_D`.
@@ -466,3 +466,38 @@ See [`RESULTS.md`](../../testing/results/testboard-7953/capacitance-test/RESULTS
 ### Continuous capture: verification status
 
 The capture protocol is covered by simulator tests (codec, ordering, wrap, gaps, CRC, overrun, tag and reset faults, cancel, disconnect, parking, replay) and the firmware builds with the documented PlatformIO environment (`teensy41_captest`). **First hardware run (2026-11-06, lag 0):** the board scans all 50 routes in about 171 us (5,800 sweeps/s, about 3.5 MB/s of records, 1.6 us per frame). The host could not drain that: within 25-130 ms the 128-sweep ring overflowed and chunks were lost or failed their CRC, so every trial was rejected. A full ring makes `sweep()` return at once, so the `dropped` counter counts loop spins and the sweep number jumps; both only mean "the ring was full", not a number of real sweeps. The Force Calibration tab therefore defaults to an added lag of 1500 us (about 600 sweeps/s, about 0.4 MB/s) and shows the estimated rate; the highest lag-free rate that streams reliably is still to be measured. **Rate versus production:** production reads array 1 (bus LPSPI4) and array 2 (bus LPSPI3) concurrently and reaches 9,615 Hz per channel (104 us); the capture scan reads the four ADC blocks one after another (108 frames, 171 us, 5,860 Hz at lag 0), so it cannot reach the production rate. Decision (2026-11-06): calibrate at this rate; the measured rate per channel is stored in every trial and in the calibration record so production can be compared later. Remaining hardware items: frame timing, the interrupt-masked block length, the USB throughput of full-board sweeps and the Vmid reset behaviour are hardware items to verify with the Force Calibration acceptance tests.
+
+## CapTest force methods and recording contract (2026-12-07)
+
+TestBoard_7953 uses V1 Fit - Auto, V1 Fit - Manual, V2 Fit, Force Calibration,
+Force Display, Scope Test, Settings and Help, in that order. ADC124 titles and
+protocols are unchanged. V2 Fit remains voltage-only; no force-stage registry
+routing or firmware change is introduced by the force feature.
+
+The two force tabs choose V1/V2 independently and share method-local electrical
+sources. V2 requires five usable ACCEPTED route fits and current metadata/labels.
+Calibration qualifies at 30–120 s by the recorded S1/S2/R/P checks; each V2 trial
+keeps its own baseline and correction. Display Start takes a fresh baseline after
+3 s, without drift qualification. An optional 10–600 s session Fit drift starts
+after that settle. It is never borrowed from calibration and is cleared on reconnect.
+
+Both paths save final-sweep t0 and per-route seeds. Filtered telemetry includes
+the package and the final physical scan route, preserving the original scan order
+and timings. This uses existing capcfg emit indices; the firmware is unchanged.
+The entire first seed-to-after-t0 interval is integrated. V2 derives intervals from
+raw CS times and capv2timing; capture-path equivalence remains an assumption with
+50 ns added uncertainty. The leak approximation is limited to T_l/(R_l*C_pz) <= 0.02.
+
+The user gate is 0–5 LSB, default 0; both endpoint samples must be in band to drop
+the whole increment. Equivalent 1-channel loading rate assumes the package response
+on one route and is not a package minimum. Gated drift fits require sufficient
+passed exposure, blocks and rank; insufficient evidence turns correction off.
+
+Recordings use captest-force-display-2 and freeze timing, gate, baseline, t0,
+seeds and attached session drift. Parameter force and per-visit drift are separate
+sums; the checkbox changes only the view. V1 off-state parameters stay active when
+drift is hidden. CSV carries force and drift columns and zero seed rows; offline
+replay reproduces the saved sums without re-deciding start-up. Connected-array
+labels, connector-local branches and obsolete-format refusal remain mandatory.
+Physical timing equivalence, all-array swaps and statistical defaults still need
+hardware verification; simulator deviations are recorded in the force plan.

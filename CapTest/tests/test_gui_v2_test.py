@@ -74,7 +74,7 @@ def test_latest_save_failure_is_visible_and_both_force_tabs_retry(win,tmp_path,m
 
 def test_tab_exists_only_for_testboard_7953(win):
     panel = win.v2_panel
-    assert panel is not None and win.tabs.tabText(win.tabs.indexOf(panel)) == "v2_test"
+    assert panel is not None and win.tabs.tabText(win.tabs.indexOf(panel)) == "V2 Fit"
     win.tabs.setCurrentWidget(panel)
     assert win.right_stack.currentWidget() is panel.workspace
     assert not panel.run_button.isEnabled() and "Not connected" in panel.status_label.text()
@@ -84,7 +84,7 @@ def test_tab_exists_only_for_testboard_7953(win):
     win.board_combo.setCurrentIndex(index)
     QtWidgets.QApplication.instance().processEvents()
     assert win.v2_panel is None
-    assert all(win.tabs.tabText(i) != "v2_test" for i in range(win.tabs.count()))
+    assert all(win.tabs.tabText(i) != "V2 Fit" for i in range(win.tabs.count()))
 
 
 def test_older_firmware_explains_the_missing_capability(win):

@@ -22,7 +22,7 @@ cd C:\Code\arduino_adc_streamer\CapTest
 uv run captest --gui --board TestBoard_ADC124 --port COM4
 ```
 
-Click **Connect**, then use **Automatic** and **Run automatic** to measure the
+Click **Connect**, then use **V1 Fit - Auto** (7953) or **Automatic** (ADC124), and **Run automatic** to measure the
 selected arrays. Python source files are in `CapTest/captest/`; measurement files
 are in `CapTest/Results/<board id>/`.
 
@@ -83,9 +83,9 @@ files. Force Display CSV begins with a `# array_labels:` JSON metadata line.
 
 TestBoard_7953 only (`supports_force_calibration` in its driver; other boards do not show the tab):
 
-Completed Automatic/Manual/package measurements are saved automatically to
-`Results/TestBoard_7953/force_inputs_<board-instance-or-board>_latest.json` (simulation
-uses a separate `_simulated_latest.json`). The compact SensorParams companion updates
+Completed V1 Fit - Auto / V1 Fit - Manual / package measurements are saved automatically to
+`Results/TestBoard_7953/force_inputs_<board-instance-or-board>_v2_latest.json` (simulation
+uses a separate `_simulated_v2_latest.json`). The compact SensorParams companion updates
 with it. Both force tabs immediately use this fresh electrical snapshot; Export is no
 longer required to make a measurement active. Manual remeasurement replaces only the
 measured channels and retains the acquisition times of the others. Failed new fits
@@ -130,65 +130,103 @@ keeps any previously selected source and says so; loading a valid file clears th
   [consumer format](../docs/guides/CAPTEST_SENSOR_PARAMS_FORMAT.md) for fields,
   correction scope and conversion of existing full files. ADC_Gui loading is separate work.
 
-### Force Display
+### Method, start-up and Force Display
 
-On TestBoard_7953, use **Force Display** to watch the package sum and the five
-individual B/L/C/R/T force contributions in real time. It uses the latest measured
-electrical inputs automatically, or an explicitly loaded full force-input JSON.
-Choose Array/PZT, check the measurement date/source, then press **Start** and **Stop**.
-All six plots share device time, pan/zoom together and have a dashed red zero line.
-**Follow live** and **Visible history** control the view; they do not discard samples.
+On TestBoard_7953 the tab order is **V1 Fit - Auto**, **V1 Fit - Manual**, **V2 Fit**,
+**Force Calibration**, **Force Display**, **Scope Test**, **Settings**, **Help**.
+ADC124 keeps **Automatic** and **Manual**. Module names, settings keys and the
+`v2_test/` folder retain their names.
 
-The display uses the selected package's electrical coefficients, relative polarity,
-scan settings and fitted d33_eff. A fit awaiting validation is labelled provisional.
-Without a current fit it uses the current initial d33 from Force Calibration (or the
-package's saved initial value), labelled **initial**. Each channel shows its contribution
-using this common package gain; these are not independently calibrated sensor gains.
-Start defines relative zero and does not perform an unloaded measurement.
+Both force tabs have independent, persisted **Calculation method** and **Gate threshold**
+controls. Sources are shared within each method. V1 loads the full force-input file;
+V2 loads `captest-7953-v2-params-2` or its automatic latest file. Only five current,
+usable `ACCEPTED` V2 routes with matching board instance, origin, span, layout,
+model revision and connector/printed label enable a package. Failed fits replace
+older successes in latest; history remains available. Wrong-method or obsolete
+files are refused and the previous source stays selected. V2 electrical summaries
+show each route's capacitances, slope, resistor, fitted ranges and record times.
+Gains and calibration state are stored per method and connector/label branch.
 
-A qualified unloaded correction is reused with the exact off-leakage predictor that
-was used to measure it. With no valid unloaded correction, **both drift correction
-and off-time leakage compensation are off**. The tab shows the chosen gain, lag and
-correction status before recording. Parameters stay frozen for that run; displaying
-force does not change calibration inputs, gains or trial results. Record a new run
-after changing the calibration. An incompatible electrical acquisition schedule blocks
-Start rather than silently changing the model.
+**Force Calibration** qualifies unloaded start-up before force. Defaults are 10 s
+settling, a 2 s clipped-mean baseline, a 10 s fit window and an independent 10 s
+check window: the first check is at 30 s. Windows grow only for their failed
+precision/resolution checks, with a 120 s timeout. Reports name route and signed
+package stationarity, resolution `R`, precision `U_corr`, the demonstrated bound
+`D` and the random-walk assumption. Confidence is per check. The 10 mN systematic
+and 10 mN statistical correction budgets over 60 s do not bound total force noise;
+the resolution default is 30 mN. On success the final physical sweep defines `t0`,
+with a saved zero seed per route. The first seed-to-after-`t0` interval counts in full.
+V2 trials fit and verify their own corrections; later fits never rewrite older trials.
+V1 standalone/frozen-correction verification remains available. V2 copies V1
+polarity when available, otherwise warns about its initial +1 signs; its press
+listener settles 3 s and starts detection and the 20 s timeout at `t0`. V1's listener
+is unchanged. V2 has no V1 off-state controls: leakage uses `R_l`.
 
-Stop automatically saves a recording in `Results/TestBoard_7953/force_display/`:
-raw `.cap`, raw-sample `.npz`, full-resolution force `.csv` and a `.force.json` containing
-the exact parameter snapshot, provenance, hashes and capture quality. **Save display...**
-also saves the graph view as a PNG and can copy the complete bundle to another location.
-Keep the companion files together. **Open recording...** reproduces the graphs offline
-with their recorded parameters. A stream gap/CRC/overrun stops integration at the last
-intact prefix and retains the faulty raw recording; clipping/model extrapolation is
-shown as a force-quality warning. Firmware 1.7.0 reduces traffic to the selected five
-channels while retaining the physical 50-route scan; older firmware keeps the full stream.
+**Force Display Start** settles for 3 s and takes its own 2 s clipped-mean baseline.
+It does not qualify or fit drift. No force appears before `t0`. The six plots show
+the package sum and B/L/C/R/T contributions, using the same package gain. Gain
+status is calibrated, provisional or initial. Parameters stay frozen for the run.
 
-For low added lags (such as 50 us), hardware acquisition drains short batches with
-a 20 ms processing budget and no fixed pause between batches. The graphs refresh
-about four times per second and show the newest available snapshot after a UI
-stall. Every sample remains in the recording and force integration; only older
-plot notifications are superseded. This avoids accumulating seconds of display
-delay when the board sends a packet for every sweep.
+**Fit drift** is optional and session-local. While stopped, select **Fit duration**
+10–600 s (default 30 s); capture lasts 3 s plus that duration. It reports the full
+fit and its halves, uncertainty and gated evidence. Calibration drift is never
+borrowed by display. Basis, gain, polarity, scan or gate changes invalidate an
+attachment; disconnect clears the session cache. A cancelled fit keeps the previous
+fit; insufficient gated evidence disables correction without inventing a zero fit.
 
-Unloaded drift, polarity and weight calibration use the same budgeted hardware
-polling. Large parameter-bundle exports run before acquisition and after Stop or
-completion, rather than competing with serial reception. Small trial sidecars
-still record phase changes and marks during capture; the full JSON and compact
-SensorParams companion update automatically once it stops. Force Display also
-defers model rebuilding while calibration is active. Overrun/gap captures remain
-invalid and retain the previous qualified drift correction.
+**Drift correction** redraws the entire live or reopened history immediately.
+Checked shows `F_param - F_drift`; unchecked shows `F_param` and every plot title
+and context says **drift correction off**. It is disabled with a reason without a
+usable fit. V1 off-state leakage stays in `F_param`. V2 drift is accumulated per
+visit with the baseline-rebasing term and is generally not a straight line.
+The checkbox changes the view, never the saved data, gate decisions or calibration.
 
-`captest/force_display.py` handles snapshots, incremental shared-model integration and
-recordings; `captest/force_display_panel.py` handles the separate Qt display tab and plots.
+The gate is an integer 0–5 LSB, default 0 (off). Only a transition with **both**
+samples in the frozen baseline band is zeroed; entry/exit steps count in full.
+Zeroed fractions are reported. **Equivalent 1-channel loading rate** is shown per
+route and as its maximum, using the package gain (labelled initial if applicable):
+`threshold * LSB * (1-a) * c / (abs(d33_eff) * Delta_t)`.
+It assumes one channel produces the package's full calibrated response. Actual
+package loading sensitivity depends on its distribution across routes; this is
+not the package's minimum loading rate. Ten seconds continuously outside the
+band produces a warning, without re-zeroing. With the gate on, insufficient
+passed exposure/blocks/rank disables fitted drift; start-up still qualifies on
+the ungated stream.
+
+V2 measures `capv2timing` at each Start (firmware 1.12.0 or newer). `T_m` and `T_l`
+come from raw connection/release timestamps and that estimate. **Capture-path
+timing assumed** is recorded with an additional 50 ns uncertainty. A leak ratio
+`T_l/(R_l*C_pz) > 0.02` blocks capture with a supported-lag explanation. Timing
+and voltage extrapolation warn; nonpositive `C_d` over the ADC span disables a
+source. V1 `Tc`/`Toff` arithmetic stays unchanged.
+
+Stop automatically saves raw `.cap`/`.npz`, force/drift `.csv` and
+`captest-force-display-2` `.force.json` under `Results/TestBoard_7953/force_display/`.
+The JSON freezes method, gate, labels, timing, baseline, `t0`, seeds, fit age,
+rebasing delta and zeroed counts. CSV preserves force columns and adds drift
+columns; the seed rows are zero and `F + F_drift` reconstructs parameter force.
+**Open recording** uses those saved decisions exactly. **Save display** adds a PNG
+and graph view. Keep companion files together. Follow live and Visible history
+only affect the view. Faults retain the last intact prefix and the faulty raw data.
+Filtered force capture streams the package plus the final physical scan route,
+while retaining the complete scan order; older firmware streams the whole scan.
+Hardware validation of timing equivalence, array swaps and the statistical defaults
+remains pending. The five recorded simulation deviations in the force plan remain
+expected failures; no defaults were tuned to hide them.
+
+The opt-in V2 simulator uses independent physical leakage, sharing and connected
+response equations, known force waveforms and route distributions. Single-route
+and distributed known-mass calibration/display meet L1 (5% or 0.02 N). V1 defaults
+and the pinned 128-sweep capture bytes are unchanged. See the force plan's slice
+records for full-suite results and the timing/noise/gate deviations.
 
 ### Off-state leakage (tau_off)
 
 **Force capture traffic (test firmware 1.7.0).** Force Calibration automatically streams only the
-selected five channels when the firmware advertises `route_filter=1`, while still scanning all
+selected package plus the final physical scan route when the firmware advertises `route_filter=1`, while still scanning all
 50 routes with the same ADC frame/reset sequence and requested lag. Measured Tc/Toff drive the
 calculation. The rate label shows scanned/streamed counts; raw recordings save both mappings and
-replay correctly. A one-sweep packet is 98 bytes instead of 638. Older firmware keeps full-stream
+replay correctly. A six-route one-sweep packet is 110 bytes instead of 638. Older firmware keeps full-stream
 capture; recurring gaps recommend **Flash test firmware**. Restart CapTest before flashing the
 new build, then remeasure unloaded drift and retry the workflow. Gap/CRC/overrun checks remain
 strict. This reduces transport load; the reported 1.6.0 hardware failures still need a 1.7.0 retest.
@@ -203,8 +241,8 @@ Changing it replays existing trials and clears the old unloaded correction and f
 drift, refit and validate. Live force, residual plots, evidence replay, full manifests and compact
 SensorParams carry the same rate and capacitance basis. No initial d33 is exported as calibrated.
 
-Use **Measure tau_off — selected ADCs** in **Automatic** for all valid inputs on the checked ADCs,
-or **Measure tau_off — selected channels** in **Manual** for the checked inputs. First measure electrical
+Use **Measure tau_off — selected ADCs** in **V1 Fit - Auto** for all valid inputs on the checked ADCs,
+or **Measure tau_off — selected channels** in **V1 Fit - Manual** for the checked inputs. First measure electrical
 parameters with **Vmid between samples**, or load a full force-input JSON. **Adaptive** is the default:
 start with 0.1–300 ms, then choose each longer wait from compensated median voltage decay, increasing
 by at most 2x. Stop at 40% decay, insufficient valid repeats/electrical coverage, or 10 s. Each repeat
@@ -253,7 +291,7 @@ capacitance estimate need not equal every parasitic remaining on the disconnecte
 row also shows pC/s when available. Click a row for both fitted curves and residual plots.
 Out-of-domain/invalid estimates are preserved in evidence and excluded from both fits equally.
 
-Automatic measures all valid channels on the checked ADCs; Manual uses checked channels. A per-channel
+V1 Fit - Auto measures all valid channels on the checked ADCs; V1 Fit - Manual uses checked channels. A per-channel
 comparison CSV (`tau_off_comparison_<UTC>_<id>.csv`) is saved in the force_calibration results folder after
 each batch, including a stopped batch's completed/partial records. Raw JSON and full input files retain
 the candidate parameters, residual vectors, points and qualification separately. Loading older full files
@@ -379,9 +417,9 @@ Tests: `tests/test_sensor_groups.py`, `test_force_model.py`, `test_force_export.
 `test_capture.py`, `test_force_calibration.py`, `test_force_session.py`, `test_gui_force.py`,
 `test_force_hardening.py`, `test_force_zero.py`.
 
-## v2_test (TestBoard_7953, firmware 1.11.0 / 1.12.0)
+## V2 Fit (TestBoard_7953, firmware 1.11.0 / 1.12.0)
 
-The `v2_test` tab measures, per sensor, the sensor-side capacitance `C_pz` and the MUX drain
+The **V2 Fit** tab measures, per sensor, the sensor-side capacitance `C_pz` and the MUX drain
 capacitance `C_d` of the v2 voltage model (plan:
 [`plan-captest-testboard7953-v2.md`](../docs/plans/features/plan-captest-testboard7953-v2.md)):
 
