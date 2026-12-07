@@ -16,7 +16,7 @@ LABELS = {"1": "PZA-07", "2": "PZA-12"}
 
 @pytest.mark.parametrize("value", [
     {"1": "", "2": None}, {"1": "  ", "2": None}, {"1": "x", "2": "x"},
-    {"1": "x x", "2": None}, {"1": "x" * 33, "2": None}, {"1": "é", "2": None},
+    {"1": "x\nx", "2": None}, {"1": "x" * 33, "2": None}, {"1": "é", "2": None},
 ])
 def test_empty_duplicate_and_invalid_labels_are_refused(value):
     with pytest.raises(ValueError):
@@ -24,6 +24,7 @@ def test_empty_duplicate_and_invalid_labels_are_refused(value):
 
 
 def test_labels_are_trimmed_and_not_connected_is_explicit():
+    assert arrays.labels({"1": " v12d 7/28/26 ", "2": None}) == {"1": "v12d 7/28/26", "2": None}
     assert arrays.labels({"1": " PZ-a_07.1 ", "2": None}) == {"1": "PZ-a_07.1", "2": None}
     with pytest.raises(ValueError, match="not connected"):
         arrays.require_connected({"1": None, "2": "PZ"}, 1)
@@ -141,12 +142,12 @@ def test_v2_latest_keeps_connector_label_branches(tmp_path, monkeypatch):
     session.snapshots[snap.id] = snap
     session.analyses = [{"route": [2, 0], "snapshot_id": snap.id, "fit": {"status": "ACCEPTED"}}]
     path = v2_io.save_latest(session, "layout", simulated=True)
-    original = json.loads(path.read_text())["branches"]["1:PZA-07"]
+    original = json.loads(path.read_text())["branches"]["1/PZA-07"]
     session.array_labels = {"1": "PZA-99", "2": LABELS["2"]}
     session.analyses = []
     v2_io.save_latest(session, "layout", simulated=True)
-    assert json.loads(path.read_text())["branches"]["1:PZA-07"] == original
-    assert v2_io.load_latest(LABELS, "board-7", "layout", simulated=True)["2:0"]["snapshot"]["id"] == snap.id
+    assert json.loads(path.read_text())["branches"]["1/PZA-07"] == original
+    assert v2_io.load_latest(LABELS, "board-7", "layout", simulated=True)["2:0"]["availability"] == "failed"
     assert not v2_io.load_latest({"1": LABELS["2"], "2": LABELS["1"]}, "board-7", "layout", simulated=True)
     assert not v2_io.load_latest(LABELS, "board-7", "changed-layout", simulated=True)
     assert not v2_io.load_latest(LABELS, "board-7", "layout", simulated=False)

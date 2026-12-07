@@ -242,8 +242,10 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         if not hasattr(self,"start_button"):return
         busy = self.is_busy()
         cal = self.window.force_panel
-        self.file_error_label.setText(cal._input_load_error)
-        self.file_error_label.setVisible(bool(cal._input_load_error))
+        v2=getattr(self.window,"v2_panel",None)
+        error="\n".join(filter(None,(cal._input_load_error,getattr(v2,"latest_error",""))))
+        self.file_error_label.setText(error)
+        self.file_error_label.setVisible(bool(error))
         other_busy = bool(cal and cal.is_busy()) or bool(self.window.worker and self.window.worker.isRunning())
         other_busy |= bool(self.window.script_worker and self.window.script_worker.isRunning())
         ready=False

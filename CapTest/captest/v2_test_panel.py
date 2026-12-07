@@ -39,6 +39,7 @@ class V2TestPanel(QtWidgets.QWidget):
         super().__init__()
         self.window = window
         self.session: Optional[vt.V2Session] = None
+        self.latest_error = ""
         self.running: Optional[str] = None          # "run" | "compare" while a job of this tab runs
         # Loaded parameters per physical route ("adc:channel"); one channel's values never reach another.
         self.loaded: Dict[str, vt.ParamSnapshot] = {}
@@ -66,6 +67,10 @@ class V2TestPanel(QtWidgets.QWidget):
         self.status_label = QtWidgets.QLabel("")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+        self.latest_error_label=QtWidgets.QLabel()
+        self.latest_error_label.setWordWrap(True)
+        self.latest_error_label.setStyleSheet("color: #dc5149;")
+        layout.addWidget(self.latest_error_label)
         notice = QtWidgets.QLabel("Leave every tested sensor unloaded and untouched for the whole run. Each sensor "
                                   "finishes all timing conditions and repeats before the next one starts.")
         notice.setWordWrap(True)
@@ -566,8 +571,8 @@ class V2TestPanel(QtWidgets.QWidget):
         w = self.window
         if not w.connected_arrays.ready(setup.routes):
             return False
-        session = vt.V2Session(w.driver.id, float(w.settings.vref), setup, board_instance=w.port_in_use or "",
-                               array_labels=w.settings.array_labels)
+        session = vt.V2Session(w.driver.id, float(w.settings.vref), setup, board_instance=w.force_panel.instance() if w.force_panel else w.port_in_use or "",
+                               array_labels=w.settings.array_labels, origin="simulated" if w.sim_check.isChecked() else "hardware")
         for snap in self.loaded.values():
             session.set_loaded(snap)
         restore = int(w.settings.spi_clock_hz)
@@ -614,19 +619,23 @@ class V2TestPanel(QtWidgets.QWidget):
         self.refresh_state()
 
     def _save_latest(self):
-        if self.session is None:
-            return
+        if self.session is None:return False
         try:
-            from . import sensor_groups
-            layout = sensor_groups.resolve(self.window.driver.force_board_profile)
-            v2_io.save_latest(self.session, layout.layout_hash, simulated=self.window.sim_check.isChecked())
-        except (OSError, ValueError, v2_io.V2IoError) as exc:
-            self._show_message("Could not save latest V2 parameters: %s" % exc)
+            v2_io.save_latest(self.session,self.session.layout_hash,simulated=self.session.origin=='simulated')
+            self.latest_error=self.session.latest_error=''
+            self.latest_error_label.setText(self.session.latest_notice)
+            return True
+        except (OSError,ValueError,v2_io.V2IoError) as exc:
+            self.latest_error=self.session.latest_error='Latest V2 parameters could not be saved: '+str(exc)
+            self.latest_error_label.setText(self.latest_error)
+            return False
 
     def _on_transient(self, t: vt.V2Transient) -> None:
         self._refresh_views(select_last=True)
 
     def _on_fit(self, route, fit) -> None:
+        self.latest_error=self.session.latest_error
+        self.latest_error_label.setText(self.latest_error or self.session.latest_notice)
         self._refresh_snapshots()
         self._refresh_views()
 
@@ -761,7 +770,9 @@ class V2TestPanel(QtWidgets.QWidget):
                 entries.append((tuple(other), extra, None, o_r_m, o_source))
         if self.session is None:
             w = self.window
-            self.session = vt.V2Session(w.driver.id, float(w.settings.vref), self.setup())
+            self.session = vt.V2Session(w.driver.id, float(w.settings.vref), self.setup(),
+                array_labels=w.settings.array_labels,board_instance=w.force_panel.instance() if w.force_panel else "",
+                origin="simulated" if w.sim_check.isChecked() else "hardware")
         selected = None
         for target, item, mapped_from, target_r_m, target_source in entries:
             params = ElectricalParams(item.electrical.c_pz_f, item.electrical.c_d_f, target_r_m, item.electrical.r_l_ohm,
@@ -771,6 +782,11 @@ class V2TestPanel(QtWidgets.QWidget):
                                                           (" mapped from %s" % mapped_from) if mapped_from else ""),
                                            record.sha256[:16], [item.status], item.t_m_range_s, item.t_l_range_s,
                                            list(item.spi_hz_range or []))
+            snap.metadata.update(item.metadata)
+            source_doc=json.loads(record.snapshot_json)
+            snap.metadata.update(array_labels=saved_labels, origin=source_doc["origin"],
+                board_instance=record.board_instance,layout_hash=source_doc["layout_hash"],mapping=source_doc["mapping"],voltage_span_v=record.voltage_span_v,
+                **vt.arrays.route_identity(saved_labels,(item.adc,item.input)))
             snap.mapped_from = mapped_from or ""
             self.loaded["%d:%d" % tuple(target)] = snap
             self.session.add_snapshot(snap, kind="loaded", note="parameters loaded from %s for A%d:%d%s" % (
@@ -781,6 +797,7 @@ class V2TestPanel(QtWidgets.QWidget):
             selected = selected or snap
         self._update_loaded_label(Path(path).name, record.sha256[:12])
         self._refresh_snapshots(select=selected.id)
+        self._save_latest()
         self.refresh_state()
         return True
 

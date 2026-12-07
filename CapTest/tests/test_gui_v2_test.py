@@ -53,6 +53,25 @@ def configure_small(panel):
     panel.rest_spin.setValue(0.2)
 
 
+def test_latest_save_failure_is_visible_and_both_force_tabs_retry(win,tmp_path,monkeypatch):
+    from captest import v2_io
+    panel=win.v2_panel
+    panel.session=vt.V2Session('TestBoard_7953',2.5,vt.V2TestSetup(),folder=tmp_path/'v2',
+        array_labels=win.settings.array_labels)
+    original=v2_io.save_latest
+    def fail(*args,**kwargs):raise OSError('test disk failure')
+    for force_tab in (win.force_panel,win.force_display):
+        monkeypatch.setattr(v2_io,'save_latest',fail)
+        assert not panel._save_latest()
+        win.force_panel.refresh_state();win.force_display.refresh_state()
+        assert 'test disk failure' in panel.latest_error_label.text()
+        assert 'test disk failure' in win.force_panel.file_error_label.text()
+        assert 'test disk failure' in win.force_display.file_error_label.text()
+        monkeypatch.setattr(v2_io,'save_latest',original)
+        assert force_tab.use_latest_measurements()
+        assert not panel.latest_error
+
+
 def test_tab_exists_only_for_testboard_7953(win):
     panel = win.v2_panel
     assert panel is not None and win.tabs.tabText(win.tabs.indexOf(panel)) == "v2_test"

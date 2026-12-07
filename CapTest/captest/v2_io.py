@@ -37,6 +37,7 @@ from pzt_force_engine.boards.testboard_7953.v2.timing import SWITCH_EDGE_CONVENT
 from . import array_labels as arrays
 from . import v2_protocol
 from . import v2_test as vt
+from . import v2_metadata
 
 SESSION_FORMAT = "captest-7953-v2-session-2"
 RECORD_FORMAT = "captest-7953-v2-record-2"
@@ -118,7 +119,8 @@ def record_document(t: "vt.V2Transient") -> dict:
             "timestamp_to_cs_offset_s": vt.TIMESTAMP_TO_CS_OFFSET_S,
             "timestamp_note": "cycle counter read a constant few tens of ns after the CS fall; cancels in periods"}
     doc = {
-        "format": RECORD_FORMAT, "schema_version": SCHEMA_VERSION, "board_backend_version": "v2",
+        "format": RECORD_FORMAT, "schema_version": SCHEMA_VERSION, "analysis_revision": vt.ANALYSIS_REVISION,
+        "acquired_at_range": v2_metadata.acquisition_range(t), "board_backend_version": "v2",
         "voltage_model_revision": MODEL_REVISION,
         "array_labels": arrays.labels(t.array_labels), **arrays.route_identity(t.array_labels, t.route),
         "route": list(t.route), "condition": asdict(cond),
@@ -173,6 +175,8 @@ def load_record(path, setup: "vt.V2TestSetup") -> "vt.V2Transient":
     doc = json.loads(path.read_text(encoding="utf-8"))
     arrays.check_format(doc, RECORD_FORMAT, path.name, error=V2IoError)
     arrays.labels(doc.get("array_labels"))
+    if doc.get("analysis_revision") != vt.ANALYSIS_REVISION:
+        raise V2IoError("Obsolete: earlier V2 baseline analysis. Repeat the measurement.")
     if doc.get("voltage_model_revision") != MODEL_REVISION or (doc.get("sclk") or {}).get("timing_revision") != TIMING_REVISION:
         raise V2IoError("Obsolete: %s uses an earlier model/timing revision. Repeat the measurement." % path.name)
     if doc.get("schema_version") != SCHEMA_VERSION:
@@ -183,7 +187,7 @@ def load_record(path, setup: "vt.V2TestSetup") -> "vt.V2Transient":
     t = vt.make_transient(record, chunks, doc["info_line"], cond, tuple(doc["route"]), doc["purpose"],
                           doc["repeat"], doc["attempt"], datetime.fromisoformat(doc["started"]), doc["vref_v"],
                           doc["r_m_ohm"], doc["r_m_source"], setup, doc.get("rest_s", 0.0), doc.get("history"),
-                          switch_timing=doc.get("switch_timing"), firmware=doc.get("firmware"),
+                          switch_timing=doc.get("switch_timing"), firmware=doc.get("firmware"), acquired_at_range=doc["acquired_at_range"],
                           )
     t.array_labels = arrays.labels(doc["array_labels"])
     arrays.check_entry(doc, t.array_labels, arrays.connector_for_adc(t.route[0]))
@@ -197,7 +201,8 @@ def load_record(path, setup: "vt.V2TestSetup") -> "vt.V2Transient":
 
 def session_document(session: "vt.V2Session") -> dict:
     return _clean({
-        "format": SESSION_FORMAT, "schema_version": SCHEMA_VERSION, "board_backend_version": "v2",
+        "format": SESSION_FORMAT, "schema_version": SCHEMA_VERSION, "analysis_revision": vt.ANALYSIS_REVISION,
+        "session_id": session.session_id, "origin": session.origin, "layout_hash": session.layout_hash, "mapping": session.mapping, "board_backend_version": "v2",
         "voltage_model_revision": MODEL_REVISION, "timing_revision": TIMING_REVISION,
         "switch_delay_revision": SWITCH_DELAY_REVISION,
         "created": session.created.isoformat(timespec="seconds"),
@@ -231,63 +236,103 @@ def save_session(session: "vt.V2Session") -> str:
 LATEST_FORMAT = "captest-7953-v2-latest-1"
 
 
+LATEST_HISTORY_LIMIT = 20
+
+
 def latest_path(board_instance="", simulated=False):
-    suffix = "_simulated" if simulated else ""
-    return vt.output_root("TestBoard_7953") / ("parameters_%s%s_latest.json" %
-                                                (vt.safe_name(board_instance) or "board", suffix))
+    suffix = '_sim' if simulated else ''
+    return vt.output_root('TestBoard_7953') / ('v2_params_%s_latest%s.json' % (vt.safe_name(board_instance) or 'board',suffix))
 
 
-def save_latest(session, layout_hash, *, simulated=False):
-    """Persist connector/label branches; the active branch never replaces another array's fits."""
-    path = latest_path(session.board_instance, simulated)
+def route_document(snap):
+    metadata = {k:v for k,v in snap.metadata.items() if k not in ("origin","board_instance","layout_hash","mapping","voltage_span_v")}
+    metadata.setdefault('snapshot_id',snap.id)
+    return v2params.build_route_entry(*snap.route,snap.params,r_m_source=snap.r_m_source,
+        c_pz_origin=snap.c_pz_origin,c_d_origin=snap.c_d_origin,status='+'.join(snap.status) or 'UNKNOWN',
+        t_m_range_s=snap.t_m_range_s,t_l_range_s=snap.t_l_range_s,
+        spi_hz_range=(min(snap.spi_hz_values),max(snap.spi_hz_values)) if snap.spi_hz_values else None,
+        uncertainty={k:v for k,v in snap.uncertainty.items() if v is not None and math.isfinite(v)},extra=metadata)
+
+
+def _latest_context(board_instance,layout_hash,simulated,span=2.5,mapping=None):
+    return dict(board_type='TestBoard_7953',board_instance=board_instance,origin='simulated' if simulated else 'hardware',
+                voltage_span_v=span,layout_hash=layout_hash,model_revision_family=MODEL_REVISION,
+                mapping=mapping or v2_metadata.context()[1])
+
+
+def save_latest(session,layout_hash,*,simulated=False):
+    path=latest_path(session.board_instance,simulated)
+    context=_latest_context(session.board_instance,layout_hash,simulated,session.vref,session.mapping)
+    now=v2_metadata.utc();doc=None
     if path.exists():
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        arrays.check_format(doc, LATEST_FORMAT, path.name, error=V2IoError)
-    else:
-        doc = {"format": LATEST_FORMAT, "branches": {}}
-    doc["array_labels"] = arrays.labels(session.array_labels)
-    for connector, label in session.array_labels.items():
-        if label is None:
-            continue
-        key = arrays.branch_key(connector, label)
-        context = {"board_instance": session.board_instance, "layout_hash": layout_hash,
-                   "voltage_model_revision": MODEL_REVISION}
-        previous = doc["branches"].get(key, {})
-        branch = dict(previous) if previous.get("context") == context else {
-            "context": context, "routes": {}, "history": [previous] if previous else []}
-        branch.update(arrays.entry_identity(session.array_labels, connector))
-        for revision in session.analyses:
-            if "route" not in revision or arrays.connector_for_adc(revision["route"][0]) != int(connector):
-                continue
-            route_key = "%d:%d" % tuple(revision["route"])
-            snap = session.snapshots.get(revision.get("snapshot_id"))
-            entry = {**arrays.entry_identity(session.array_labels, connector),
-                     "status": (revision.get("fit") or {}).get("status", "failed"),
-                     "snapshot": snap.as_dict() if snap else None, "analysis": revision}
-            old = branch["routes"].get(route_key)
-            if old == entry:
-                continue
-            if old:
-                branch.setdefault("history", []).append(old)
-            branch["routes"][route_key] = entry
-        doc["branches"][key] = branch
-    atomic_write_text(path, json.dumps(_clean(doc), indent=1))
+        doc=json.loads(path.read_text(encoding='utf-8'))
+        arrays.check_format(doc,LATEST_FORMAT,path.name,error=V2IoError)
+        if any(doc.get(k)!=v for k,v in context.items()):
+            archived=path.with_name(path.stem+'_'+datetime.now().strftime('%Y%m%dT%H%M%S%f')+'_archived.json')
+            path.rename(archived)
+            session.latest_notice='Archived incompatible latest parameters: '+str(archived)
+            doc=None
+    if doc is None:
+        doc=dict(format=LATEST_FORMAT,**context,created=now,updated=now,branches={})
+    doc.update(updated=now,array_labels=arrays.labels(session.array_labels),history_limit=LATEST_HISTORY_LIMIT)
+    latest={tuple(r['route']):r for r in session.analyses if 'route' in r}
+    for connector,label in session.array_labels.items():
+        if label is None:continue
+        key='%s/%s'%(connector,label)
+        branch=doc['branches'].setdefault(key,dict(**arrays.entry_identity(session.array_labels,connector),created=now,last_active=now,routes={}))
+        changed=False
+        for route,revision in latest.items():
+            if arrays.connector_for_adc(route[0])!=int(connector):continue
+            name='%d:%d'%route;snap=session.snapshots.get(revision.get('snapshot_id'))
+            acquired=(snap.metadata.get('acquired_at_range') if snap else None)
+            if acquired is None:
+                periods=[v2_metadata.acquisition_range(t) for t in session.route_transients(route)]
+                acquired=[min(p[0] for p in periods),max(p[1] for p in periods)] if periods else None
+            ident=dict(analysis_id=revision.get('id','unidentified'),session=session.session_id,acquired_at_range=acquired)
+            status=(revision.get('fit') or {}).get('status',snap.status if snap else ['FAILED'])
+            status=[status] if isinstance(status,str) else list(status)
+            try:
+                if snap is None or snap.status!=['ACCEPTED'] or snap.mapped_from:
+                    raise ValueError('fit is not ACCEPTED' if not snap or not snap.mapped_from else 'mapped parameters require a new fit')
+                arrays.check_entry(snap.metadata,session.array_labels,int(connector))
+                for field in ("origin","board_instance","layout_hash","voltage_span_v"):
+                    if snap.metadata.get(field) != context[field]:
+                        raise ValueError("snapshot %s differs from current context" % field)
+                record=route_document(snap)
+                one=v2params.build_v2_params_record({name:record},board_instance=session.board_instance,
+                    voltage_span_v=session.vref,array_labels=session.array_labels,origin=context['origin'],
+                    layout_hash=layout_hash,mapping=session.mapping)
+                v2params.parse_v2_params(one)
+                from pzt_force_engine.boards.testboard_7953.v2.force import validate_span
+                validate_span(snap.params,session.vref)
+                entry=dict(availability='usable',record=one['routes'][name],status='ACCEPTED',
+                           fitted_at=snap.metadata['fitted_at'],**ident)
+            except (ValueError,KeyError) as exc:
+                entry=dict(availability='failed',reason=str(exc),status_flags=status,
+                    failed_at=revision.get('created',v2_metadata.utc(session.created)),**ident)
+            holder=branch['routes'].setdefault(name,dict(current=None,history=[]))
+            if holder['current']==entry:continue
+            if holder['current'] is not None:
+                holder['history']=(holder['history']+[holder['current']])[-LATEST_HISTORY_LIMIT:]
+            holder['current']=entry;changed=True
+        if changed:branch['last_active']=now
+    atomic_write_text(path,json.dumps(_clean(doc),indent=1))
+    session.latest_error=''
     return path
 
 
-def load_latest(array_labels, board_instance, layout_hash, *, simulated=False):
-    path = latest_path(board_instance, simulated)
-    if not path.exists():
-        return {}
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    arrays.check_format(doc, LATEST_FORMAT, path.name, error=V2IoError)
-    result = {}
-    context = {"board_instance": board_instance, "layout_hash": layout_hash,
-               "voltage_model_revision": MODEL_REVISION}
-    for connector, label in arrays.labels(array_labels).items():
-        branch = doc["branches"].get(arrays.branch_key(connector, label), {})
-        if branch.get("context") == context:
-            result.update(branch.get("routes", {}))
+def load_latest(array_labels,board_instance,layout_hash,*,simulated=False,voltage_span_v=2.5,mapping=None):
+    path=latest_path(board_instance,simulated)
+    if not path.exists():return {}
+    doc=json.loads(path.read_text(encoding='utf-8'))
+    arrays.check_format(doc,LATEST_FORMAT,path.name,error=V2IoError)
+    context=_latest_context(board_instance,layout_hash,simulated,voltage_span_v,mapping)
+    if any(doc.get(k)!=v for k,v in context.items()):return {}
+    result={}
+    for connector,label in arrays.labels(array_labels).items():
+        branch=doc['branches'].get('%s/%s'%(connector,label),{})
+        for name,holder in branch.get('routes',{}).items():
+            result[name]=holder['current']
     return result
 
 
@@ -305,12 +350,16 @@ def load_session(path) -> "vt.V2Session":
         raise V2IoError("session is not a v2 backend session")
     if doc.get("voltage_model_revision") != MODEL_REVISION or doc.get("timing_revision") != TIMING_REVISION:
         raise V2IoError("Obsolete: %s uses an earlier model/timing revision. Repeat the measurement." % path.name)
+    if doc.get("analysis_revision") != vt.ANALYSIS_REVISION:
+        raise V2IoError("Obsolete: earlier V2 baseline analysis. Repeat the measurement.")
     setup = vt.V2TestSetup.from_dict(doc["setup"])
     board = doc.get("board", {})
     session = vt.V2Session(board.get("board_id", "TestBoard_7953"), float(doc["adc"]["vref_v"]), setup,
                            created=datetime.fromisoformat(doc["created"]), folder=path.parent,
                            board_instance=board.get("board_instance", ""), firmware=board.get("firmware", {}),
-                           capability=board.get("capability", {}), array_labels=doc["array_labels"])
+                           capability=board.get("capability", {}), array_labels=doc["array_labels"],
+                           origin=doc["origin"],layout_hash=doc["layout_hash"],mapping=doc["mapping"])
+    session.session_id=doc["session_id"]
     session.routes_info = doc.get("routes", {})
     for entry in doc.get("records", []):
         file = path.parent / entry["file"]
@@ -342,23 +391,24 @@ def load_session(path) -> "vt.V2Session":
 
 # ------------------------------------------------------------------------- parameters
 
-def save_parameters(path, snapshots: List["vt.ParamSnapshot"], *, board_instance: str = "", vref: float = 2.5,
-                    notes: str = "", array_labels=None) -> v2params.V2SensorParams:
-    """Write the selected snapshots as a v2 parameter file (validated, atomic)."""
-    routes = {}
+def save_parameters(path,snapshots,*,board_instance='',vref=2.5,notes='',array_labels=None,
+                    origin=None,layout_hash=None,mapping=None):
+    if not snapshots:raise V2IoError('No parameter snapshots selected')
+    metadata=snapshots[0].metadata
+    array_labels=arrays.labels(array_labels or metadata.get('array_labels') or {'1':None,'2':None})
+    default_layout,default_mapping=v2_metadata.context()
+    layout_hash=layout_hash or metadata.get('layout_hash') or default_layout
+    mapping=mapping or metadata.get('mapping') or default_mapping
+    routes={}
     for snap in snapshots:
-        name = "%d:%d" % snap.route
-        routes[name] = v2params.build_route_entry(
-            snap.route[0], snap.route[1], snap.params, r_m_source=snap.r_m_source, c_pz_origin=snap.c_pz_origin,
-            c_d_origin=snap.c_d_origin, status="+".join(snap.status) or "UNKNOWN",
-            t_m_range_s=snap.t_m_range_s, t_l_range_s=snap.t_l_range_s,
-            spi_hz_range=(min(snap.spi_hz_values), max(snap.spi_hz_values)) if snap.spi_hz_values else None,
-            uncertainty={k: v for k, v in snap.uncertainty.items() if v is not None and math.isfinite(v)},
-            extra={"snapshot_id": snap.id, "source": snap.source, "timing_revision": TIMING_REVISION})
-    record = v2params.build_v2_params_record(routes, board_instance=board_instance, voltage_span_v=vref,
-                                             revision=fingerprint(json.dumps(sorted(routes))),
-                                             array_labels=array_labels, created=datetime.now().isoformat(timespec="seconds"), notes=notes)
-    return v2params.save_v2_params(path, record)
+        if snap.metadata.get('array_label') is not None:
+            arrays.check_entry(snap.metadata,array_labels,arrays.connector_for_adc(snap.route[0]))
+        routes['%d:%d'%snap.route]=route_document(snap)
+    record=v2params.build_v2_params_record(routes,board_instance=board_instance or metadata.get('board_instance',''),
+        voltage_span_v=vref,revision=fingerprint(json.dumps(sorted(routes))),array_labels=array_labels,
+        created=v2_metadata.utc(),notes=notes,origin=origin or metadata.get('origin','hardware'),
+        layout_hash=layout_hash,mapping=mapping)
+    return v2params.save_v2_params(path,record)
 
 
 def load_parameters(path) -> v2params.V2SensorParams:

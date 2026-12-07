@@ -923,6 +923,12 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         if (self.is_busy() or self.window.is_force_busy()
                 or (self.window.worker is not None and self.window.worker.isRunning())):
             return False
+        v2=getattr(self.window,'v2_panel',None)
+        if v2 is not None and getattr(v2,'latest_error',''):
+            retried=v2._save_latest()
+            if self._latest_inputs is None and not self.automatic_inputs_path().exists():
+                self.refresh_state()
+                return retried
         try:
             inputs = self._latest_inputs
             path = self._latest_path or self.automatic_inputs_path()
@@ -1743,8 +1749,10 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     # ------------------------------------------------------------------ display
     @QtCore.pyqtSlot()
     def refresh_state(self) -> None:
-        self.file_error_label.setText(self._input_load_error)
-        self.file_error_label.setVisible(bool(self._input_load_error))
+        v2=getattr(self.window,"v2_panel",None)
+        error="\n".join(filter(None,(self._input_load_error,getattr(v2,"latest_error",""))))
+        self.file_error_label.setText(error)
+        self.file_error_label.setVisible(bool(error))
         try:
             fc.parse_masses(self.masses_edit.text())
             mass_error = ""
@@ -1786,7 +1794,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.clear_button.setText(("Press established" if phase == fc.PLACE_ARMED else "Finger clear") if finger else "Hand clear")
         self.measure_button.setEnabled(connected and not busy and not running)
         self.latest_button.setEnabled(not busy and not running and
-                                      (self._latest_inputs is not None or self.automatic_inputs_path().exists()))
+                                      (self._latest_inputs is not None or self.automatic_inputs_path().exists() or bool(getattr(v2,"latest_error",""))))
         self.add_button.setEnabled(connected and not running and not busy and bool(self.window.session and self.window.session.results))
         self.start_button.setEnabled(connected and ready and not mass_error and not running and not busy
                                      and (ctl is None or ctl.wizard.phase in (fc.PREPARE, fc.FIT, fc.DONE)

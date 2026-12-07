@@ -54,7 +54,7 @@ Needs Python 3.10+, `PyQt6`, `pyqtgraph`, `numpy`, `pyserial` (project dependenc
 ## Connected arrays (TestBoard_7953)
 
 Enter the printed label for each flex connector in **Settings → Connected arrays**,
-or mark it **Not connected**. Labels are trimmed, 1–32 letters/digits or `.`, `_`, `-`,
+or mark it **Not connected**. Labels are trimmed, 1–32 letters/digits, spaces or `.`, `_`, `-`, `/` (for example `v12d 7/28/26`),
 and must differ. Confirm them on every connection. The box also appears in fit and
 force tabs; editing locks during acquisition, fitting and force runs. Changing labels
 clears both force package selections. Select the package again before starting.

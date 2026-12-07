@@ -99,11 +99,26 @@ class ConnectedArrays(QtCore.QObject):
             return
         from . import sensor_groups, v2_io, v2_test
         layout = sensor_groups.resolve(w.driver.force_board_profile)
-        entries = v2_io.load_latest(w.settings.array_labels, w.port_in_use or "", layout.layout_hash,
+        entries = v2_io.load_latest(w.settings.array_labels, w.force_panel.instance() if w.force_panel else w.port_in_use or "", layout.layout_hash,
                                     simulated=w.sim_check.isChecked())
+        from pzt_force_engine.boards.testboard_7953.v2 import ElectricalParams
+        from pzt_force_engine.boards.testboard_7953.v2.sensor_params import ROUTE_METADATA
+        from . import v2_metadata
         for route, entry in entries.items():
-            if entry.get("snapshot"):
-                w.v2_panel.loaded[route] = v2_test.ParamSnapshot.from_dict(entry["snapshot"])
+            if entry.get('availability') != 'usable':
+                continue
+            row=entry['record']; ref=tuple(map(int,route.split(':')))
+            snap=v2_test.snapshot_from_values(ref,ElectricalParams.from_dict(row),'loaded','loaded',
+                row['r_m_source'],'automatic latest V2 parameters',status=[row['status']],
+                t_m_range=row['t_m_range_s'],t_l_range=row['t_l_range_s'],spi_values=row['spi_hz_range'])
+            snap.id=row['snapshot_id']
+            snap.metadata.update({k:row[k] for k in ROUTE_METADATA})
+            snap.metadata.update(array_labels=row.get('array_labels',dict(w.settings.array_labels)),
+                **arrays.route_identity(w.settings.array_labels,ref),
+                origin='simulated' if w.sim_check.isChecked() else 'hardware',
+                board_instance=w.force_panel.instance() if w.force_panel else w.port_in_use or '',
+                voltage_span_v=w.settings.vref,layout_hash=layout.layout_hash,mapping=v2_metadata.context()[1])
+            w.v2_panel.loaded[route]=snap
         w.v2_panel._update_loaded_label()
 
     def confirm(self):
@@ -119,6 +134,8 @@ class ConnectedArrays(QtCore.QObject):
             row.addWidget(QtWidgets.QLabel("Connector " + c))
             edit = edits[c] = QtWidgets.QLineEdit(self.window.settings.array_labels[c] or "")
             edit.setMaxLength(arrays.MAX_LABEL_LENGTH)
+            edit.setPlaceholderText("e.g. v12d 7/28/26")
+            edit.setToolTip("Printed label: letters, digits, spaces and . _ - /; up to 32 characters.")
             check = checks[c] = QtWidgets.QCheckBox("Not connected")
             check.setChecked(self.window.settings.array_labels[c] is None)
             edit.setEnabled(not check.isChecked())

@@ -58,3 +58,4 @@ def protect_obsolete(path, expected):
         fmt = data.get("format", "")
         if fmt.rpartition("-")[0] == expected.rpartition("-")[0]:
             check_format(data, expected, path.name)
+            reject_obsolete_tree(data, path.name)

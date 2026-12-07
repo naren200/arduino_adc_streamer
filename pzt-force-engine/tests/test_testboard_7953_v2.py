@@ -164,8 +164,12 @@ def test_acquisition_check_is_separate_from_t_m():
 def _record(**route_overrides):
     entry = sp.build_route_entry(2, 5, P, r_m_source="settings bias table 2:5", c_pz_origin="fit",
                                  c_d_origin="entered", status="ACCEPTED", t_m_range_s=(1e-6, 5e-5))
+    entry.update(snapshot_id='snapshot',analysis_id='fit-1',session='session',
+                 acquired_at_range=['2026-12-01T00:00:00Z','2026-12-01T00:00:01Z'],
+                 fitted_at='2026-12-01T00:00:02Z',v_fit_range_v=[.1,1.25],
+                 delta_mux=dict(value_s=128e-9,uncertainty_s=10e-9,method='measured_software_launch+lpspi_ccr'))
     entry.update(route_overrides)
-    return sp.build_v2_params_record({"2:5": entry}, board_instance="bench-A", revision="r1", array_labels={"1": "TEST-1", "2": "TEST-2"})
+    return sp.build_v2_params_record({"2:5": entry}, board_instance="bench-A", revision="r1", array_labels={"1": "TEST-1", "2": "TEST-2"}, layout_hash="test-layout", mapping={"2:5":dict(array=1,pzt="PZT2",position="B")})
 
 
 def test_params_round_trip_atomic(tmp_path):
@@ -317,7 +321,7 @@ def test_recursive_with_voltage_dependent_c_d_steps_from_predictions():
 
 def test_params_k_round_trip_and_revision_1_is_obsolete(tmp_path):
     entry = sp.build_route_entry(2, 5, PK, r_m_source="bias", c_pz_origin="fit", c_d_origin="fit")
-    record = sp.build_v2_params_record({"2:5": entry}, array_labels={"1": "TEST-1", "2": "TEST-2"})
+    record = sp.build_v2_params_record({"2:5": entry}, array_labels={"1": "TEST-1", "2": "TEST-2"}, layout_hash="test-layout", mapping={"2:5":dict(array=1,pzt="PZT2",position="B")})
     assert record["voltage_model_revision"] == v2.MODEL_REVISION
     assert sp.parse_v2_params(record).route(2, 5).electrical == PK
     old = json.loads(json.dumps(_record()))

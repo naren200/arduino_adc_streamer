@@ -16,14 +16,20 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Dict, Optional, Tuple
 
 from .forward import DEFAULT_V_CD_REF_V, MODEL_REVISION, SUPPORTED_MODEL_REVISIONS, ElectricalParams, ModelError
 from .timing import TIMING_REVISION
+from .switch_delay import SWITCH_DELAY_REVISION, METHODS
+from pzt_force_engine.integration.baseline_stats import BASELINE_ESTIMATOR
 from ..identity import check_format, labels, route_identity, check_entry, connector_for_adc
 
 FORMAT = "captest-7953-v2-params-2"
 SCHEMA_VERSION = 2
+ANALYSIS_REVISION = "testboard7953-v2-analysis-3"
+FILE_METADATA = ("origin", "layout_hash", "mapping", "array_labels", "model_revision", "timing_revision", "switch_delay_revision", "analysis_revision")
+ROUTE_METADATA = ("snapshot_id", "analysis_id", "session", "acquired_at_range", "fitted_at", "v_fit_range_v", "delta_mux", "baseline_estimator", "c_d_source")
 BACKEND_VERSION = "v2"
 BOARD_TYPES = ("TestBoard_7953", "PCB_TestBoard_7953")
 ORIGINS = ("fit", "entered", "loaded")
@@ -65,6 +71,7 @@ class V2RouteParams:
     t_l_range_s: Optional[Tuple[float, float]] = None
     spi_hz_range: Optional[Tuple[float, float]] = None
     uncertainty: Dict[str, float] = field(default_factory=dict)
+    metadata: dict = field(default_factory=dict)
 
     @property
     def route(self) -> str:
@@ -98,6 +105,53 @@ class V2SensorParams:
         raise ModelError("the v2 parameter record has no route %s" % wanted)
 
 
+def _utc(value, name):
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if stamp.utcoffset() != timedelta(0):
+            raise ValueError()
+        return stamp
+    except (ValueError, TypeError, AttributeError):
+        raise ModelError('%s must be a UTC timestamp' % name) from None
+
+
+def _metadata(item, name):
+    missing = [k for k in ROUTE_METADATA if k not in item]
+    if missing:
+        raise ModelError('route %s missing required metadata: %s' % (name, ', '.join(missing)))
+    if item['baseline_estimator'] != BASELINE_ESTIMATOR:
+        raise ModelError('Obsolete baseline estimator; repeat the measurement')
+    if item['c_d_source'] != 'route':
+        raise ModelError('only per-route C_d records are implemented')
+    accepted = item.get('status') == 'ACCEPTED'
+    for key in ('snapshot_id', 'analysis_id', 'session'):
+        if not isinstance(item[key], str) or (accepted and not item[key]):
+            raise ModelError('route %s invalid %s' % (name, key))
+    period = item['acquired_at_range']
+    if period is not None:
+        if not isinstance(period, (list, tuple)) or len(period) != 2 or _utc(period[0], 'acquired_at_range') > _utc(period[1], 'acquired_at_range'):
+            raise ModelError('invalid acquired_at_range')
+    elif accepted:
+        raise ModelError('accepted route requires acquired_at_range')
+    if item['fitted_at'] is not None:
+        _utc(item['fitted_at'], 'fitted_at')
+    elif accepted:
+        raise ModelError('accepted route requires fitted_at')
+    bounds = _range(item['v_fit_range_v'], 'fitted voltage range')
+    if accepted and bounds is None:
+        raise ModelError('accepted route requires fitted voltage range')
+    delta = item['delta_mux']
+    if delta is not None:
+        _number(delta.get('value_s'), 'delta_mux', positive=True)
+        if _number(delta.get('uncertainty_s'), 'delta_mux uncertainty') < 0:
+            raise ModelError('delta_mux uncertainty must be nonnegative')
+        if delta.get('method') not in METHODS:
+            raise ModelError('Obsolete switch-delay estimator; repeat the measurement')
+    elif accepted:
+        raise ModelError('accepted route requires delta_mux')
+    return {k: item[k] for k in ROUTE_METADATA}
+
+
 def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
     """Validate a v2 record and return an owned, immutable snapshot."""
     if not isinstance(record, dict):
@@ -125,6 +179,17 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
         raise ModelError("unsupported voltage model revision %r" % data.get("voltage_model_revision"))
     if data.get("timing_revision") != TIMING_REVISION:
         raise ModelError("Obsolete: earlier timing revision. Repeat the measurement.")
+    if data.get('analysis_revision') != ANALYSIS_REVISION:
+        raise ModelError('Obsolete: earlier V2 baseline analysis. Repeat the measurement.')
+    missing = [k for k in FILE_METADATA if k not in data]
+    if missing:
+        raise ModelError('missing required V2 file metadata: ' + ', '.join(missing))
+    if data['origin'] not in ('hardware', 'simulated'):
+        raise ModelError('invalid V2 origin')
+    if not isinstance(data['layout_hash'], str) or not data['layout_hash'] or not isinstance(data['mapping'], dict):
+        raise ModelError('V2 parameters require layout_hash and mapping')
+    if data['model_revision'] != MODEL_REVISION or data['switch_delay_revision'] != SWITCH_DELAY_REVISION:
+        raise ModelError('Obsolete model/switch-delay revision. Repeat the measurement.')
     array_labels = labels(data.get("array_labels"))
     board = data.get("board") or {}
     if board.get("board_type") not in BOARD_TYPES:
@@ -142,6 +207,12 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
                 or inp not in ROUTED_INPUTS[adc] or name != "%d:%d" % (adc, inp):
             raise ModelError("route %r is not a routed TestBoard_7953 sensor input" % name)
         check_entry(item, array_labels, connector_for_adc(adc))
+        metadata = _metadata(item, name)
+        mapped = data['mapping'].get(name)
+        if not isinstance(mapped, dict) or mapped.get('array') != connector_for_adc(adc):
+            raise ModelError('route %s is missing its connector mapping' % name)
+        if item.get('status') == 'ACCEPTED' and (not mapped.get('pzt') or mapped.get('position') not in ('B','L','C','R','T')):
+            raise ModelError('route %s has incomplete PZT/position mapping' % name)
         if "t_e_range_s" in item:
             raise ModelError("Obsolete parameter timing names; repeat the measurement")
         origins = (item.get("c_pz_origin"), item.get("c_d_origin"))
@@ -163,7 +234,7 @@ def parse_v2_params(record, *, source_path=None) -> V2SensorParams:
             adc, inp, electrical, str(item.get("r_m_source") or "unknown"), origins[0], origins[1],
             str(item.get("status") or "UNKNOWN"), _range(item.get("t_m_range_s"), "T_m range"),
             _range(item.get("t_l_range_s"), "T_l range"),
-            _range(item.get("spi_hz_range"), "SPI range"), uncertainty))
+            _range(item.get("spi_hz_range"), "SPI range"), uncertainty, metadata))
     snapshot = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(snapshot.encode()).hexdigest()
     return V2SensorParams(snapshot, digest, str(source_path) if source_path else None,
@@ -183,17 +254,22 @@ def build_route_entry(adc: int, input_: int, electrical: ElectricalParams, *, r_
              "t_l_range_s": list(t_l_range_s) if t_l_range_s else None,
              "spi_hz_range": list(spi_hz_range) if spi_hz_range else None,
              "uncertainty": dict(uncertainty or {})}
+    entry.update(dict(snapshot_id='',analysis_id='',session='',acquired_at_range=None,fitted_at=None,
+                      v_fit_range_v=None,delta_mux=None,baseline_estimator=BASELINE_ESTIMATOR,c_d_source='route'))
     entry.update(extra or {})
     return entry
 
 
 def build_v2_params_record(routes: Dict[str, dict], *, board_instance: str = "", voltage_span_v: float = 2.5,
-                           revision: str = "", created: str = "", notes: str = "", array_labels=None) -> dict:
+                           revision: str = "", created: str = "", notes: str = "", array_labels=None,
+                           origin="hardware", layout_hash="", mapping=None) -> dict:
     array_labels = labels(array_labels or {"1": None, "2": None})
     routes = {name: {**entry, **route_identity(array_labels, (entry["adc"], entry["input"]))}
               for name, entry in routes.items()}
     return {"format": FORMAT, "schema_version": SCHEMA_VERSION, "board_backend_version": BACKEND_VERSION,
-            "array_labels": array_labels,
+            "array_labels": array_labels, "origin": origin, "layout_hash": layout_hash, "mapping": mapping or {},
+            "model_revision": MODEL_REVISION, "switch_delay_revision": SWITCH_DELAY_REVISION,
+            "analysis_revision": ANALYSIS_REVISION,
             "voltage_model_revision": MODEL_REVISION, "timing_revision": TIMING_REVISION,
             "board": {"board_type": "TestBoard_7953", "board_instance": board_instance},
             "adc_bits": 12, "voltage_span_v": float(voltage_span_v), "revision": revision,
@@ -204,6 +280,11 @@ def save_v2_params(path, record: dict) -> V2SensorParams:
     """Validate, then write atomically (temporary file + replace). Returns the parsed snapshot."""
     path = Path(path)
     parsed = parse_v2_params(record, source_path=path)
+    if path.exists():
+        old = json.loads(path.read_text(encoding='utf-8-sig'))
+        check_format(old, FORMAT, path.name, error=ModelError)
+        if old.get('analysis_revision') != ANALYSIS_REVISION:
+            raise ModelError('Obsolete: %s uses an earlier baseline analysis. Repeat the measurement.' % path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:

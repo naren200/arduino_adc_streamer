@@ -2,11 +2,13 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6 import QtWidgets
+from PyQt6 import QtWidgets, QtCore
 
 from captest import gui
 from captest.array_labels_panel import ConnectedArrays
 from captest.settings import Settings
+
+REAL_CONFIRM = ConnectedArrays.confirm
 
 
 @pytest.fixture
@@ -55,3 +57,21 @@ def test_change_clears_selections_persists_and_locked_runs_refuse(window, monkey
     assert window.settings.array_labels == {"1": "PZA-07", "2": None}
     from captest import settings
     assert settings.load_board_settings("TestBoard_7953").array_labels == window.settings.array_labels
+
+
+def test_actual_confirmation_accepts_printed_date_label(window):
+    window.connect_device()
+    def enter_label():
+        dialog=QtWidgets.QApplication.activeModalWidget()
+        edits=dialog.findChildren(QtWidgets.QLineEdit)
+        checks=dialog.findChildren(QtWidgets.QCheckBox)
+        checks[0].setChecked(False);checks[1].setChecked(True)
+        edits[0].setText('v12d 7/28/26')
+        buttons=dialog.findChild(QtWidgets.QDialogButtonBox)
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).click()
+        if dialog.isVisible():dialog.reject()  # validation failures must fail, not hang
+    QtCore.QTimer.singleShot(0,enter_label)
+    assert REAL_CONFIRM(window.connected_arrays)
+    assert window.settings.array_labels == {'1':'v12d 7/28/26','2':None}
+    from captest import settings
+    assert settings.load_board_settings('TestBoard_7953').array_labels==window.settings.array_labels

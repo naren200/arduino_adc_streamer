@@ -5,7 +5,7 @@ import re
 
 BOARD_TYPES = ("TestBoard_7953", "PCB_TestBoard_7953")
 MAX_LABEL_LENGTH = 32
-LABEL_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,%d}\Z" % MAX_LABEL_LENGTH)
+LABEL_PATTERN = re.compile(r"[A-Za-z0-9 ._/-]{1,%d}\Z" % MAX_LABEL_LENGTH)
 CURRENT_FORMATS = (
     "captest-raw-3", "captest-results-2", "captest-baseline-2", "captest-sensor-params-2",
     "captest-force-inputs-2", "captest-offstate-2", "captest-offstate-comparison-3",
@@ -29,7 +29,7 @@ def labels(value):
         elif isinstance(label, str) and LABEL_PATTERN.fullmatch(label.strip()):
             result[connector] = label.strip()
         else:
-            raise ValueError("Array label: enter 1–32 letters, digits, '.', '_' or '-', or select not connected")
+            raise ValueError("Array label: enter 1–32 letters, digits, spaces or . _ - /, or select not connected")
     connected = [v for v in result.values() if v is not None]
     if len(set(connected)) != len(connected):
         raise ValueError("The two connectors cannot carry the same array label")
@@ -91,5 +91,9 @@ def reject_obsolete_tree(value, source="file", *, error=ValueError):
         for expected in CURRENT_FORMATS:
             if isinstance(fmt, str) and fmt.rpartition("-")[0] == expected.rpartition("-")[0]:
                 check_format(value, expected, source, error=error)
+        if fmt in ('captest-7953-v2-params-2','captest-7953-v2-session-2','captest-7953-v2-record-2'):
+            from .v2.sensor_params import ANALYSIS_REVISION
+            if value.get('analysis_revision') != ANALYSIS_REVISION:
+                raise error('Obsolete: %s uses an earlier V2 baseline analysis. Repeat the measurement.' % source)
         for item in value.values():
             reject_obsolete_tree(item, source, error=error)

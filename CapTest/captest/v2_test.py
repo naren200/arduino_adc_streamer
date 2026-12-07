@@ -30,8 +30,10 @@ import json
 import math
 import os
 import re
+import uuid
+import copy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -40,7 +42,9 @@ from pzt_force_engine.boards.testboard_7953.v2 import switch_delay as v2switch
 from pzt_force_engine.boards.testboard_7953.v2 import timing as v2timing
 from pzt_force_engine.boards.testboard_7953.v2.forward import DEFAULT_R_L_OHM, ElectricalParams
 
-from . import protocol, v2_protocol
+from . import protocol, v2_protocol, v2_metadata, array_labels as arrays
+from pzt_force_engine.integration.baseline_stats import clipped_mean, BASELINE_ESTIMATOR, CLIP_K, MAD_FLOOR_LSB, MAX_DROPPED_FRACTION
+from pzt_force_engine.boards.testboard_7953.v2.sensor_params import ANALYSIS_REVISION
 from . import settings as settings_module
 
 VMID_CHANNEL = protocol.VMID_CHANNEL
@@ -236,6 +240,7 @@ class V2TestSetup:
 
     def to_dict(self) -> dict:
         data = asdict(self)
+        data["baseline_estimator"] = dict(revision=BASELINE_ESTIMATOR, clip_k=CLIP_K, mad_floor_lsb=MAD_FLOOR_LSB, maximum_dropped_fraction=MAX_DROPPED_FRACTION)
         data["conditions"] = [asdict(c) for c in self.conditions]
         data["routes"] = [list(r) for r in self.routes]
         return data
@@ -347,6 +352,9 @@ class Baseline:
     drift_v: float
     stable: bool
     detail: str = ""
+    dropped_count: int = 0
+    total_count: int = 0
+    estimator: str = BASELINE_ESTIMATOR
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -366,6 +374,9 @@ class Settling:
     drift_limit_v: float = float("nan")
     tail_start: int = 0            # index into the sensor samples of the baseline (tail) window
     reason: str = ""
+    dropped_1: int = 0
+    dropped_2: int = 0
+    estimator: str = BASELINE_ESTIMATOR
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -655,18 +666,20 @@ def _gap_breaks(t_cs_l: np.ndarray, t_cs_m: np.ndarray, record) -> np.ndarray:
 def _baseline(v: np.ndarray, t: np.ndarray, lsb: float, crit: SettlingCriteria, rng, detail: str) -> Baseline:
     if len(v) == 0:
         return Baseline(0, float("nan"), float("nan"), float("nan"), float("nan"), False, detail + ": no samples")
-    med = float(np.median(v))
+    estimate = clipped_mean(v, lsb=lsb)
+    statistic = lambda x: clipped_mean(x, lsb=lsb).value
+    med = estimate.value
     sd = float(np.std(v, ddof=1)) if len(v) > 1 else 0.0
-    se = _block_bootstrap(v, np.median, crit.block_samples, crit.n_boot, rng) if len(v) > 2 else float("nan")
+    se = _block_bootstrap(v, statistic, crit.block_samples, crit.n_boot, rng) if len(v) > 2 else float("nan")
     drift = _drift(t, v, float(np.ptp(t))) if len(v) > 2 else 0.0
     half = len(v) // 2
-    stable = True
+    stable = not estimate.spiky
     if half >= 4:
-        d = float(np.median(v[half:]) - np.median(v[:half]))
-        se_d = math.hypot(*(_block_bootstrap(part, np.median, crit.block_samples, crit.n_boot, rng)
+        d = statistic(v[half:]) - statistic(v[:half])
+        se_d = math.hypot(*(_block_bootstrap(part, statistic, crit.block_samples, crit.n_boot, rng)
                             for part in (v[:half], v[half:])))
-        stable = abs(d) <= max(crit.lsb_floor * lsb, crit.se_factor * (se_d if math.isfinite(se_d) else 0.0))
-    return Baseline(int(len(v)), med, sd, se, drift, bool(stable), detail)
+        stable &= abs(d) <= max(crit.lsb_floor * lsb, crit.se_factor * (se_d if math.isfinite(se_d) else 0.0))
+    return Baseline(estimate.count, med, sd, se, drift, bool(stable), detail + ("; spikes" if estimate.spiky else ""), estimate.dropped_count, estimate.total_count)
 
 
 def _settling(sv, st, ok, lsb, crit: SettlingCriteria, rng):
@@ -677,9 +690,11 @@ def _settling(sv, st, ok, lsb, crit: SettlingCriteria, rng):
                 Baseline(0, float("nan"), float("nan"), float("nan"), float("nan"), False, "too few sensor samples"))
     tail = valid[-2 * w:]
     w1, w2 = sv[tail[:w]], sv[tail[w:]]
-    m1, m2 = float(np.median(w1)), float(np.median(w2))
-    se1 = _block_bootstrap(w1, np.median, crit.block_samples, crit.n_boot, rng)
-    se2 = _block_bootstrap(w2, np.median, crit.block_samples, crit.n_boot, rng)
+    e1, e2 = clipped_mean(w1, lsb=lsb), clipped_mean(w2, lsb=lsb)
+    statistic = lambda x: clipped_mean(x, lsb=lsb).value
+    m1, m2 = e1.value, e2.value
+    se1 = _block_bootstrap(w1, statistic, crit.block_samples, crit.n_boot, rng)
+    se2 = _block_bootstrap(w2, statistic, crit.block_samples, crit.n_boot, rng)
     se_d = math.hypot(se1, se2)
     diff_limit = max(crit.lsb_floor * lsb, crit.se_factor * se_d)
     t_tail, v_tail = st[tail], sv[tail]
@@ -698,14 +713,15 @@ def _settling(sv, st, ok, lsb, crit: SettlingCriteria, rng):
         drifts[b] = np.polyfit(t_tail, np.polyval(coeff, t_tail) + sample, 1)[0] * window_span
     drift_se = float(np.std(drifts, ddof=1))
     drift_limit = max(crit.drift_lsb_floor * lsb, crit.se_factor * drift_se)
-    settled = abs(m2 - m1) < diff_limit and abs(drift) < drift_limit
-    reason = "" if settled else ("median_step" if abs(m2 - m1) >= diff_limit else "drift")
+    spiky = e1.spiky or e2.spiky
+    settled = not spiky and abs(m2 - m1) < diff_limit and abs(drift) < drift_limit
+    reason = "" if settled else ("spikes" if spiky else "baseline_step" if abs(m2 - m1) >= diff_limit else "drift")
     v_all = sv[tail]
-    vinf = Baseline(int(len(v_all)), float(np.median(v_all)), float(np.std(v_all, ddof=1)),
-                    _block_bootstrap(v_all, np.median, crit.block_samples, crit.n_boot, rng),
-                    drift, bool(settled), "settled sensor tail (2 x %d samples)" % w)
+    vinf = Baseline(int(len(v_all)), statistic(v_all), float(np.std(v_all, ddof=1)),
+                    _block_bootstrap(v_all, statistic, crit.block_samples, crit.n_boot, rng),
+                    drift, bool(settled), "settled sensor tail (2 x %d samples)" % w, e1.dropped_count+e2.dropped_count, len(v_all))
     return (Settling("SETTLED" if settled else "NOT_SETTLED", w, m1, m2, m2 - m1, se_d, diff_limit, drift, drift_se,
-                     drift_limit, int(tail[0]), reason), vinf)
+                     drift_limit, int(tail[0]), reason, e1.dropped_count, e2.dropped_count), vinf)
 
 
 def _fit_window(sv, sensor_ok, link_ok, link_reason, settling: Settling, vinf: Baseline, setup: V2TestSetup):
@@ -795,6 +811,7 @@ class V2Transient:
     firmware: Dict[str, object] = field(default_factory=dict)
     # Printed physical array labels frozen for this acquisition.
     array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
+    acquired_at_range: list = field(default_factory=list)
 
     @property
     def info(self) -> Optional[dict]:
@@ -833,13 +850,14 @@ class V2Transient:
 
 def make_transient(record, chunks, info, cond, route, purpose, repeat, attempt, started, vref, r_m, r_m_src,
                    setup: V2TestSetup, rest_s=0.0, history=None, *, switch_timing: Optional[dict] = None,
-                   firmware: Optional[dict] = None) -> V2Transient:
+                   firmware: Optional[dict] = None, acquired_at_range=None) -> V2Transient:
     transient = V2Transient(record, list(chunks), info, cond, tuple(route), purpose, int(repeat), int(attempt),
                             started, float(vref), float(r_m), r_m_src, float(rest_s), dict(history or {}))
     transient.sclk_high_fraction = setup.sclk_high_fraction
     transient.switch_timing = dict(switch_timing) if switch_timing else None
     transient.firmware = dict(firmware or {})
     reanalyse(transient, setup)
+    transient.acquired_at_range = list(acquired_at_range or v2_metadata.acquisition_range(transient))
     return transient
 
 
@@ -1034,16 +1052,17 @@ class Acquirer:
         history = dict(self.history)
         history["rest_requested_s"] = rest_s
         history["rest_waited_s"] = waited
-        started = datetime.now()
+        started = datetime.now(timezone.utc)
         expected = expected_duration_s(cond, self.setup, pattern_frames)
         record, chunks, info = self.client.v2_record(
             adc, channel, self.setup.park_frames, pattern_frames, cond.lag_m_ns, cond.lag_l_ns,
             self.setup.first_clock_delay_ns, expected_s=max(expected * 1.5 + 1.0, 2.0), should_cancel=self.should_stop)
+        acquired_at_range = [v2_metadata.utc(started), v2_metadata.utc()]
         self.history = {"previous_route": "%d:%d" % (adc, channel), "previous_condition": cond.ident,
                         "previous_end_clock_s": float(self.clock.now()), "previous_purpose": purpose}
         transient = make_transient(record, chunks, info, cond, route, purpose, repeat, attempt, started, self.vref,
                                    r_m, r_m_source, self.setup, waited, history, switch_timing=timing,
-                                   firmware=self.firmware)
+                                   firmware=self.firmware, acquired_at_range=acquired_at_range)
         return transient
 
     def acquire(self, route, cond: Condition, pattern_frames: int, *, purpose: str, repeat: int, r_m: float,
@@ -1123,6 +1142,7 @@ class ParamSnapshot:
     created: str = ""
     source_fingerprint: str = ""
     mapped_from: str = ""          # explicit mapping: route of the file entry these values came from
+    metadata: dict = field(default_factory=dict)
 
     @staticmethod
     def make_id(route, params: ElectricalParams, origins, source: str) -> str:
@@ -1146,7 +1166,7 @@ class ParamSnapshot:
                 "v_vmid_ref": list(self.v_vmid_ref) if self.v_vmid_ref else None,
                 "v_inf_refs": {k: list(v) for k, v in self.v_inf_refs.items()},
                 "uncertainty": dict(self.uncertainty), "created": self.created,
-                "source_fingerprint": self.source_fingerprint, "mapped_from": self.mapped_from}
+                "source_fingerprint": self.source_fingerprint, "mapped_from": self.mapped_from, "metadata": copy.deepcopy(self.metadata)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "ParamSnapshot":
@@ -1161,7 +1181,7 @@ class ParamSnapshot:
                    list(d.get("spi_hz_values", [])), tuple(d["v_vmid_ref"]) if d.get("v_vmid_ref") else None,
                    {k: tuple(v) for k, v in (d.get("v_inf_refs") or {}).items()},
                    {k: v for k, v in (d.get("uncertainty") or {}).items() if v is not None},
-                   d.get("created", ""), d.get("source_fingerprint", ""), d.get("mapped_from", ""))
+                   d.get("created", ""), d.get("source_fingerprint", ""), d.get("mapped_from", ""), copy.deepcopy(d.get("metadata", {})))
 
 
 def cond_key_text(cond: Condition) -> str:
@@ -1193,7 +1213,7 @@ def snapshot_from_fit(route, fit, used: Sequence[V2Transient], r_m_source: str, 
                          list(fit.status), (float(t_m.min()), float(t_m.max())) if len(t_m) else None,
                          (float(t_l.min()), float(t_l.max())) if len(t_l) else None,
                          sorted({round(t.condition.actual_spi_hz, 3) for t in used}), vm_ref, v_inf_refs, unc,
-                         datetime.now().isoformat(timespec="seconds"))
+                         v2_metadata.utc(), metadata=v2_metadata.fit_metadata(route, used))
 
 
 def snapshot_from_values(route, params: ElectricalParams, c_pz_origin: str, c_d_origin: str, r_m_source: str,
@@ -1202,7 +1222,7 @@ def snapshot_from_values(route, params: ElectricalParams, c_pz_origin: str, c_d_
     snap_id = ParamSnapshot.make_id(route, params, (c_pz_origin, c_d_origin), source + source_fingerprint)
     return ParamSnapshot(snap_id, tuple(route), params, c_pz_origin, c_d_origin, r_m_source, source,
                          list(status or []), t_m_range, t_l_range, list(spi_values or []),
-                         created=datetime.now().isoformat(timespec="seconds"), source_fingerprint=source_fingerprint)
+                         created=v2_metadata.utc(), source_fingerprint=source_fingerprint, metadata=v2_metadata.fit_metadata(route, []))
 
 
 # ---------------------------------------------------------------------------- comparison
@@ -1288,13 +1308,19 @@ class V2Session:
 
     def __init__(self, board_id: str, vref: float, setup: V2TestSetup, *, created: Optional[datetime] = None,
                  folder=None, board_instance: str = "", firmware: Optional[dict] = None,
-                 capability: Optional[dict] = None, array_labels=None):
+                 capability: Optional[dict] = None, array_labels=None, origin="hardware", layout_hash=None, mapping=None):
         from .array_labels import labels
         self.array_labels = labels(array_labels or {"1": None, "2": None})
+        self.session_id = uuid.uuid4().hex
+        self.origin = origin
+        default_layout, default_mapping = v2_metadata.context(board_id)
+        self.layout_hash, self.mapping = layout_hash or default_layout, mapping or default_mapping
+        self.latest_error = ""
+        self.latest_notice = ""
         self.board_id = board_id
         self.vref = float(vref)
         self.setup = setup
-        self.created = created or datetime.now()
+        self.created = created or datetime.now(timezone.utc)
         self.folder = folder
         self.board_instance = board_instance
         self.firmware = dict(firmware or {})
@@ -1373,13 +1399,14 @@ class V2Session:
         info = self.routes_info.get("%d:%d" % tuple(route), {})
         snap = None
         if result.params is not None:
-            source = "session %s analysis %s" % (self.created.isoformat(timespec="seconds"), revision_id)
+            source = "session %s analysis %s" % (self.session_id, revision_id)
             snap = snapshot_from_fit(route, result, usable, info.get("r_m_source", ""), source)
             snap.source_fingerprint = source_fingerprint
+            self._snapshot_metadata(snap, revision_id)
             self.snapshots[snap.id] = snap
         self.analyses.append({
             "id": revision_id, "kind": kind, "route": list(route),
-            "created": datetime.now().isoformat(timespec="seconds"), "note": note,
+            "created": v2_metadata.utc(), "note": note,
             "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(fit_config).items()},
             "include_comparisons": include_comparisons,
             "timing": {"timing_revision": v2timing.TIMING_REVISION,
@@ -1391,6 +1418,7 @@ class V2Session:
             "excluded": {"%s %s r%d a%d" % (t.purpose, t.condition.ident, t.repeat + 1, t.attempt):
                          t.exclusion_reason(include_comparisons) for t in transients if t not in usable},
             "fit": result.as_dict(), "snapshot_id": snap.id if snap else None})
+        self._publish_latest()
         return result, snap
 
     def analyse_shared_cd(self, adc: int, configs: Dict[Tuple[int, int], object], *, note: str = ""):
@@ -1429,18 +1457,39 @@ class V2Session:
         self.shared_cd[adc] = doc
         self.analyses.append({
             "id": revision_id, "kind": "shared_cd", "adc": adc, "routes": [list(r) for r in result.routes],
-            "created": datetime.now().isoformat(timespec="seconds"), "note": note,
+            "created": v2_metadata.utc(), "note": note,
             "config": {"%d:%d" % r: {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(c).items()}
                        for r, c in configs.items()},
             "records_used": {"%d:%d" % r: [t.fingerprint for t in used[r]] for r in used},
             "shared": doc, "fit": None, "snapshot_id": None})
         return result
 
+    def _snapshot_metadata(self, snap, analysis_id):
+        metadata = snap.metadata
+        if not metadata.get('array_labels') or not any(metadata['array_labels'].values()):
+            metadata.update(array_labels=copy.deepcopy(self.array_labels), **arrays.route_identity(self.array_labels,snap.route))
+        metadata.update(snapshot_id=snap.id,analysis_id=analysis_id,session=self.session_id)
+        metadata.setdefault('fitted_at',v2_metadata.utc())
+        for key,value in dict(origin=self.origin,board_instance=self.board_instance,layout_hash=self.layout_hash,mapping=self.mapping,voltage_span_v=self.vref).items():
+            metadata.setdefault(key,value)
+
+    def _publish_latest(self):
+        if self.folder is None:
+            return
+        from . import v2_io
+        try:
+            v2_io.save_latest(self,self.layout_hash,simulated=self.origin=='simulated')
+            self.latest_error=''
+        except Exception as exc:
+            self.latest_error='Latest V2 parameters could not be saved: '+str(exc)
+
     def add_snapshot(self, snap: ParamSnapshot, *, kind: str, note: str = "") -> None:
+        self._snapshot_metadata(snap, "%s-%d" % (kind,len(self.analyses)+1))
         self.snapshots[snap.id] = snap
         self.analyses.append({"id": "%s-%d" % (kind, len(self.analyses) + 1), "kind": kind,
                               "route": list(snap.route), "created": datetime.now().isoformat(timespec="seconds"),
                               "note": note, "snapshot_id": snap.id, "fit": None})
+        self._publish_latest()
 
 
 def fit_config_for(session: V2Session, route, *, c_pz_mode="fit", c_pz_value_f=None, c_d_mode="fit",
