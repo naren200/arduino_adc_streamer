@@ -311,6 +311,10 @@ class CaptureAssembler:
         self._v: List[np.ndarray] = []
         self._ok: List[np.ndarray] = []
         self._vm: List[np.ndarray] = []
+        self._conn = []
+        self._previous_rel = []
+        self._generation = []
+        self._sweep_end = []
         self._vmid_all: Dict[int, List[np.ndarray]] = {a: [] for a in self._adc_cols}
         self._all_t_rel: List[np.ndarray] = []      # (n_sweeps, n_routes) seconds, for revisit stats
         self._tc_all: List[np.ndarray] = []
@@ -458,10 +462,18 @@ class CaptureAssembler:
         self._v.append(volts[:, cols].T.copy())
         self._ok.append(valid[:, cols].T.copy())
         self._vm.append(vmid_v[:, cols].T.copy())
+        self._conn.append(conn[:, cols].T.copy())
+        self._previous_rel.append(previous[:, cols].T.copy())
+        self._generation.append(np.full((len(cols), n_sw), len(self.problems), dtype=np.int64))
+        self._sweep_end.append(np.max(rel, axis=1)[None, :])
         if self.on_samples is not None and not self.problems:
             self.on_samples({ref: {"t": rel[:, col].copy(), "tc": tc[:, col].copy(),
                 "toff": toff[:, col].copy(), "volts": volts[:, col].copy(),
-                "valid": valid[:, col].copy(), "vmid_volts": vmid_v[:, col].copy()}
+                "valid": valid[:, col].copy(), "vmid_volts": vmid_v[:, col].copy(),
+                "ts_conn_s": conn[:, col].copy(), "ts_rel_s": rel[:, col].copy(),
+                "previous_ts_rel_s": previous[:, col].copy(),
+                "generation": np.full(n_sw, len(self.problems), dtype=np.int64),
+                "sweep_end_s": np.max(rel, axis=1).copy()}
                 for ref,col in zip(self.keep,cols)})
         self._all_t_rel.append(rel)
         self._tc_all.append(tc)
@@ -478,6 +490,7 @@ class CaptureAssembler:
         if n < 2:
             return
         for pieces, axis in ((self._t, 1), (self._tc, 1), (self._toff, 1), (self._v, 1), (self._ok, 1), (self._vm, 1),
+                             (self._conn, 1), (self._previous_rel, 1), (self._generation, 1), (self._sweep_end, 1),
                              (self._all_t_rel, 0), (self._tc_all, 0)):
             tail = pieces[-n:]
             pieces[-n:] = [np.concatenate(tail, axis=axis)]
@@ -486,20 +499,28 @@ class CaptureAssembler:
             pieces[-n:] = [np.concatenate(tail)]
 
     # ------------------------------------------------------------------- snapshots
+    def _samples(self, collapse=False):
+        if not self._t:
+            return {}
+        attributes = {'t': '_t', 'tc': '_tc', 'toff': '_toff', 'volts': '_v', 'valid': '_ok',
+                      'vmid_volts': '_vm', 'ts_conn_s': '_conn', 'previous_ts_rel_s': '_previous_rel',
+                      'generation': '_generation', 'sweep_end_s': '_sweep_end'}
+        joined = {}
+        for name, attr in attributes.items():
+            joined[name] = np.concatenate(getattr(self, attr), axis=1)
+            if collapse:
+                setattr(self, attr, [joined[name]])
+        samples = {ref: {key: value[0 if key == 'sweep_end_s' else i] for key, value in joined.items()}
+                   for i, ref in enumerate(self.keep)}
+        for data in samples.values():
+            data['ts_rel_s'] = data['t']
+        return samples
+
     def live_samples(self) -> Tuple[Dict[Tuple[int, int], dict], int]:
-        """The kept routes' samples so far and the sweep count: the cheap snapshot for live
-        plots (no per-route statistics). Pieces are merged, so repeated calls stay fast."""
+        """Cheap snapshots, with raw CS times and the completed sweep boundary."""
         with self.lock:
-            if not self._t:
-                return {}, 0
-            self._merge_tail()                    # also joins the statistics' pieces
-            t, tc, toff, v, ok, vm = (np.concatenate(p, axis=1) for p in
-                                      (self._t, self._tc, self._toff, self._v, self._ok, self._vm))
-            # keep the joined arrays as the only pieces: the next snapshot joins just the news
-            self._t, self._tc, self._toff, self._v, self._ok, self._vm = [t], [tc], [toff], [v], [ok], [vm]
-            samples = {ref: {"t": t[i], "volts": v[i], "tc": tc[i], "toff": toff[i], "valid": ok[i],
-                             "vmid_volts": vm[i]} for i, ref in enumerate(self.keep)}
-            return samples, self.sweeps
+            self._merge_tail()
+            return self._samples(collapse=True), self.sweeps
 
     # ------------------------------------------------------------------- result
     def result(self, raw_file: str = "", raw_sha256: str = "", *, include_timing=True) -> CaptureResult:
@@ -507,18 +528,8 @@ class CaptureAssembler:
             return self._result(raw_file, raw_sha256, include_timing=include_timing)
 
     def _result(self, raw_file: str = "", raw_sha256: str = "", *, include_timing=True) -> CaptureResult:
-        samples: Dict[Tuple[int, int], dict] = {}
-        t = None
-        if self._t:
-            t = np.concatenate(self._t, axis=1)
-            tc = np.concatenate(self._tc, axis=1)
-            toff = np.concatenate(self._toff, axis=1)
-            v = np.concatenate(self._v, axis=1)
-            ok = np.concatenate(self._ok, axis=1)
-            vm = np.concatenate(self._vm, axis=1)
-            for i, ref in enumerate(self.keep):
-                samples[ref] = {"t": t[i], "volts": v[i], "tc": tc[i], "toff": toff[i],
-                                "valid": ok[i], "vmid_volts": vm[i]}
+        samples = self._samples()
+        t = np.concatenate(self._t, axis=1) if self._t else None
         vd = {}
         for adc, parts in self._vmid_all.items():
             if parts:
@@ -685,7 +696,8 @@ class CaptureSession:
                  record_path=None, span_volts: float = 2.5, meta: Optional[dict] = None,
                  poll_timeout: float = 0.2, max_chunks_per_poll: int = 32,
                  background_read: bool = False, receive_queue_bytes: int = RECEIVE_QUEUE_BYTES,
-                 prefer_filtered: bool = False, on_samples=None, poll_budget_s: Optional[float] = None):
+                 prefer_filtered: bool = False, on_samples=None, poll_budget_s: Optional[float] = None,
+                 include_sweep_boundary: bool = False):
         self.client = client
         self.max_chunks_per_poll = max_chunks_per_poll
         self.poll_budget_s = poll_budget_s
@@ -696,6 +708,7 @@ class CaptureSession:
         self._record_path, self._record_meta = record_path, meta
         self._keep_routes, self._span_volts = tuple(keep_routes), span_volts
         self.prefer_filtered = prefer_filtered
+        self.include_sweep_boundary = include_sweep_boundary
         self.capabilities = {}
         self.poll_timeout = poll_timeout
         self.running = False
@@ -711,7 +724,10 @@ class CaptureSession:
         self.client.resync()                      # nothing stale from an earlier capture
         self.capabilities = self.client.capture_require() or {}
         if self.prefer_filtered and int(self.capabilities.get("route_filter", 0)) == 1:
-            self.config = replace(self.config, record_routes=tuple(r for r in self.config.routes if r in self._keep_routes))
+            emitted = set(self._keep_routes)
+            if self.include_sweep_boundary:
+                emitted.add(self.config.routes[-1])
+            self.config = replace(self.config, record_routes=tuple(r for r in self.config.routes if r in emitted))
             self.assembler = CaptureAssembler(self.config, self._span_volts, keep_routes=self._keep_routes,
                                               on_samples=self.on_samples)
         elif self.config.record_routes and not int(self.capabilities.get("route_filter", 0)):

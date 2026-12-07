@@ -185,7 +185,8 @@ class ForceStartup:
         if any(r not in self.samples for r in self.backend.routes):
             return np.zeros(0)
         n = min(len(self.samples[r]['t']) for r in self.backend.routes)
-        return np.max([np.asarray(self.samples[r]['t'])[:n] for r in self.backend.routes], axis=0) if n else np.zeros(0)
+        return np.max([np.asarray(self.samples[r].get('sweep_end_s', self.samples[r]['t']))[:n]
+                       for r in self.backend.routes], axis=0) if n else np.zeros(0)
 
     def _prefix(self, end):
         return {r: {k: np.asarray(v)[np.asarray(data['t']) <= end] for k, v in data.items()}
