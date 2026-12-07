@@ -268,6 +268,9 @@ class ForceDisplaySession:
         self.drift_fit_age_s=None
 
     def start(self,max_sweeps=0):
+        if self.simulated:
+            from .force_method import configure_simulated_capture
+            configure_simulated_capture(self.capture.client,self.parameters.method)
         if self.parameters.drift and self.parameters.drift.get('completed_wall_time_s'):
             self.drift_fit_age_s=max(0.,time.time()-self.parameters.drift['completed_wall_time_s'])
         if self.parameters.method=='V2':

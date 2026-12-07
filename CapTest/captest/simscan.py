@@ -47,6 +47,7 @@ class ScanSimulator:
         self.faults = ScanFaults()
         self.force: Callable[[float], float] = lambda t: 0.0
         self.weights: Dict[Tuple[int, int], float] = {}
+        self.force_method = "V1"
         self.d33_true = 20e-12
         self.reset()
 
@@ -195,6 +196,9 @@ class ScanSimulator:
         v_d = dev._v_d()
         self.v_s = np.array([dev.config.v_s_overrides.get(k, v_d) for k in keys])
         self.t_last = np.zeros(len(routes))
+        if self.force_method=='V2':
+            self.v2_force_previous=np.full(len(routes),float(self.force(0.)))
+            self.v2_w=np.array([self.weights.get(r,0.) if self.weights else 1./len(routes) for r in routes])
         self.first_sweep = True
         # frame slot of each route inside its ADC block (frames 2r+1 connect, 2r+2 release)
         slot = np.zeros(len(routes), dtype=np.int64)
@@ -238,19 +242,24 @@ class ScanSimulator:
             self.first_sweep = False
         # The MUX closes on the sensor at the 2nd falling SCLK edge of the frame after its command
         # and opens again at the sampling CS fall (mux_opens_at_cs; False: connected from the CS fall).
-        switch = (cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t) if cfg.mux_opens_at_cs else 0.0
-        conn = conn + switch
-        off = np.maximum(conn - self.t_last, 0.0)
-        if cfg.leak_tau_s < 1e5:
-            keep = np.exp(-off / cfg.leak_tau_s)
-            v_s = self.v_s * keep + v_d * (1.0 - keep)
+        if self.force_method=='V2':
+            from .sim_force_v2 import step
+            u,switch=step(self,conn,rel)
+            conn=conn+switch
         else:
-            v_s = self.v_s.copy()
-        v_s = v_s + self.d33_true * self.w * d_force / self.c_s
-        c_tot = self.c_s + self.c_d
-        v0 = (self.c_d * v_d + self.c_s * v_s) / c_tot
-        tc = rel - conn
-        u = cfg.vmid - (cfg.vmid - v0) * np.exp(-tc / self.tau)
+            switch = (cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t) if cfg.mux_opens_at_cs else 0.0
+            conn = conn + switch
+            off = np.maximum(conn - self.t_last, 0.0)
+            if cfg.leak_tau_s < 1e5:
+                keep = np.exp(-off / cfg.leak_tau_s)
+                v_s = self.v_s * keep + v_d * (1.0 - keep)
+            else:
+                v_s = self.v_s.copy()
+            v_s = v_s + self.d33_true * self.w * d_force / self.c_s
+            c_tot = self.c_s + self.c_d
+            v0 = (self.c_d * v_d + self.c_s * v_s) / c_tot
+            tc = rel - conn
+            u = cfg.vmid - (cfg.vmid - v0) * np.exp(-tc / self.tau)
         self.v_s, self.t_last = u, rel.copy()
         codes_s = dev._adc_noise_code(u)
         codes_v = dev._adc_noise_code(np.full(n, v_d))

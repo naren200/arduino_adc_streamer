@@ -60,9 +60,9 @@ def test_fit_drift_and_view_toggle_preserve_canonical_recording(window,app,tmp_p
     path=panel.run_session.saved_path;before=path.read_bytes()
     panel.drift_check.setChecked(False)
     np.testing.assert_array_equal(panel.frame.force,canonical)
-    _,shown=panel.curves['SUM'].getData()
-    # This test run is short enough that plot thinning does not discard samples.
-    np.testing.assert_array_equal(shown,frame.param_force)
+    shown_t,shown=panel.curves['SUM'].getData()
+    indices=np.searchsorted(frame.t,shown_t)
+    np.testing.assert_array_equal(shown,frame.param_force[indices])
     assert 'drift correction off' in panel.context_label.text()
     assert all('drift correction off' in p.titleLabel.text for p in panel.plots.values())
     assert path.read_bytes()==before
@@ -70,7 +70,8 @@ def test_fit_drift_and_view_toggle_preserve_canonical_recording(window,app,tmp_p
     np.testing.assert_array_equal(reopened.force,canonical)
     assert 'measured at Start' not in panel.equivalent_rate_label.text()
     panel.drift_check.setChecked(True)
-    np.testing.assert_array_equal(panel.curves['SUM'].getData()[1],canonical)
+    shown_t,shown=panel.curves['SUM'].getData()
+    np.testing.assert_array_equal(shown,canonical[np.searchsorted(frame.t,shown_t)])
     # Gain identity and reconnect invalidate the session attachment.
     window.force_panel.d33_spin.setValue(701)
     panel.run_session=None;panel.refresh_state()

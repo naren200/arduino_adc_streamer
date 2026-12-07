@@ -66,6 +66,8 @@ class SimConfig:
     alt_off_extra_ns: int = 0             # TEST HOOK: capalt keeps the sensor disconnected this much longer
                                           # per cycle (the real firmware cannot; used to test long-Toff fits)
     # capv2 (firmware 1.11.0, captest/simv2.py)
+    v2_capture_k_cd_per_v: float = 0.0  # opt-in continuous V2 force physics only
+    v2_capture_v_cd_ref_v: float = 1.25
     v2_r_l_ohm: float = 10e9              # sensor leakage resistance while disconnected
     v2_injection_v: float = -0.004        # charge per sensor selection, as volts on C_tot (V_inf != V_vmid)
     v2_sclk_high_fraction: float = 0.5

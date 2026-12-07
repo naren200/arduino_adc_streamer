@@ -303,3 +303,10 @@ class V2Backend(V1Backend):
 
     def unsigned(self):
         return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts, gate_threshold=self.gate_threshold)
+
+
+def configure_simulated_capture(client,method):
+    """Select opt-in physical simulation; hardware clients are unaffected."""
+    device=getattr(getattr(client,'link',None),'device',None)
+    scan=getattr(device,'scan',None)
+    if scan is not None:scan.force_method=method

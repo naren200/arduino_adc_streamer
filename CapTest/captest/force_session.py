@@ -485,6 +485,9 @@ class ForceCalibrationController:
         meta.update(array_labels=self.forces.data["array_labels"], **arrays.entry_identity(self.forces.data["array_labels"], self.group.array))
         self._persist("starting")
         self._run_baselines={}
+        if self.simulated:
+            from .force_method import configure_simulated_capture
+            configure_simulated_capture(self.client,self.method)
         if self.method=='V2':
             from .force_timing import V2CaptureTiming
             self.timing=V2CaptureTiming.measure(self.client,self.scan,self.models)
