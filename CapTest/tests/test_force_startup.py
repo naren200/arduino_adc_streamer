@@ -192,3 +192,19 @@ def test_adaptive_run_change_pass_rate(record_property):
     print(result)
     assert all(1 <= n <= 91 for n in checks)
 
+
+
+def test_drift_report_states_the_results_without_gating():
+    from captest.force_controls import drift_report
+    backend, data = fixture(33)
+    record = backend.startup('drift_fit', gain=300e-12,
+        settings=StartupSettings(fit_duration_s=30)).update(data)
+    positions = {tuple(map(int, key.split(':'))): 'P%d' % i for i, key in enumerate(record['routes'])}
+    text = drift_report(record, positions, 'A1_PZT1')
+    for key in record['routes']:
+        assert key in text
+    assert 'Package:' in text and 'U_corr' in text and 'D_pkg' in text and 'Noise walk' in text
+    noisy = dict(record, R_n=record['settings']['resolution_n'] * 2)
+    assert 'too noisy to judge drift change' in drift_report(noisy, positions, 'A1_PZT1')
+    stopped = dict(state='cancelled', reason='Stopped by the user')
+    assert drift_report(stopped, positions, 'A1_PZT1').splitlines()[1:] == ['Stopped by the user']

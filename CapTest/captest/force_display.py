@@ -90,6 +90,7 @@ class DisplayParameters:
     startup: dict | None = None
     timing: dict | None = None
     baselines: dict = field(default_factory=dict)
+    center_gate_threshold: int | None = None
 
     def backend(self):
         from .force_method import V1Backend,V2Backend
@@ -97,12 +98,14 @@ class DisplayParameters:
         metadata={**self.provenance,'group_id':self.group_id}
         return factory(self.models,positions=self.positions,route_polarity=self.route_polarity,
             polarity=self.polarity,leakage=self.leakage,span_volts=self.provenance['span_volts'],
-            gate_threshold=self.gate_threshold,baselines=self.baselines,scan_signature=self.scan.signature(),metadata=metadata)
+            gate_threshold=self.gate_threshold,center_gate_threshold=self.center_gate_threshold,
+            baselines=self.baselines,scan_signature=self.scan.signature(),metadata=metadata)
 
     def to_json(self):
         return fx.sanitize({"group_id": self.group_id,
             "charge_conversion_model": fm.CHARGE_MODEL if self.method=="V1" else FORCE_MODEL_REVISION,
-            "method":self.method,"gate_threshold":self.gate_threshold,"startup":self.startup,"timing":self.timing,
+            "method":self.method,"gate_threshold":self.gate_threshold,
+            "center_gate_threshold":self.center_gate_threshold,"startup":self.startup,"timing":self.timing,
             "baselines":{"%d:%d"%r:v for r,v in self.baselines.items()},
             "basis_hash":self.backend().basis_hash(),
             "revisions":dict(model=MODEL_REVISION,force=FORCE_MODEL_REVISION,timing=TIMING_REVISION,switch_delay=SWITCH_DELAY_REVISION) if self.method=="V2" else {},
@@ -147,7 +150,7 @@ class DisplayParameters:
             {_ref(k): fm.LeakageModel.from_json(v) for k, v in data.get("leakage", {}).items()},
             data["correction_status"], data.get("notes", []), data.get("provenance", {}),
             method,data["gate_threshold"],data.get("startup"),data.get("timing"),
-            {_ref(k):v for k,v in data.get("baselines",{}).items()})
+            {_ref(k):v for k,v in data.get("baselines",{}).items()},data.get("center_gate_threshold"))
 
 
 @dataclass
@@ -392,6 +395,7 @@ def save_recording(session, target):
     body = {"format": FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "parameters": session.parameters.to_json(), "capture_valid": session.result.valid,
         "method":session.parameters.method,"gate_threshold":session.parameters.gate_threshold,
+        "center_gate_threshold":session.parameters.center_gate_threshold,
         "display_start":session.parameters.startup,"drift_fit":session.parameters.drift,
         "drift_fit_age_s":session.drift_fit_age_s,
         "timing":session.parameters.timing,"zeroed_counts":frame.zeroed_counts,

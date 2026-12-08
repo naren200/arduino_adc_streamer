@@ -24,17 +24,27 @@ def gate_mask(volts, baseline, threshold=DEFAULT_THRESHOLD_LSB, *, span_volts=2.
     return passed
 
 
+def route_threshold(threshold, ref):
+    """``threshold`` is one LSB value for every route, or a mapping route -> LSB."""
+    return threshold.get(ref, 0) if isinstance(threshold, dict) else threshold
+
+
+def any_threshold(threshold):
+    return any(threshold.values()) if isinstance(threshold, dict) else bool(threshold)
+
+
 def apply_gate(charge, samples, baselines, threshold, span_volts):
     # Preserve the original object, operations and rounding when disabled.
-    if threshold == 0:
+    if not any_threshold(threshold):
         return charge
     from pzt_force_engine.boards.testboard_7953.v1.forward import GroupCharge
     dq = charge.dq.copy()
     per_route = {}
     for i, (ref, (t, q)) in enumerate(charge.per_route_q.items()):
         selected = charge.route == i
-        dq[selected] = np.where(gate_mask(samples[ref]['volts'], baselines.get(ref), threshold,
-                                         span_volts=span_volts), dq[selected], 0.)
+        dq[selected] = np.where(gate_mask(samples[ref]['volts'], baselines.get(ref),
+                                         route_threshold(threshold, ref), span_volts=span_volts),
+                                dq[selected], 0.)
         per_route[ref] = t, np.cumsum(dq[selected])
     return GroupCharge(charge.t, np.cumsum(dq), dq, charge.route, per_route)
 
@@ -51,10 +61,11 @@ class BaselineWatch:
         self.watch_s, self.since, self.warned = watch_s, {}, set()
 
     def update(self, ref, data):
-        if not self.threshold:
-            return []
+        threshold = route_threshold(self.threshold, ref)
+        if not threshold:
+            return self._messages()
         t, v = np.asarray(data['t']), np.asarray(data['volts'])
-        outside = abs(v-self.baselines[ref]) > self.threshold*self.span_volts/4096
+        outside = abs(v-self.baselines[ref]) > threshold*self.span_volts/4096
         # Scan runs, not visits, so a long high-rate chunk remains cheap.
         edges = np.r_[0, np.flatnonzero(outside[1:] != outside[:-1])+1, len(t)]
         for a,b in zip(edges[:-1],edges[1:]):
@@ -66,6 +77,9 @@ class BaselineWatch:
                 self.since.setdefault(ref,float(t[a]))
                 if t[b-1] - self.since[ref] >= self.watch_s:
                     self.warned.add(ref)
+        return self._messages()
+
+    def _messages(self):
         return ['route %d:%d has stayed off its baseline for %g s: the baseline may have moved; restart to measure it again' % (*r,self.watch_s)
                 for r in sorted(self.warned)]
 

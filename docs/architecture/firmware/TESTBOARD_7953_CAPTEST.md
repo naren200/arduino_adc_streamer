@@ -476,6 +476,10 @@ routing or firmware change is introduced by the force feature.
 
 The two force tabs choose V1/V2 independently and share method-local electrical
 sources. V2 requires five usable ACCEPTED route fits and current metadata/labels.
+A V2 Fit run or ADC C_d survey publishes `captest-7953-v2-latest-1` and selects it in
+both tabs, as a V1 measurement does; offline revisions only refresh a tab already on
+the latest file, and an unsaved newer fit deselects the older model. The survey
+(`captest-7953-v2-cd-survey-1`) is host-side evidence per ADC and applies no pooled value.
 Calibration qualifies at 30–120 s by the recorded S1/S2/R/P checks; each V2 trial
 keeps its own baseline and correction. Display Start takes a fresh baseline after
 3 s, without drift qualification. An optional 10–600 s session Fit drift starts
@@ -488,10 +492,16 @@ The entire first seed-to-after-t0 interval is integrated. V2 derives intervals f
 raw CS times and capv2timing; capture-path equivalence remains an assumption with
 50 ns added uncertainty. The leak approximation is limited to T_l/(R_l*C_pz) <= 0.02.
 
-The user gate is 0–5 LSB, default 0; both endpoint samples must be in band to drop
+The user gate is 0–5 LSB, default 0, with a separate center gate for position C
+(recorded as center_gate_threshold; absent or equal means one gate); both endpoint
+samples must be in band to drop
 the whole increment. Equivalent 1-channel loading rate assumes the package response
 on one route and is not a package minimum. Gated drift fits require sufficient
-passed exposure, blocks and rank; insufficient evidence turns correction off.
+passed exposure, blocks and rank, judged per route: a route whose gate is rarely
+open, or whose correction fails its holdout, is left uncorrected and the other
+routes keep theirs. A holdout passes within the error budget, or when the holdout
+shows real drift and the correction removes at least 75% of it. The package holdout
+covers only the corrected routes; the correction is off only when no route qualifies.
 
 Recordings use captest-force-display-2 and freeze timing, gate, baseline, t0,
 seeds and attached session drift. Parameter force and per-visit drift are separate

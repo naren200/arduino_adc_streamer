@@ -277,6 +277,14 @@ class V2TestPanel(QtWidgets.QWidget):
         self.open_button.clicked.connect(lambda: self.open_session())
         self.folder_button.clicked.connect(self.open_folder)
         self.shared_button.clicked.connect(lambda: self.test_shared_cd())
+        self.survey_button=QtWidgets.QPushButton('ADC C_d survey')
+        self.survey_button.setToolTip('Measure and individually fit every valid route of the selected ADC, then compare a shared C_d. No pooled value is applied. The per-route fits update the latest V2 parameters used by the force tabs; a failed route replaces an earlier accepted fit.')
+        self.survey_button.clicked.connect(lambda:self.start(survey_adc=int(self.adc_combo.currentData())))
+        self.survey_compare_button=QtWidgets.QPushButton('View ADC surveys')
+        self.survey_compare_button.clicked.connect(lambda:self.show_surveys())
+        survey_actions=QtWidgets.QHBoxLayout();survey_actions.addWidget(self.survey_button);survey_actions.addWidget(self.survey_compare_button)
+        layout.addLayout(survey_actions)
+        self.survey_label=QtWidgets.QLabel();self.survey_label.setWordWrap(True);layout.addWidget(self.survey_label)
 
         box = QtWidgets.QGroupBox("Compare with fitted parameters")
         form = QtWidgets.QFormLayout(box)
@@ -515,6 +523,8 @@ class V2TestPanel(QtWidgets.QWidget):
         setup = self.setup()
         matrix_ok = bool(setup.conditions) and all(not vt.validate_condition(c, setup) for c in setup.conditions)
         self.run_button.setEnabled(ready and not running and matrix_ok and bool(setup.routes))
+        self.survey_button.setEnabled(ready and not running and matrix_ok)
+        self.survey_compare_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
         has_session = self.session is not None and bool(self.session.transients)
         for button in (self.refit_button, self.apply_button, self.export_button, self.shared_button):
@@ -550,9 +560,13 @@ class V2TestPanel(QtWidgets.QWidget):
     def _uses_loaded(self, modes: dict) -> bool:
         return v2_fit.LOADED in (modes["c_pz_mode"], modes["c_d_mode"])
 
-    def start(self) -> bool:
+    def start(self,*,survey_adc=None) -> bool:
         ready, text = self._board_state()
         setup = self.setup()
+        if survey_adc is not None:
+            from dataclasses import replace
+            from .settings import routed_channels
+            setup=replace(setup,routes=[(survey_adc,ch) for ch in routed_channels(survey_adc)])
         if not ready or self.is_busy():
             self._show_message("Cannot start: " + text)
             return False
@@ -561,6 +575,8 @@ class V2TestPanel(QtWidgets.QWidget):
             self._show_message("Cannot start: %s" % ("; ".join(sorted(set(problems))) or "no sensor or no timing cell"))
             return False
         modes = self._fit_modes()
+        if survey_adc is not None:
+            modes.update(c_pz_mode=v2_fit.FIT,c_d_mode=v2_fit.FIT,c_pz_value_f=None,c_d_value_f=None,k_cd_per_v=None,cd_voltage_dependent=True)
         if self._uses_loaded(modes):
             missing = [r for r in setup.routes if "%d:%d" % tuple(r) not in self.loaded]
             if missing:
@@ -580,14 +596,24 @@ class V2TestPanel(QtWidgets.QWidget):
         panel = self
 
         def job(measurement):
-            return vt.run_session(measurement.client, session, clock=measurement.clock, bias_lookup=bias,
+            result=vt.run_session(measurement.client, session, clock=measurement.clock, bias_lookup=bias,
                                   restore_spi_hz=restore, log=measurement.on_log,
                                   progress=lambda d, t, text: panel.progress_text.emit("%d/%d  %s" % (d, t, text)),
                                   should_stop=measurement.should_stop, on_transient=panel.transient_ready.emit,
                                   on_fit=lambda route, fit: panel.fit_ready.emit(route, fit), fit_modes=modes)
+            if survey_adc is not None:
+                from . import v2_cd_survey
+                panel._survey_result=v2_cd_survey.build_survey(result,survey_adc,should_stop=measurement.should_stop,
+                    progress=panel.progress_text.emit)
+                panel._survey_path=v2_cd_survey.append_survey(panel._survey_result)
+            return result
 
+        if survey_adc is not None:
+            self._survey_result=None;self._survey_path=None
+            self.survey_label.setStyleSheet('')
+            self.survey_label.setText('Acquiring every valid route of ADC %d ...'%survey_adc)
         self.session = session
-        self.running = "run"
+        self.running = "survey" if survey_adc is not None else "run"
         self.view_combo.clear()
         if not w.start_job(job):
             self.running = None
@@ -606,29 +632,45 @@ class V2TestPanel(QtWidgets.QWidget):
 
     def job_finished(self, value, error: str) -> None:
         kind, self.running = self.running, None
+        if (kind in ('run','survey') and self.session is not None and
+                (isinstance(value, vt.V2Session) or any('route' in row for row in self.session.analyses))):
+            self._save_latest(acquired=True)     # also after a cancelled run: finished routes are already published
         if isinstance(value, vt.V2Session):
-            self._save_latest()
             self._show_message("Run finished: %d transients saved in %s" % (len(value.transients), value.folder))
+            if kind=='survey':
+                record=getattr(self,'_survey_result',None)
+                if record is not None:
+                    self.survey_label.setText('ADC %d: %s. Survey saved: %s'%(record['adc'],record['verdict'],self._survey_path))
+                    self._show_message(self.survey_label.text())
         elif isinstance(value, vt.ComparisonResult):
             self._show_message(value.label)
             self.compare_label.setText(self._comparison_text(value))
         else:
-            self._show_message("%s did not complete: %s" % ("Run" if kind == "run" else "Measure and compare",
+            self._show_message("%s did not complete: %s" % ("ADC C_d survey" if kind=="survey" else "Run" if kind == "run" else "Measure and compare",
                                                            error or "stopped"))
+            if kind=='survey':
+                folder=self.session.folder if self.session is not None else None
+                self.survey_label.setStyleSheet('color: #dc5149;')
+                self.survey_label.setText(self.message_label.text()+(' Raw session retained: '+str(folder) if folder else ''))
         self._refresh_views()
         self.refresh_state()
 
-    def _save_latest(self):
+    def _save_latest(self, *, acquired=False):
+        """Write the latest V2 parameters and hand them to the force tabs."""
         if self.session is None:return False
+        simulated=self.session.origin=='simulated'
         try:
-            v2_io.save_latest(self.session,self.session.layout_hash,simulated=self.session.origin=='simulated')
+            v2_io.save_latest(self.session,self.session.layout_hash,simulated=simulated)
             self.latest_error=self.session.latest_error=''
             self.latest_error_label.setText(self.session.latest_notice)
-            return True
         except (OSError,ValueError,v2_io.V2IoError) as exc:
             self.latest_error=self.session.latest_error='Latest V2 parameters could not be saved: '+str(exc)
             self.latest_error_label.setText(self.latest_error)
-            return False
+        saved=not self.latest_error
+        if self.window.force_panel is not None and any('route' in row for row in self.session.analyses):
+            self.window.force_panel.v2_latest_published(
+                v2_io.latest_path(self.session.board_instance,simulated),acquired=acquired,error=self.latest_error)
+        return saved
 
     def _on_transient(self, t: vt.V2Transient) -> None:
         self._refresh_views(select_last=True)
@@ -713,6 +755,46 @@ class V2TestPanel(QtWidgets.QWidget):
         self._refresh_views()
         self._show_message(result.summary().replace("\n", "; "))
         return result
+
+    def show_surveys(self,path=None):
+        from . import v2_cd_survey
+        path=Path(path) if path else v2_cd_survey.default_path(self.window.force_panel.instance())
+        try:records=v2_cd_survey.load_surveys(path)
+        except (OSError,ValueError) as exc:
+            self.survey_label.setText('Cannot read surveys: '+str(exc));return None
+        dialog=QtWidgets.QDialog(self);dialog.setWindowTitle('ADC C_d surveys');dialog.resize(1000,650)
+        layout=QtWidgets.QVBoxLayout(dialog)
+        note=QtWidgets.QLabel('Phase A evidence only. Compare arrays and acquisition days per ADC. No pooled ADC parameters are applied.');note.setWordWrap(True);layout.addWidget(note)
+        selector=QtWidgets.QComboBox()
+        for adc in (1,2,3,4):selector.addItem('ADC %d'%adc,adc)
+        selector.setCurrentIndex(selector.findData(int(self.adc_combo.currentData())));layout.addWidget(selector)
+        table=QtWidgets.QTableWidget(0,8)
+        table.setHorizontalHeaderLabels(['Acquired UTC','Connector / label','Origin','Routes','C_d0 ± SE (pF)','k_cd ± SE (/V)','Max RMS (LSB)','Verdict'])
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(table,2)
+        details=QtWidgets.QPlainTextEdit();details.setReadOnly(True);layout.addWidget(details,1)
+        rows=[]
+        def number(value,scale=1.):return 'unavailable' if value is None else '%.4g'%(value*scale)
+        def fill(*_):
+            rows[:]=[r for r in records if r['adc']==selector.currentData()]
+            table.setRowCount(len(rows));details.clear()
+            for i,row in enumerate(rows):
+                shared=row.get('shared') or {};rms=[v for v in shared.get('rms_lsb',{}).values() if v is not None]
+                cells=[str(row.get('date','')),str(row['connector'])+' / '+str(row['array_label']),row['origin'],
+                    '%d / %d'%(sum('ACCEPTED' in r['status'] for r in row['per_route'].values()),len(row['expected_routes'])),
+                    number(shared.get('c_d_f'),1e12)+' ± '+number(shared.get('c_d_se_f'),1e12),
+                    number(shared.get('k_cd_per_v'))+' ± '+number(shared.get('k_se_per_v')),
+                    number(max(rms) if rms else None),row['verdict']]
+                for col,text in enumerate(cells):
+                    item=QtWidgets.QTableWidgetItem(text);item.setToolTip(str(row.get('acquired_at_range')))
+                    table.setItem(i,col,item)
+            if rows:table.selectRow(0)
+        def select(row,*_):
+            if 0<=row<len(rows):details.setPlainText(json.dumps(rows[row],indent=2))
+        table.currentCellChanged.connect(select);selector.currentIndexChanged.connect(fill);fill()
+        self.survey_dialog=dialog;dialog.show();return dialog
 
     def refit(self) -> Optional[v2_fit.FitResult]:
         """Refit saved raw data without reacquisition (a new analysis revision)."""

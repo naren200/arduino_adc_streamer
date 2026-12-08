@@ -138,7 +138,8 @@ ADC124 keeps **Automatic** and **Manual**. Module names, settings keys and the
 `v2_test/` folder retain their names.
 
 Both force tabs have independent, persisted **Calculation method** and **Gate threshold**
-controls. Sources are shared within each method. V1 loads the full force-input file;
+controls, with separate outer and center gates (the center gate applies to position C).
+Equal gates keep the single-gate basis and signature; different gates change both. Sources are shared within each method. V1 loads the full force-input file;
 V2 loads `captest-7953-v2-params-2` or its automatic latest file. Only five current,
 usable `ACCEPTED` V2 routes with matching board instance, origin, span, layout,
 model revision and connector/printed label enable a package. Failed fits replace
@@ -146,6 +147,21 @@ older successes in latest; history remains available. Wrong-method or obsolete
 files are refused and the previous source stays selected. V2 electrical summaries
 show each route's capacitances, slope, resistor, fitted ranges and record times.
 Gains and calibration state are stored per method and connector/label branch.
+
+**Latest V2 parameters.** V2 Fit keeps them in
+`Results/TestBoard_7953/v2_test/v2_params_<board-instance-or-board>_latest.json`
+(simulation `_latest_sim.json`, format `captest-7953-v2-latest-1`): one branch per
+connector/printed label and, per route, the `current` entry plus up to 20 earlier ones.
+A new fit that is not `ACCEPTED` becomes a failed entry without electrical values and
+replaces the older success. A file with another board instance, origin, layout, span,
+model family or mapping is renamed `..._<timestamp>_archived.json` and a new one started.
+As with V1, a V2 Fit run or survey selects the latest file in both force tabs, replacing
+a file chosen with **Load file**. An offline refit, applied revision or loaded parameter
+set only refreshes the tabs when they already use the latest file or have no V2 source.
+A change made during a force capture is applied after it ends. Selecting changed
+electrical values starts a new calibration: the in-memory trials are cleared (saved
+evidence stays). If the newer fit cannot be saved or read, the older model is deselected
+until **Use latest measurements** succeeds or another file is loaded.
 
 **Force Calibration** qualifies unloaded start-up before force. Defaults are 10 s
 settling, a 2 s clipped-mean baseline, a 10 s fit window and an independent 10 s
@@ -168,11 +184,21 @@ the package sum and B/L/C/R/T contributions, using the same package gain. Gain
 status is calibrated, provisional or initial. Parameters stay frozen for the run.
 
 **Fit drift** is optional and session-local. While stopped, select **Fit duration**
-10–600 s (default 30 s); capture lasts 3 s plus that duration. It reports the full
-fit and its halves, uncertainty and gated evidence. Calibration drift is never
+10–600 s (default 30 s); capture lasts 3 s plus that duration. The report under the
+button gives each route's force rate ± 1 SD and second-half minus first-half change,
+the package rate, `U_corr` and `R` over 60 s, the halves bound `D_pkg`, the noise walk
+and any gate note or warning. It reports and does not gate. Opening a saved drift-fit
+recording shows the same report. Calibration drift is never
 borrowed by display. Basis, gain, polarity, scan or gate changes invalidate an
 attachment; disconnect clears the session cache. A cancelled fit keeps the previous
-fit; insufficient gated evidence disables correction without inventing a zero fit.
+fit. With a gate on, each route is judged on its own: a route whose gate is rarely
+open, or whose fit fails, is left uncorrected (rate 0, no rebasing term) and the
+other routes keep their correction. A correction passes its held-out second half
+when the leftover drift is within the error budget, or when that half shows real
+drift and the correction removes at least 75% of it. The package check covers only
+the corrected routes. The report gives each route's result and its leftover drift;
+the status line and drift label name the corrected positions. Correction is off
+only when no route qualifies.
 
 **Drift correction** redraws the entire live or reopened history immediately.
 Checked shows `F_param - F_drift`; unchecked shows `F_param` and every plot title
@@ -190,8 +216,8 @@ It assumes one channel produces the package's full calibrated response. Actual
 package loading sensitivity depends on its distribution across routes; this is
 not the package's minimum loading rate. Ten seconds continuously outside the
 band produces a warning, without re-zeroing. With the gate on, insufficient
-passed exposure/blocks/rank disables fitted drift; start-up still qualifies on
-the ungated stream.
+passed exposure/blocks/rank leaves that route's drift uncorrected; start-up still
+qualifies on the ungated stream.
 
 V2 measures `capv2timing` at each Start (firmware 1.12.0 or newer). `T_m` and `T_l`
 come from raw connection/release timestamps and that estimate. **Capture-path
@@ -465,9 +491,13 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
 * **Order**: every timing cell and repeat of one sensor, its fit and its saved result, before the
   next sensor. Each transient follows a configurable sensor rest; a too-small startup span repeats
   after a longer rest, a record that does not settle is repeated with twice the frames.
-* **Baselines**: `V_vmid` is the median of the pre-switch group, `V_inf` the median of two settled
-  tail windows (settling test: medians within max(3 LSB, 3 SE) and drift within the same bound,
-  SEs from a block bootstrap). Not settled is `NOT_SETTLED`, never a baseline.
+* **Baselines**: clipped means, which keep the fraction of an LSB that a median loses: samples
+  further than 5 x max(1.4826 MAD, 0.5 LSB) from the median are dropped and the rest averaged.
+  `V_vmid` comes from the pre-switch group, `V_inf` from two settled tail windows (settling test:
+  the two means within max(3 LSB, 3 SE) and drift within the same bound, SEs from a block
+  bootstrap). Not settled is `NOT_SETTLED`, never a baseline, with the reason `spikes` (more than
+  2 % of a window dropped), `baseline_step` or `drift`. This is analysis revision
+  `testboard7953-v2-analysis-3`; sessions and records of earlier revisions are obsolete.
 * **Fit window**: consecutive sensor samples from the first valid one (`V_0`) until 95 % of the
   transition is complete, `|V_i - V_inf| <= 0.05 |V_0 - V_inf|` held for 3 consecutive samples (one
   noisy sample does not end it). Later near-baseline samples are not fitted; the full trace is still
@@ -492,6 +522,19 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
   individual fit, else `SHARED_REJECTED`; the F statistic and individual-vs-shared z values are
   reported but do not decide (structured residuals make them over-sensitive). The test is a
   `shared_cd` analysis revision with one parameter snapshot per channel; the individual fits stay.
+* **ADC C_d survey** ("ADC C_d survey", "View ADC surveys"): measures every routed channel of the
+  selected ADC with the current timing matrix, fits `C_pz` and a voltage-dependent `C_d` per route
+  (whatever the fit-mode controls say), then fits one shared `C_d0` and `k`. Each completed survey
+  is appended to `v2_test/v2_cd_survey_<board-instance-or-board>.json`
+  (`captest-7953-v2-cd-survey-1`) with ADC, connector, printed label, date, firmware, SPI and timing
+  settings, per-route and shared `C_d0`/`k` with standard errors, RMS and a verdict:
+  `SHARED_CONSISTENT`, `SHARED_REJECTED`, `INDIVIDUAL_FIT_REJECTED`, `INCOMPLETE_COVERAGE`,
+  `SHARED_FIT_FAILED` or `INSUFFICIENT_EVIDENCE`. **View ADC surveys** compares them per ADC. A
+  cancelled survey appends nothing and keeps the raw session. The survey is evidence only: no
+  pooled value is applied. Its per-route fits are ordinary V2 fits, so they do update the latest
+  V2 parameters, including replacing an earlier `ACCEPTED` fit when a route fails. Using one `C_d`
+  record per ADC (Phase B) is not implemented; the plan asks first for surveys of all four ADCs,
+  at least two arrays per connector, on more than one day.
 * **Plots**: measured samples, one-step and recursive predictions, `V_vmid` and `V_inf` as labelled
   horizontal lines, residuals, **C_d vs V** and per-condition RMS versus `T_m` (or `T_l`). The C_d
   plot shows, per condition, the C_d that reproduces each measured step exactly (fitted `C_pz`,
@@ -515,8 +558,9 @@ voltage only; it is not registered as a force stage and v1 is unchanged). `T_l`,
 Status: simulator-verified, then hardware-checked on A1:0 and A1:2 (2026-11-24). The board runs firmware
 1.12.0 (timing additions; confirmed 2026-12-04). Simulator tests check arithmetic and bookkeeping, not the physical MUX
 switching instant. Tests: `tests/test_v2_timing.py`, `test_v2_timing_improvements.py`,
-`test_v2_session.py`, `test_v2_fit.py`, `test_v2_io.py`, `test_gui_v2_test.py` and
-`pzt-force-engine/tests/test_testboard_7953_v2.py`.
+`test_v2_session.py`, `test_v2_fit.py`, `test_v2_io.py`, `test_gui_v2_test.py`,
+`test_v2_cd_survey.py`, `test_gui_v2_cd_survey.py`, `test_gui_force_v2_latest.py` and
+`pzt-force-engine/tests/test_testboard_7953_v2.py`. The survey is simulator-tested only.
 
 ## Folders
 

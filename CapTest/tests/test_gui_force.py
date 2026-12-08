@@ -262,7 +262,7 @@ def test_saving_a_calibration_embeds_the_sensitivity_without_changing_the_electr
     path = tmp_path / "f.json"
     assert panel.add_results_to_file(str(path))
     link = panel.forces.electrical_hash()
-    stub = SimpleNamespace(fit=SimpleNamespace(d33_eff=7.5e-9), simulated=True,gate_threshold=0,method="V1",
+    stub = SimpleNamespace(fit=SimpleNamespace(d33_eff=7.5e-9), simulated=True,gate_threshold=0,center_gate_threshold=None,method="V1",
                            forces=panel.forces,
                            build_record=lambda: {"status": "validated"},
                            group=panel.group_map.get("A1_PZT1"), signature=lambda: "sig")
@@ -865,3 +865,31 @@ def test_tau_off_buttons_measure_then_apply_only_on_request(window, app, tmp_pat
     assert panel.apply_tau_off(True)
     assert pump(app, lambda: not panel._offline_worker.isRunning(), 60.0)
     assert ctl.leakage_models == {}
+
+
+def test_start_up_timeout_is_not_reported_as_an_earlier_rejected_trial(window, app, tmp_path, monkeypatch):
+    from captest import force_session
+    from captest.force_startup import ForceStartup
+    panel = window.force_panel
+    measure_group(window, app)
+    assert panel.add_results_to_file(str(tmp_path / "inputs.json"))
+    fail_a_trial(window, app, panel)
+    panel.retry_button.click()
+    assert panel.controller.trials
+    original = ForceStartup._statistics
+
+    def changing(self, *args, **kwargs):
+        record = original(self, *args, **kwargs)
+        record['qualified'] = False
+        record['checks_passed']['S1'] = False
+        record['checks_passed']['S2'] = False
+        return record
+
+    monkeypatch.setattr(ForceStartup, '_statistics', changing)
+    monkeypatch.setattr(force_session, "LINEAR_SETTLE_TIMEOUT_S", 8)
+    assert panel.start_trial()                      # every weight trial qualifies first
+    assert pump(app, lambda: not panel.worker.isRunning(), 60)
+    assert pump(app, lambda: "did not qualify" in panel.prompt_label.text(), 5), panel.prompt_label.text()
+    text = panel.prompt_label.text()
+    assert "package drift changed" in text
+    assert "OVERRUN" not in text and "Added lag per sweep" not in text

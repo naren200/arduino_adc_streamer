@@ -125,6 +125,12 @@ def replay_trial(path, analysis_index=-1):
     return body, result, trial, models
 
 
+def _positions(body):
+    """Route positions of the recorded package; the center gate applies to position C."""
+    routes=(body.get('electrical_package') or {}).get('routes') or []
+    return {tuple(r['ref']):r['position'] for r in routes}
+
+
 def backend_from_evidence(body,models,leaks=None,saved=None):
     from . import force_model as fm
     from .force_method import V1Backend,V2Backend
@@ -134,7 +140,8 @@ def backend_from_evidence(body,models,leaks=None,saved=None):
         startup=saved.get('startup') or body.get('startup') or body.get('unloaded_measurement') or {}
         baselines={tuple(map(int,k.split(':'))):v['value'] for k,v in startup.get('baselines',{}).items()}
     return (V2Backend if body.get('method','V1')=='V2' else V1Backend)(models,
-        baselines=baselines,gate_threshold=body.get('gate_threshold',0),span_volts=body['span_volts'],
+        baselines=baselines,gate_threshold=body.get('gate_threshold',0),
+        center_gate_threshold=body.get('center_gate_threshold'),positions=_positions(body),span_volts=body['span_volts'],
         polarity=body['polarity'],route_polarity=fm.route_signs_from_json(saved.get('route_polarity',body.get('route_polarity'))),leakage=leaks)
 
 
@@ -154,5 +161,6 @@ def display_frame(body,models,samples,gain=None):
     parameters=DisplayParameters(body['group'],models,positions,backend.route_polarity,body['polarity'],
         scan,gain or body['initial_d33_c_per_n'],'initial','saved calibration',saved.get('unloaded_correction'),
         leaks,'included',[],{'span_volts':body['span_volts'],'array_labels':body['array_labels']},
-        method=body.get('method','V1'),gate_threshold=body.get('gate_threshold',0),startup=startup,baselines=backend.baselines)
+        method=body.get('method','V1'),gate_threshold=body.get('gate_threshold',0),startup=startup,baselines=backend.baselines,
+        center_gate_threshold=body.get('center_gate_threshold'))
     return calculate_frame(parameters,samples)

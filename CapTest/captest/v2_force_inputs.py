@@ -8,8 +8,29 @@ from .force_method import fingerprint
 from pzt_force_engine.boards.testboard_7953.v2 import sensor_params as sp, RouteForceModel
 
 
+def electrical_content(document):
+    """The parts of a V2 source that decide the calculation.
+
+    The latest file is rewritten after every fit, so its save times, per-route
+    history and the calibration state stored beside it do not count.
+    """
+    from . import v2_io
+    if document.get('format') != v2_io.LATEST_FORMAT:
+        return {k: v for k, v in document.items() if k not in ('force_state', 'content_sha256')}
+    content = {k: document.get(k) for k in ('format', 'board_type', 'board_instance', 'origin', 'voltage_span_v',
+                                            'layout_hash', 'model_revision_family', 'mapping')}
+    content['routes'] = {key: {name: holder['current'] for name, holder in branch['routes'].items()}
+                         for key, branch in document['branches'].items() if branch['routes']}
+    return content
+
+
 class V2ForceInputs(fx.ForceInputs):
     method = 'V2'
+
+    def same_electrical(self, path):
+        """Whether the file on disk would calculate the same as this loaded source."""
+        current = json.loads(Path(path).read_text(encoding='utf-8'))
+        return electrical_content(current) == electrical_content(self.document)
 
     @classmethod
     def load(cls, path, group_map, settings, *, board_instance, simulated=False, v1=None):
@@ -177,9 +198,7 @@ class V2ForceInputs(fx.ForceInputs):
         if Path(path).resolve()!=self.source_path.resolve():
             raise fx.ForceExportError('V2 calibration state must stay with its selected electrical source')
         current=json.loads(Path(path).read_text(encoding='utf-8'))
-        def electrical(document):
-            return {k:v for k,v in document.items() if k not in ('force_state','content_sha256')}
-        if electrical(current)!=electrical(self.document):
+        if electrical_content(current)!=electrical_content(self.document):
             raise fx.ForceExportError('V2 electrical source changed on disk; reload before saving calibration state')
         document=copy.deepcopy(current)
         branches=document.setdefault('force_state',{}).setdefault('branches',{})

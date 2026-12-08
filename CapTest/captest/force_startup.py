@@ -66,9 +66,9 @@ class SessionDriftFits:
 
 def drift_increments(backend, ref, data, record):
     """Signed fitted charge rate, rebased per visit to this run's V_inf."""
-    if not record.get('correction_enabled', True):
-        return np.zeros(len(data['t']))
     row = record['routes']['%d:%d' % ref]
+    if not record.get('correction_enabled', True) or not row.get('correction_enabled', True):
+        return np.zeros(len(data['t']))
     t = np.asarray(data['t'])
     dt = np.diff(t, prepend=t[0]) if len(t) else t
     correction = row['q_rate_c_per_s'] * dt
@@ -167,12 +167,14 @@ class ForceStartup:
                        'raw_reference': raw_reference, 'correction_kind': 'charge_rate', 'routes': {}}
         self.record['settings'].update(baseline_estimator=BASELINE_ESTIMATOR, clip_k=CLIP_K,
             mad_floor_lsb=MAD_FLOOR_LSB, maximum_dropped_fraction=MAX_DROPPED_FRACTION,
-            gate_threshold=backend.gate_threshold)
+            gate_threshold=backend.gate_threshold,
+            route_gates={'%d:%d' % r: g for r, g in backend.route_gates().items()})
         self.record['array_labels'] = (backend.inputs.data['array_labels'] if backend.inputs is not None else
                                       getattr(backend, 'metadata', {}).get('array_labels', {'1': None, '2': None}))
         self.record['scan_signature'] = backend.scan_signature
 
     def feed(self, samples):
+        self._charge = None
         for ref, data in samples.items():
             if ref not in self.samples:
                 self.samples[ref] = {k: np.asarray(v).copy() for k, v in data.items()}
@@ -181,8 +183,11 @@ class ForceStartup:
                     self.samples[ref][key] = np.concatenate([self.samples[ref][key], value])
         return self._evaluate()
 
-    def update(self, samples):
+    def update(self, samples, charge=None):
+        """``charge``: optional ungated V1 charge of exactly ``samples`` (``live_charge``),
+        to avoid recalculating the whole capture; V2 checks use their own baselines."""
         self.samples = samples
+        self._charge = charge
         return self._evaluate()
 
     def _ends(self):
@@ -275,7 +280,11 @@ class ForceStartup:
             self.record['U_corr_n'] = self.settings.z_package * full['sd'] * self.settings.reference_s / abs(self.gain)
             self._deploy_drift(start, (start+end)/2, end, full_window=True)
             return self.record
-        cached = self.backend.accumulate_ungated(self.samples) if self.backend.method == 'V1' else None
+        cached = None
+        if self.backend.method == 'V1':
+            cached = getattr(self, '_charge', None)
+            if cached is None:
+                cached = self.backend.accumulate_ungated(self.samples)
         while self.next_check <= min(latest, self.settings.timeout_s) + 1e-9:
             index = int(np.searchsorted(ends, self.next_check))
             end = float(ends[index])
@@ -356,7 +365,7 @@ class ForceStartup:
 
     def _deploy_drift(self, start, middle, end, *, full_window=False):
         from . import force_zero
-        if full_window and self.backend.gate_threshold == 0:
+        if full_window and not self.backend.any_gate:
             self.record.update(gated_fit={'status': 'not_applicable', 'gate_threshold': 0}, correction_enabled=True)
             return
         fitted = force_zero.analyse_deployed(self.backend.models, self._prefix(end),
@@ -367,19 +376,30 @@ class ForceStartup:
             max_rate_error_c_per_s=abs(self.gain)*self.settings.systematic_n/self.settings.reference_s,
             fit_full_window=full_window)
         self.record['gated_fit'] = fitted
-        if self.backend.gate_threshold == 0:
+        if not self.backend.any_gate:
             # Rates already use this exact interpolation/polyfit. Statistical
             # qualification replaces the old deterministic rejection criterion.
             self.record['correction_enabled'] = True
             return
-        enabled = fitted['status'] == 'qualified'
-        self.record['correction_enabled'] = enabled
+        # Per route: a route that fails is left uncorrected; the others keep theirs.
+        self.record['correction_enabled'] = bool(fitted['correction_enabled'])
+        off = []
         for key, row in self.record['routes'].items():
+            gated = fitted['routes'][key]
             row['ungated_q_rate_c_per_s'] = row['q_rate_c_per_s']
-            row['q_rate_c_per_s'] = fitted['routes'][key]['q_rate_c_per_s'] if enabled else 0.
-            row['rate_sd_c_per_s'] = fitted['routes'][key]['rate_sd_c_per_s'] if enabled else None
-        if not enabled:
-            self.record['warnings'].append('Gated drift: insufficient evidence; correction off')
+            row['q_rate_c_per_s'] = gated['q_rate_c_per_s']
+            row['rate_sd_c_per_s'] = gated['rate_sd_c_per_s']
+            row['correction_enabled'] = gated['correction_enabled']
+            row['gated_outcome'] = gated['outcome']
+            row['gated_holdout_removed_fraction'] = gated.get('check_removed_fraction')
+            row['gated_holdout_q_rate_c_per_s'] = gated.get('check_corrected_q_rate_c_per_s')
+            if not gated['correction_enabled']:
+                off.append('%s %s' % (key, 'gate rarely open' if gated['outcome'] == 'gate_closed'
+                                      else 'failed'))
+        if not self.record['correction_enabled']:
+            self.record['warnings'].append('Gated drift: no route qualified; correction off')
+        elif off:
+            self.record['warnings'].append('Gated drift: no correction for ' + ', '.join(off))
 
     def cancel(self):
         if self.record['state'] == 'running':

@@ -522,6 +522,23 @@ class CaptureAssembler:
             self._merge_tail()
             return self._samples(collapse=True), self.sweeps
 
+    def live_snapshot(self):
+        """The live samples and the Vmid statistics of the same instant, without the
+        full result's timing summary (the per-second start-up check)."""
+        with self.lock:
+            self._merge_tail()
+            return self._samples(collapse=True), self._vd_by_adc()
+
+    def _vd_by_adc(self):
+        vd = {}
+        for adc, parts in self._vmid_all.items():
+            if parts:
+                values = np.concatenate(parts)
+                vd[adc] = {"mean_v": float(values.mean()), "std_v": float(values.std()),
+                           "min_v": float(values.min()), "max_v": float(values.max()),
+                           "reference_v": self._vd_ref.get(adc)}
+        return vd
+
     # ------------------------------------------------------------------- result
     def result(self, raw_file: str = "", raw_sha256: str = "", *, include_timing=True) -> CaptureResult:
         with self.lock:
@@ -530,13 +547,7 @@ class CaptureAssembler:
     def _result(self, raw_file: str = "", raw_sha256: str = "", *, include_timing=True) -> CaptureResult:
         samples = self._samples()
         t = np.concatenate(self._t, axis=1) if self._t else None
-        vd = {}
-        for adc, parts in self._vmid_all.items():
-            if parts:
-                values = np.concatenate(parts)
-                vd[adc] = {"mean_v": float(values.mean()), "std_v": float(values.std()),
-                           "min_v": float(values.min()), "max_v": float(values.max()),
-                           "reference_v": self._vd_ref.get(adc)}
+        vd = self._vd_by_adc()
         revisit, tcs = {}, {}
         if include_timing and self._all_t_rel:
             rel = np.concatenate(self._all_t_rel, axis=0)

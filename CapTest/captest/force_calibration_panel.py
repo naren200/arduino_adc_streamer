@@ -147,11 +147,14 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self._input_load_error = ""
         self.sources={}
         self.source_errors={}
+        self._v2_pending=None
+        self._v2_superseded=False
         self._build()
         self._active_method=self.method_combo.currentText()
         self._load_groups()
         self.method_combo.currentTextChanged.connect(self._method_changed)
         self.gate_spin.valueChanged.connect(self._gate_changed)
+        self.center_gate_spin.valueChanged.connect(self._gate_changed)
         self.update_rate_label()
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh_plots)
@@ -586,15 +589,71 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         force_controls.remember(self)
         self._configuration_changed()
 
-    def load_method_source(self,method,path):
-        if method==self.method_combo.currentText():return self.load_inputs(path)
+    def v2_latest_published(self, path, *, acquired, error=""):
+        """Make a new V2 Fit result current in both force tabs (V1: measurements_completed).
+
+        A new acquisition supersedes any selected V2 source. An offline refit or
+        applied revision only refreshes a source that already is the latest file,
+        so it never replaces a file the user loaded. If the new result could not be
+        saved or read, the superseded model is dropped rather than left active.
+        While a force capture runs, this waits until it has finished.
+        """
+        if self._v2_pending is not None:
+            acquired = acquired or self._v2_pending[1]
+        self._v2_pending = (Path(path), acquired, error)
+        self.apply_pending_v2()
+
+    def apply_pending_v2(self):
+        if (self._v2_pending is None or self.group_map is None or self.is_busy() or self.window.is_force_busy()
+                or (self.window.worker is not None and self.window.worker.isRunning())):
+            return
+        from .v2_io import latest_path
+        (path, acquired, error), self._v2_pending = self._v2_pending, None
+        if path != latest_path(self.instance(), self.window.sim_check.isChecked()):
+            return
+        current = self.source_for('V2')
+        uses_latest = current is not None and Path(current.source_path).resolve() == path.resolve()
+        if current is not None and not uses_latest and not acquired:
+            return
+        if not error:
+            try:
+                if uses_latest and current.same_electrical(path):
+                    return
+            except (OSError, ValueError, KeyError):
+                pass                                    # the load below reports what is wrong
+            if self.load_method_source('V2', path, selection='latest measurements'):
+                return
+            error = self.source_errors.get('V2', '')
+        if current is not None:
+            self._drop_v2_source(error)
+
+    def _drop_v2_source(self, reason):
+        message = "The earlier V2 parameters are superseded by a newer fit and are no longer selected. " + reason
+        self.sources.pop('V2', None)
+        self.source_errors['V2'] = message
+        self._v2_superseded = True
+        if self.method_combo.currentText() == 'V2':
+            self.forces = self.forces_path = self.controller = None
+            self._controllers.clear()
+            self._input_load_error = message
+            self.clear_displays()
+            self.steps_table.setRowCount(0)
+        self.window.append_log(message)
+        self.refresh_state()
+        display = getattr(self.window, 'force_display', None)
+        if display is not None:
+            display._selection_changed()
+
+    def load_method_source(self,method,path,selection='loaded file (user override)'):
+        if method==self.method_combo.currentText():return self.load_inputs(path,selection=selection)
         try:
             if method=='V2':
                 from .v2_force_inputs import V2ForceInputs
                 source=V2ForceInputs.load(path,self.group_map,self.window.settings,board_instance=self.instance(),
                     simulated=self.window.sim_check.isChecked(),v1=self.source_for('V1'))
             else:source=force_export.ForceInputs.load(path,self.group_map)
-            self._accept_source(source,path,method,'loaded file (user override)')
+            if method=='V2':self._v2_superseded=False
+            self._accept_source(source,path,method,selection)
             return True
         except (OSError,ValueError) as exc:
             self.source_errors[method]=str(exc)
@@ -606,7 +665,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             from .v2_io import latest_path
             v2=getattr(self.window,'v2_panel',None)
             if v2 and v2.latest_error and not v2._save_latest():return False
-            return self.load_method_source(method,latest_path(self.instance(),self.window.sim_check.isChecked()))
+            return self.load_method_source(method,latest_path(self.instance(),self.window.sim_check.isChecked()),
+                                           selection='latest measurements')
         path=self._latest_path or self.automatic_inputs_path()
         return self.load_method_source(method,path)
 
@@ -619,7 +679,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     def _context_key(self):
         return (tuple(sorted(self.window.settings.array_labels.items())), self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
                 self.hold_spin.value(), self.instance(), self.workflow_check.isChecked(), self.guard_spin.value(),
-                self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value(), self.method_combo.currentText(), self.gate_spin.value())
+                self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value(), self.method_combo.currentText(), self.gate_spin.value(), self.center_gate_spin.value())
 
     def _off_leakage_changed(self, *_):
         value = self.off_leakage_spin.value()
@@ -994,7 +1054,11 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                 return retried
         if self.method_combo.currentText()=='V2':
             from .v2_io import latest_path
-            return self.load_inputs(latest_path(self.instance(),self.window.sim_check.isChecked()))
+            if v2 is not None and v2.latest_error:       # the file on disk is the superseded one
+                self.refresh_state()
+                return False
+            return self.load_inputs(latest_path(self.instance(),self.window.sim_check.isChecked()),
+                                    selection='latest measurements')
         try:
             inputs = self._latest_inputs
             path = self._latest_path or self.automatic_inputs_path()
@@ -1018,7 +1082,10 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     def restore_latest_if_available(self):
         from .v2_io import latest_path
         path=latest_path(self.instance(),self.window.sim_check.isChecked())
-        if self.source_for('V2') is None and path.exists():self.load_method_source('V2',path)
+        v2=getattr(self.window,'v2_panel',None)
+        stale=self._v2_superseded or bool(v2 and v2.latest_error)      # a newer fit is not in the file
+        if self.source_for('V2') is None and not stale and path.exists():
+            self.load_method_source('V2',path,selection='latest measurements')
         if self.method_combo.currentText()=='V2':return
         if self.forces is None and not self._source_error and not self.automatic_inputs_path().exists():
             legacy = self.automatic_inputs_path().with_name(
@@ -1182,7 +1249,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             display.refresh_state()
         return False
 
-    def load_inputs(self, path) -> bool:
+    def load_inputs(self, path, *, selection="loaded file (user override)") -> bool:
         if self.window.is_force_busy() or (self.window.worker is not None and self.window.worker.isRunning()):
             return self._reject_input_load(path, "Finish or stop the current measurement before loading inputs.")
         try:
@@ -1198,7 +1265,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.forces, self.forces_path = forces, Path(path)
         self.sources[self.method_combo.currentText()]=forces
         self.source_errors.pop(self.method_combo.currentText(),None)
-        forces.source_selection = "loaded file (user override)"
+        forces.source_selection = selection
+        if self.method_combo.currentText()=="V2":self._v2_superseded=False
         self._source_error = ""
         self._input_load_error = ""
         self._polarity_overrides.clear()
@@ -1227,7 +1295,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                 self.forces, self.group_map, gid, self.window.session.client, self.window.settings,
                 d33_initial=self.d33_spin.value() * 1e-12, scan_lag_us=self.lag_spin.value(),
                 off_leakage_pc_per_s=self.off_leakage_spin.value() if self.method_combo.currentText()=="V1" else 0,
-                gate_threshold=self.gate_spin.value(),
+                gate_threshold=self.gate_spin.value(), center_gate_threshold=self.center_gate_spin.value(),
                 masses=fc.parse_masses(self.masses_edit.text()),
                 repeats=self.repeats_spin.value(), hold_s=self.hold_spin.value(),
                 board_instance=self.instance(),
@@ -1396,7 +1464,11 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
                     last_check = ctl._evidence.get("linear_pretest_last_check")
                     if last_check:
                         text += " Last drift check: " + ctl.drift_precheck_message(last_check)
-                    self._failure = failure_text(ctl.trials[-1]) if ctl._linear_pretest and ctl.trials else text
+                    # Only a pretest capture fault adds a rejected trial (_finish_unloaded). After a
+                    # timeout the last trial is an earlier one and must not be reported as this failure.
+                    trial_rejected = (ctl._linear_pretest and ctl.trials and ctl.last_unloaded_result is not None
+                                      and not ctl.last_unloaded_result.valid)
+                    self._failure = failure_text(ctl.trials[-1]) if trial_rejected else text
                     if ctl.last_unloaded_result is not None and (ctl.method=="V1" or ctl._run_baselines):
                         q = ctl.backend.accumulate(ctl.last_unloaded_result.samples,
                             polarity=ctl.polarity, leakage=ctl.leakage_models, route_polarity=ctl.route_polarity)
@@ -1808,7 +1880,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         try:
             self.forces.set_d33_eff(ctl.group.group_id, ctl.fit.d33_eff, {
                 "record": record_path.name, "capture_signature": ctl.signature(),
-                "status": "validated", "gate_threshold":ctl.gate_threshold, "method":ctl.method,
+                "status": "validated", "gate_threshold":ctl.gate_threshold,
+                "center_gate_threshold":ctl.center_gate_threshold, "method":ctl.method,
                 "charge_conversion_model": ctl.forces.data["charge_conversion_model"], "origin": "simulated"
                 if ctl.simulated else "hardware"})
             self.forces.save(self.forces_path)
@@ -1842,6 +1915,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
     # ------------------------------------------------------------------ display
     @QtCore.pyqtSlot()
     def refresh_state(self) -> None:
+        self.apply_pending_v2()
         v2=getattr(self.window,"v2_panel",None)
         error="\n".join(filter(None,(self._input_load_error,getattr(v2,"latest_error",""))))
         self.file_error_label.setText(error)
@@ -1944,6 +2018,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             widget.setEnabled(not running)
         self.method_combo.setEnabled(not running and not busy)
         self.gate_spin.setEnabled(not running and not busy)
+        self.center_gate_spin.setEnabled(not running and not busy)
         is_v1=self.method_combo.currentText()=='V1'
         label=self.off_leakage_spin.parentWidget().layout().labelForField(self.off_leakage_spin) if isinstance(self.off_leakage_spin.parentWidget().layout(),QtWidgets.QFormLayout) else None
         if label is not None:label.setVisible(is_v1)

@@ -82,7 +82,8 @@ class ForceCalibrationController:
                  window_s: float = fc.DEFAULT_WINDOW_S, guard_s: float = fc.DEFAULT_GUARD_S,
                  contact_position: str = "", reference_kind: str = "known_mass",
                  limits: Optional[dict] = None, excursion_guard_v: Optional[float] = None,
-                 off_leakage_pc_per_s: Optional[float] = None, gate_threshold=0):
+                 off_leakage_pc_per_s: Optional[float] = None, gate_threshold=0,
+                 center_gate_threshold=None):
         if not (math.isfinite(d33_initial) and d33_initial != 0.0):
             raise SessionError("the initial d33_eff must be finite and nonzero")
         self.forces, self.group_map, self.client = forces, group_map, client
@@ -92,6 +93,7 @@ class ForceCalibrationController:
         self.method = getattr(forces, "method", "V1")
         self.timing = None
         self.gate_threshold = gate_threshold
+        self.center_gate_threshold = center_gate_threshold
         self._run_baselines = {}
         self.models = forces.route_models(group_id)          # raises unless the package is ready
         self.off_leakage_pc_per_s = (forces.off_leakage_pc_per_s(group_id)
@@ -131,6 +133,10 @@ class ForceCalibrationController:
         self._lock = threading.RLock()
         self._view: Optional[LiveView] = None
         self._view_time = 0.0
+        # Incremental live calculations of the running capture (reset per capture).
+        self._live_charge = None
+        self._live_frame_state = None
+        self._live_lock = threading.Lock()
         self._trial_index = 0
         self._previous_record: Optional[dict] = None
         self._session_id = uuid.uuid4().hex
@@ -218,6 +224,7 @@ class ForceCalibrationController:
         value = self.forces.data["acquisition"]["signature"] + "|" + self.scan.signature()
         if self.method=="V2":value="V2|"+value
         if self.gate_threshold:value+="|gate=%d"%self.gate_threshold
+        if self.backend.split_gates:value+="|center_gate=%d"%self.center_gate_threshold
         if any(v != 1 for v in self.route_polarity.values()):
             value += "|relative_polarity=" + digest(self.route_polarity_json())
         if self.off_leakage_pc_per_s:
@@ -263,7 +270,8 @@ class ForceCalibrationController:
                          polarity=self.polarity, route_polarity=self.route_polarity,
                          leakage=self.leakage_models, span_volts=self.settings.vref,
                          inputs=self.forces, group_id=self.group.group_id, scan_signature=self.scan.signature(),
-                         gate_threshold=self.gate_threshold, baselines=self._run_baselines,
+                         gate_threshold=self.gate_threshold, center_gate_threshold=self.center_gate_threshold,
+                         baselines=self._run_baselines,
                          metadata={**self.forces.data["provenance"], "layout_hash":self.group_map.layout_hash,
                                    "array_labels":self.forces.data["array_labels"],"voltage_span_v":self.settings.vref} if self.method=="V2" else None)
 
@@ -452,6 +460,7 @@ class ForceCalibrationController:
             self.last_polarity_check = self.last_polarity_result = None
             self._polarity_progress = {"phase": "quiet"}
             self._polarity_last_check_s = 0.
+        self._live_charge = self._live_frame_state = None
         path = self._raw_path()
         self._sidecar = path.with_suffix(".trial.json") if path else None
         if self._sidecar is not None:
@@ -467,7 +476,8 @@ class ForceCalibrationController:
                           **meta, "models": {str(r): asdict(m) for r, m in self.models.items()},
                           "electrical_package": copy.deepcopy(self.forces.latest(self.group.group_id)),
                           "polarity": self.polarity, "span_volts": self.settings.vref,
-                          "gate_threshold": self.gate_threshold, "method": self.backend.method,
+                          "gate_threshold": self.gate_threshold, "center_gate_threshold": self.center_gate_threshold,
+                          "method": self.backend.method,
                           "route_polarity": self.route_polarity_json(),
                           "window_s": self.window_s, "guard_s": self.guard_s, "g": self.g,
                           "excursion_guard_v": self.excursion_guard_v,
@@ -516,13 +526,17 @@ class ForceCalibrationController:
         self._started_device_time = 0.0
 
     def _prepare_result(self,result):
+        result.samples=self._prepare_samples(result.samples)
+        return result
+
+    def _prepare_samples(self,samples):
         if self.timing:
-            result.samples=self.timing.apply(result.samples,strict=False)
-            warnings=self.timing.validate(self.models,result.samples)
+            samples=self.timing.apply(samples,strict=False)
+            warnings=self.timing.validate(self.models,samples)
             self._evidence['timing']=copy.deepcopy(self.timing.block)
             for warning in warnings:
                 if warning not in self.log:self.log.append(warning)
-        return result
+        return samples
 
     @property
     def now(self) -> float:
@@ -722,9 +736,12 @@ class ForceCalibrationController:
         fit_end_s = minimum if self._linear_last_check_s == 0 else t
         self._linear_last_check_s = t
         session = self._need_session()
-        result = session.assembler.result(str(session.recorder.path) if session.recorder else "", include_timing=False)
-        result=self._prepare_result(result)
-        record = copy.deepcopy(self.startup.update(result.samples))
+        # A live snapshot rather than the full capture result: the check needs only the
+        # samples and the Vmid statistics. V1 reuses the live view's incremental charge.
+        samples, vd_by_adc = session.assembler.live_snapshot()
+        samples = self._prepare_samples(samples)
+        charge = self._ungated_charge(samples) if self.method == "V1" else None
+        record = copy.deepcopy(self.startup.update(samples, charge))
         if not record['checks']:
             return
         record['status'] = 'qualified' if record['qualified'] else 'rejected'
@@ -736,7 +753,7 @@ class ForceCalibrationController:
                       minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
                       rate_error_budget_n_per_s=self._linear_rate_budget/abs(self.d33_initial))
         vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
-        self._mark_vd(vd_trial, result)
+        self._vd_flags(vd_trial, vd_by_adc)
         if vd_trial.flags:
             record["status"] = "rejected"
             record["reasons"].extend(vd_trial.flags)
@@ -757,6 +774,8 @@ class ForceCalibrationController:
         if record["status"] != "qualified":
             self._evidence["linear_pretest_last_check"] = record
             if t >= max(LINEAR_SETTLE_TIMEOUT_S, minimum):
+                record["reasons"] = [self._timeout_reason(record)] + [
+                    r for r in record["reasons"] if not r.startswith("Waiting for ")]
                 self._finish_unloaded(measured_record=record)
             return
         if not self._linear_pretest:
@@ -769,7 +788,9 @@ class ForceCalibrationController:
         if not self._checking_frozen_drift:
             self._set_unloaded_correction(record, allow_running=True)
         self._evidence["startup"]=copy.deepcopy(record)
-        self.last_unloaded_result = result
+        # Built once, at qualification (same instant as the check: no new data in between).
+        self.last_unloaded_result = self._prepare_result(session.assembler.result(
+            str(session.recorder.path) if session.recorder else "", include_timing=False))
         self._evidence["frozen_drift_verification" if self._checking_frozen_drift else "unloaded_measurement"] = copy.deepcopy(record)
         self._unloaded_duration_s = None
         self.capture_purpose = "weight_trial"
@@ -778,6 +799,22 @@ class ForceCalibrationController:
                               pretest_end_s=record["t0"], pretest_decision_s=t)
         self.wizard.begin(record["t0"])
         self._persist("capturing")
+
+    def _timeout_reason(self, record):
+        """Why the start-up gave up, naming what was still failing at the last check."""
+        passed, causes = record.get("checks_passed", {}), []
+        if not passed.get("S1", True):
+            causes += ["route %s drift changed" % key for key, row in record["routes"].items()
+                       if row.get("capture_problem") or not row.get("change_not_detected", True)] or [
+                           "route baseline or drift check failed"]
+        if not passed.get("S2", True):
+            causes.append("package drift changed")
+        if not passed.get("R", True):
+            causes.append("package resolution not reached")
+        if not passed.get("P", True):
+            causes.append("package precision not reached")
+        return "Start-up did not qualify within %g s%s" % (
+            self.startup.settings.timeout_s, ": " + " / ".join(causes) if causes else "")
 
     def _set_unloaded_correction(self, record, *, allow_running=False):
         if record:
@@ -967,7 +1004,10 @@ class ForceCalibrationController:
 
     def _mark_vd(self, trial: fc.TrialResult, result: CaptureResult) -> None:
         """VD stability: the capture's Vmid readings against the electrical record."""
-        for adc, stats in result.vd_by_adc.items():
+        self._vd_flags(trial, result.vd_by_adc)
+
+    def _vd_flags(self, trial: fc.TrialResult, vd_by_adc: Dict[int, dict]) -> None:
+        for adc, stats in vd_by_adc.items():
             ref = next((m for m in self.models.values() if m.ref[0] == adc), None)
             if ref is None:
                 continue
@@ -1036,7 +1076,7 @@ class ForceCalibrationController:
         if self.timing:samples=self.timing.apply(samples,strict=False)
         if not samples:
             return None
-        if not self._run_baselines and (self.method=="V2" or self.gate_threshold):return None
+        if not self._run_baselines and (self.method=="V2" or self.backend.any_gate):return None
         if self.capture_purpose == "polarity_test":
             resid, head = {}, {}
             for ref, d in samples.items():
@@ -1047,12 +1087,22 @@ class ForceCalibrationController:
             return LiveView("polarity_test", self.polarity_prompt(), session.device_time_s,
                 t, blank, blank, resid, head, [str(p) for p in session.assembler.problems],
                 fc.sampling_rates(samples, last=2000))
+        measuring_linear = self._unloaded_duration_s is not None
+        # After start-up the plotted force is the seeded trial frame; the older
+        # live-bias calculation is needed only before it (it used to run as well).
+        trial_frame = (getattr(self, 'startup', None) is not None
+                       and self.startup.record.get('state') == 'completed' and not measuring_linear)
+        backend = self.backend
+        charge = frame = None
         try:
-            measuring_linear = self._unloaded_duration_s is not None
-            charge = (self.backend.accumulate_ungated if measuring_linear else self.backend.accumulate)(samples, {} if measuring_linear else self._live_bias(samples, marks),
-                                   self.polarity, self.leakage_models or None,
-                                   None if measuring_linear else force_zero.drift_values(self.unloaded_correction),
-                                   self.route_polarity)
+            if trial_frame:
+                frame = self._live_frame(samples)
+            elif measuring_linear:
+                charge = self._ungated_charge(samples)
+            else:
+                charge = backend.accumulate(samples, self._live_bias(samples, marks), self.polarity,
+                                            self.leakage_models or None,
+                                            force_zero.drift_values(self.unloaded_correction), self.route_polarity)
         except fm.ModelError:
             return None
         resid = {}
@@ -1062,31 +1112,78 @@ class ForceCalibrationController:
             range_start = max(force_zero.UNLOADED_SETTLE_S,
                               session.device_time_s - (self._unloaded_duration_s-force_zero.UNLOADED_SETTLE_S))
         for ref, d in samples.items():
-            e = self.backend.residual(ref, {k: v for k, v in d.items() if k != "generation"})[0]
-            resid[ref] = (d["t"], e)
+            resid[ref] = self._recent_residual(backend, ref, d, last_s)
             _, inputs = fm.range_window(d["t"], range_start)
-            head[ref] = self.backend.headroom(ref, np.asarray(d["volts"])[inputs])
-        origin = marks.get("baseline_end", None)
-        force = charge.force(self.d33_initial, origin_t=origin if origin is not None else None)
-        if self._unloaded_duration_s is not None or (origin is None and self.unloaded_correction is None and not self._linear_pretest):
-            force = np.full(force.shape, np.nan)  # baseline residuals are not yet a force estimate
-        if getattr(self,'startup',None) is not None and self.startup.record.get('state')=='completed' and not measuring_linear:
-            from .force_display import DisplayParameters,calculate_frame
-            params=DisplayParameters(self.group.group_id,self.models,{r.ref:r.position for r in self.group.routes},
-                self.route_polarity,self.polarity,self.scan,self.d33_initial,'initial','current initial d33',
-                self.unloaded_correction,self.leakage_models,'included' if self.unloaded_correction else 'none',[],
-                {'span_volts':self.settings.vref,'array_labels':self.forces.data['array_labels']},
-                method=self.method,gate_threshold=self.gate_threshold,startup=self.startup.record,baselines=self._run_baselines)
-            frame=calculate_frame(params,samples)
+            head[ref] = backend.headroom(ref, np.asarray(d["volts"])[inputs])
+        if frame is not None:
             return LiveView(phase,prompt,session.device_time_s,frame.t,frame.force*self.d33_initial,
                 frame.force,resid,head,frame.warnings,fc.sampling_rates(samples,last=2000),
                 {self.group_map.get(self.group.group_id).routes[i].position:frame.channels[r]
                  for i,r in enumerate(self.models) if r in frame.channels})
+        origin = marks.get("baseline_end", None)
+        force = charge.force(self.d33_initial, origin_t=origin if origin is not None else None)
+        if self._unloaded_duration_s is not None or (origin is None and self.unloaded_correction is None and not self._linear_pretest):
+            force = np.full(force.shape, np.nan)  # baseline residuals are not yet a force estimate
         keep = charge.t >= marks.get("capture_start", 0.) if self._linear_pretest and self._unloaded_duration_s is None else np.ones(len(charge.t), dtype=bool)
         return LiveView(phase, prompt, session.device_time_s, charge.t[keep], charge.q_proxy[keep],
                         force[keep], resid, head, [str(p) for p in list(session.assembler.problems)],
                         fc.sampling_rates(samples, last=2000),
                         charge.channel_forces(self.d33_initial, origin) if phase == "unloaded_drift" else {})
+
+    @staticmethod
+    def _recent_residual(backend, ref, data, last_s):
+        """Residuals of the plotted interval only (the live plot shows the last ``last_s``
+        seconds); one earlier visit is included so the first plotted one keeps its link."""
+        t = np.asarray(data["t"])
+        first = max(int(np.searchsorted(t, t[-1] - last_s - 1.)) - 1, 0) if len(t) else 0
+        part = {k: np.asarray(v)[first:] for k, v in data.items() if k != "generation"}
+        return part["t"], backend.residual(ref, part)[0]
+
+    def _ungated_charge(self, samples):
+        """Ungated package charge of the capture so far, for start-up. V1 adds only the new
+        sweeps (shared by the live view and the start-up check); V2 needs no live start-up
+        view and its checks use their own baselines."""
+        if self.method != "V1":
+            return self.backend.accumulate_ungated(samples, {}, self.polarity, self.leakage_models or None,
+                                                   None, self.route_polarity)
+        from .live_charge import IncrementalCharge
+        key = (self.polarity, tuple(sorted(self.route_polarity.items())), id(self.leakage_models))
+        with self._live_lock:
+            if self._live_charge is None or self._live_charge[0] != key:
+                self._live_charge = (key, IncrementalCharge(self.models, polarity=self.polarity,
+                    leakage=self.leakage_models or None, route_polarity=self.route_polarity))
+            calculator = self._live_charge[1]
+        return calculator.update(samples)
+
+    def _live_frame(self, samples):
+        """The seeded trial frame, adding only new sweeps to one accumulator per capture
+        (as Force Display does); equal to ``calculate_frame`` over the whole capture."""
+        from .force_display import DisplayParameters, ForceAccumulator
+        key = (id(self.startup), self.startup.record.get('t0'), self.method, self.d33_initial, self.polarity,
+               tuple(sorted(self.route_polarity.items())), self.gate_threshold, self.center_gate_threshold, id(self.unloaded_correction),
+               id(self.leakage_models), tuple(sorted(self._run_baselines.items())))
+        with self._live_lock:
+            state = self._live_frame_state
+            if state is None or state[0] != key:
+                params=DisplayParameters(self.group.group_id,self.models,{r.ref:r.position for r in self.group.routes},
+                    self.route_polarity,self.polarity,self.scan,self.d33_initial,'initial','current initial d33',
+                    self.unloaded_correction,self.leakage_models,'included' if self.unloaded_correction else 'none',[],
+                    {'span_volts':self.settings.vref,'array_labels':self.forces.data['array_labels']},
+                    method=self.method,gate_threshold=self.gate_threshold,startup=self.startup.record,baselines=self._run_baselines,
+                    center_gate_threshold=self.center_gate_threshold)
+                state = self._live_frame_state = (key, ForceAccumulator(params), {})
+            _, accumulator, fed = state
+            new = {ref: {k: np.asarray(v)[fed.get(ref, 0):] for k, v in d.items()}
+                   for ref, d in samples.items() if len(d["t"]) > fed.get(ref, 0)}
+            try:
+                if new:
+                    accumulator.append(new)
+            except Exception:
+                self._live_frame_state = None          # never continue from a half-applied block
+                raise
+            for ref, d in samples.items():
+                fed[ref] = len(d["t"])
+            return accumulator.frame(full=True)
 
     def _live_bias(self, samples, marks) -> Dict[Channel, float]:
         """Live display bias: the mean residual of the baseline so far (display only; the
@@ -1507,6 +1604,7 @@ class ForceCalibrationController:
         record["charge_conversion_model"]=self.forces.data["charge_conversion_model"]
         record["method"]=self.method
         record["gate_threshold"]=self.gate_threshold
+        record["center_gate_threshold"]=self.center_gate_threshold
         return arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
 
     def save(self, store: fc.CalibrationStore) -> Path:

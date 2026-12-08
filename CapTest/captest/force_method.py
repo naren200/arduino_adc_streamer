@@ -25,7 +25,8 @@ class V1Backend:
 
     def __init__(self, models, *, positions=None, polarity=1., route_polarity=None,
                  leakage=None, span_volts=2.5, inputs=None, group_id=None,
-                 scan_signature="", gate_threshold=0, baselines=None, metadata=None):
+                 scan_signature="", gate_threshold=0, baselines=None, metadata=None,
+                 center_gate_threshold=None):
         self.models = models
         self.routes = tuple(models)
         self.positions = positions or {}
@@ -35,6 +36,8 @@ class V1Backend:
         self.span_volts = span_volts
         self.inputs, self.group_id = inputs, group_id
         self.scan_signature, self.gate_threshold = scan_signature, gate_threshold
+        # The center sensor (position C) may use its own gate; None means the same as the others.
+        self.center_gate_threshold = center_gate_threshold
         self.baselines = dict(baselines or {})
         self.metadata = metadata or {}
 
@@ -48,6 +51,8 @@ class V1Backend:
                             "relative_polarity": {str(r): self.route_polarity.get(r, 1) for r in self.routes},
                             "leakage": {str(r): m.to_json() for r, m in self.leakage.items()},
                             "scan_signature": self.scan_signature, "gate_threshold": self.gate_threshold}
+        if self.split_gates:
+            basis["center_gate_threshold"] = self.center_gate_threshold
         if self.metadata:
             from .array_labels import connector_for_adc
             c=connector_for_adc(self.routes[0][0])
@@ -55,6 +60,32 @@ class V1Backend:
             basis['context']['array_label']=(self.metadata.get('array_labels') or {}).get(str(c))
             basis['context']['mapping']={str(r):self.positions.get(r) for r in self.routes}
         return fingerprint(basis)
+
+    CENTER_POSITION = "C"
+
+    @property
+    def split_gates(self):
+        """True when the center gate differs from the outer gate."""
+        return (self.center_gate_threshold is not None
+                and self.center_gate_threshold != self.gate_threshold)
+
+    def gate_for(self, ref):
+        if self.split_gates and self.positions.get(ref) == self.CENTER_POSITION:
+            return self.center_gate_threshold
+        return self.gate_threshold
+
+    def route_gates(self):
+        return {ref: self.gate_for(ref) for ref in self.routes}
+
+    @property
+    def any_gate(self):
+        return any(self.route_gates().values())
+
+    def gate_text(self):
+        """'4 LSB' for one gate, 'outer 4 / center 2 LSB' when they differ."""
+        if self.split_gates:
+            return 'outer %d / center %d LSB' % (self.gate_threshold, self.center_gate_threshold)
+        return '%d LSB' % self.gate_threshold
 
     def residual(self, ref, data, baseline=None):
         result = fm.residuals(self.models[ref], data["volts"], data["tc"],
@@ -106,7 +137,8 @@ class V1Backend:
 
     def unsigned(self):
         return V1Backend(self.models, leakage=self.leakage, span_volts=self.span_volts,
-                         gate_threshold=self.gate_threshold, baselines=self.baselines)
+                         gate_threshold=self.gate_threshold, baselines=self.baselines,
+                         positions=self.positions, center_gate_threshold=self.center_gate_threshold)
 
     def accumulate(self, samples, bias=None, polarity=None, leakage=None, drift_rate=None,
                    route_polarity=None):
@@ -124,7 +156,7 @@ class V1Backend:
             float(self.polarity) * self.route_polarity.get(ref, 1.),
             rate_c_per_s=0. if drift is None else drift,
             dt_s=np.diff(t, prepend=t[0]) if len(t) else t), nan=0.)
-        if gate is None and self.gate_threshold:
+        if gate is None and self.gate_for(ref):
             gate = self.gate_mask(ref, data)
         return dq if gate is None else np.where(gate, dq, 0.)
 
@@ -133,16 +165,17 @@ class V1Backend:
 
     def gate_mask(self, ref, data):
         from pzt_force_engine.integration.force_gate import gate_mask
-        return gate_mask(data['volts'], self.baselines.get(ref), self.gate_threshold,
+        return gate_mask(data['volts'], self.baselines.get(ref), self.gate_for(ref),
                          span_volts=self.span_volts)
 
     def _gate_charge(self, charge, samples):
         from pzt_force_engine.integration.force_gate import apply_gate
-        return apply_gate(charge, samples, self.baselines, self.gate_threshold, self.span_volts)
+        return apply_gate(charge, samples, self.baselines, self.route_gates(), self.span_volts)
 
     def accumulate_ungated(self, *args, **kwargs):
         backend = copy.copy(self)
         backend.gate_threshold = 0
+        backend.center_gate_threshold = None
         return backend.accumulate(*args, **kwargs)
 
     def gate_report(self, samples):
@@ -171,7 +204,7 @@ class V1Backend:
                 a = self.retained_fraction(ref, baseline, np.asarray(data['tc'])[1:])
                 c = self.models[ref].c_total
             report['%d:%d' % ref] = float(np.median(equivalent_1ch_rate(
-                self.gate_threshold, self.span_volts/4096, a, c, gain, dt)))
+                self.gate_for(ref), self.span_volts/4096, a, c, gain, dt)))
         return report
 
     def drift_increments(self,ref,data,record):
@@ -217,7 +250,8 @@ class V2Backend(V1Backend):
                             "force_model_revision": FORCE_MODEL_REVISION, "timing_revision": TIMING_REVISION,
                             "switch_delay_revision": SWITCH_DELAY_REVISION, "timing_equivalence": "assumed",
                             "polarity": self.polarity, "route_polarity": {str(r): self.route_polarity.get(r, 1) for r in self.routes},
-                            "scan": self.scan_signature, "gate": self.gate_threshold})
+                            "scan": self.scan_signature, "gate": self.gate_threshold,
+                            **({"center_gate": self.center_gate_threshold} if self.split_gates else {})})
 
     def _visit(self, ref, data, baseline=None):
         from pzt_force_engine.boards.testboard_7953.v2 import force
@@ -267,7 +301,7 @@ class V2Backend(V1Backend):
             _, valid = self.residual(ref, data, baseline)
             dt = np.diff(data["t"], prepend=data["t"][0])
             dq -= np.where(valid, drift * dt, 0.)
-        if gate is None and self.gate_threshold:
+        if gate is None and self.gate_for(ref):
             gate = self.gate_mask(ref, data)
         return dq if gate is None else np.where(gate, dq, 0.)
 
@@ -302,7 +336,9 @@ class V2Backend(V1Backend):
                                            5 * noise_v * n / np.sqrt(max(1, n_baseline)), 3 * span_volts / 4096)
 
     def unsigned(self):
-        return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts, gate_threshold=self.gate_threshold)
+        return V2Backend(self.models, baselines=self.baselines, metadata=self.metadata, span_volts=self.span_volts,
+                         gate_threshold=self.gate_threshold, positions=self.positions,
+                         center_gate_threshold=self.center_gate_threshold)
 
 
 def configure_simulated_capture(client,method):
