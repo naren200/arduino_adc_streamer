@@ -30,6 +30,7 @@ import hashlib
 from collections import deque
 import struct
 import time
+import tempfile
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -360,6 +361,55 @@ class CaptureAssembler:
         self.feed(chunk)
         return chunk
 
+    def feed_many(self, packets):
+        """Validate original packets, then vectorize clean consecutive sweeps.
+
+        Raw bytes and protocol framing are unchanged. Suspicious batches take the
+        original per-packet path, retaining exact fault locations and callbacks.
+        """
+        if not packets:return
+        with self.lock:
+            try:
+                chunks=[decode_chunk(packet) for packet in packets]
+            except protocol.ProtocolError:
+                for packet in packets:self.feed_bytes(packet)
+                return
+            if self.session is None and chunks:
+                # Establish the original first-packet Vmid reference and epoch.
+                self._feed(chunks[0]);chunks=chunks[1:]
+            if not chunks:return
+            if len(chunks)<2 or self.session is None or self.problems:
+                for chunk in chunks:self._feed(chunk)
+                return
+            seq,sweep=self._next_seq,self._next_sweep
+            clean=True
+            for c in chunks:
+                if (c.n_routes!=len(self.config.wire_routes) or not c.n_sweeps or c.flags
+                        or c.session!=self.session or c.boot_id!=self.boot_id or c.cpu_hz!=self.cpu_hz
+                        or c.dropped_total!=self._last_dropped or c.seq!=seq or c.first_sweep!=sweep):
+                    clean=False;break
+                seq+=1;sweep+=c.n_sweeps
+            if clean:
+                first=chunks[0]
+                merged=Chunk(first.session,first.boot_id,first.seq,first.first_sweep,first.n_routes,
+                    0,first.dropped_total,first.cpu_hz,
+                    *[np.concatenate([getattr(c,k) for c in chunks]) for k in ('ts_conn','ts_rel','sensor','vmid')])
+                channels=np.asarray([ch for _,ch in self.config.wire_routes])
+                clean=bool(np.all((merged.sensor>>12)==channels) and np.all((merged.vmid>>12)==protocol.VMID_CHANNEL))
+                if clean:
+                    volts=(merged.vmid&0x0fff).astype(float)*(self.span/float(1<<self.bits))
+                    clean=all(adc in self._vd_ref and np.all(np.abs(volts[:,cols]-self._vd_ref[adc])<=RESET_TOLERANCE_V)
+                              for adc,cols in self._adc_cols.items())
+                if clean:
+                    flat=np.stack([merged.ts_conn,merged.ts_rel],axis=-1).astype(np.int64).reshape(-1)
+                    clean=bool(np.all((np.diff(flat)&0xffffffff)<=0x7fffffff) and
+                        (self._prev64 is None or ((int(flat[0])-(self._prev64&0xffffffff))&0xffffffff)<=0x7fffffff))
+                if clean:
+                    self._feed(merged)
+                    self._next_seq=seq  # physical packet sequence, not the internal batch count
+                    return
+            for chunk in chunks:self._feed(chunk)
+
     def feed(self, chunk: Chunk) -> None:
         with self.lock:
             self._feed(chunk)
@@ -643,6 +693,7 @@ class _CaptureReceiver:
         self._condition = threading.Condition()
         self._items = deque()
         self._bytes = 0
+        self._peak_bytes = 0
         self._error = None
         self._finished = False
         self._stop = threading.Event()
@@ -661,6 +712,7 @@ class _CaptureReceiver:
                                             "(%d byte limit); no missing samples were filled" % self.max_bytes)
                         self._items.append((kind, payload, size))
                         self._bytes += size
+                        self._peak_bytes = max(self._peak_bytes, self._bytes)
                         self._condition.notify()
                     if kind == "ack":
                         return
@@ -686,6 +738,11 @@ class _CaptureReceiver:
                     return
             yield kind, payload
 
+    def status(self):
+        with self._condition:
+            return dict(queued_bytes=self._bytes, queued_items=len(self._items),
+                        peak_bytes=self._peak_bytes, finished=self._finished)
+
     def stop(self):
         self._stop.set()
         # A framed read already in progress has the client's normal burst timeout.
@@ -708,7 +765,7 @@ class CaptureSession:
                  poll_timeout: float = 0.2, max_chunks_per_poll: int = 32,
                  background_read: bool = False, receive_queue_bytes: int = RECEIVE_QUEUE_BYTES,
                  prefer_filtered: bool = False, on_samples=None, poll_budget_s: Optional[float] = None,
-                 include_sweep_boundary: bool = False):
+                 include_sweep_boundary: bool = False, assembly_batch_chunks: int = 1):
         self.client = client
         self.max_chunks_per_poll = max_chunks_per_poll
         self.poll_budget_s = poll_budget_s
@@ -720,6 +777,7 @@ class CaptureSession:
         self._keep_routes, self._span_volts = tuple(keep_routes), span_volts
         self.prefer_filtered = prefer_filtered
         self.include_sweep_boundary = include_sweep_boundary
+        self.assembly_batch_chunks = max(1, int(assembly_batch_chunks))
         self.capabilities = {}
         self.poll_timeout = poll_timeout
         self.running = False
@@ -728,6 +786,7 @@ class CaptureSession:
         self._background_read = background_read
         self._receive_queue_bytes = receive_queue_bytes
         self._receiver = None
+        self.stop_diagnostics = {}
 
     def start(self, max_sweeps: int = 0) -> None:
         if self.closed:
@@ -769,13 +828,18 @@ class CaptureSession:
         if not self.running:
             return 0
         n = 0
+        pending = []
         deadline = time.monotonic() + self.poll_budget_s if self.poll_budget_s is not None else None
         try:
             for kind, payload in self._items():
                 if kind == "chunk":
                     if self.recorder is not None:
                         self.recorder.write(payload)
-                    self.assembler.feed_bytes(payload)
+                    if self.assembly_batch_chunks==1:self.assembler.feed_bytes(payload)
+                    else:
+                        pending.append(payload)
+                        if len(pending)>=self.assembly_batch_chunks:
+                            self.assembler.feed_many(pending);pending.clear()
                     n += 1
                     if n >= self.max_chunks_per_poll or (deadline is not None and time.monotonic() >= deadline):
                         break                       # keep each call short; the caller polls again
@@ -783,46 +847,93 @@ class CaptureSession:
                     self.running = False            # the device finished (max sweeps / stop)
                     break
         except (LinkError, protocol.ProtocolError) as exc:
+            self.assembler.feed_many(pending);pending.clear()
             self.assembler._problem(LINK, "link failed during capture: %s" % exc)
             self.running = False
+        self.assembler.feed_many(pending)
         if self.assembler.finished:
             self.running = False
         return n
 
     def stop(self) -> CaptureResult:
-        """Stop the board, drain what it still sends, close the recording, park the ADCs."""
+        """Drain the wire before decoding its tail, so CPU work cannot hide the stop ACK.
+
+        A disk spool bounds memory even after a long analysis/paint pause. Every
+        drained chunk is still recorded, decoded and validated, in its original
+        order. The four-second deadline bounds the wire handshake only.
+        """
+        receiver_stopped = self._receiver is None
+        receiver_stop_attempted = False
+        self.stop_diagnostics = dict(requested=bool(self.running), ack_received=False,
+            acknowledged=None, drained_chunks=0, drained_bytes=0, ack_wait_s=0., decode_s=0.)
         try:
-            if self.running:
-                try:
-                    self.client.capture_stop()
-                    self.stopping = True
-                    acked = False
-                    deadline = time.monotonic() + STOP_DRAIN_S
-                    while time.monotonic() < deadline and not acked:
-                        for kind, payload in self._items():
-                            if kind == "chunk":
-                                if self.recorder is not None:
-                                    self.recorder.write(payload)
-                                self.assembler.feed_bytes(payload)
-                            elif kind == "ack":
-                                acked = True
-                                break
-                            if time.monotonic() > deadline:
-                                break
-                    if not acked:
-                        self.assembler._problem(LINK, "the board did not acknowledge capstop")
-                except (LinkError, protocol.ProtocolError) as exc:
-                    self.assembler._problem(LINK, "link failed while stopping: %s" % exc)
+            with tempfile.TemporaryFile() as pending:
+                if self.running:
+                    if self._receiver is not None:
+                        self.stop_diagnostics['receiver_at_request'] = self._receiver.status()
+                    started = time.monotonic()
+                    try:
+                        self.client.capture_stop()
+                        self.stopping = True
+                        deadline = time.monotonic() + STOP_DRAIN_S
+                        while time.monotonic() < deadline and not self.stop_diagnostics['ack_received']:
+                            for kind, payload in self._items():
+                                if kind == "chunk":
+                                    if self.recorder is not None:
+                                        self.recorder.write(payload)
+                                    pending.write(struct.pack('<I', len(payload)))
+                                    pending.write(payload)
+                                    self.stop_diagnostics['drained_chunks'] += 1
+                                    self.stop_diagnostics['drained_bytes'] += len(payload)
+                                elif kind == "ack":
+                                    self.stop_diagnostics.update(ack_received=True, acknowledged=bool(payload))
+                                    if not payload:
+                                        self.assembler._problem(LINK, "the board rejected capstop")
+                                    break
+                                if time.monotonic() > deadline:
+                                    break
+                        self.stop_diagnostics['ack_wait_s'] = time.monotonic() - started
+                        if not self.stop_diagnostics['ack_received']:
+                            self.assembler._problem(LINK,
+                                "the board did not acknowledge capstop within %.1f s (drained %d chunks, %d bytes)" %
+                                (STOP_DRAIN_S, self.stop_diagnostics['drained_chunks'], self.stop_diagnostics['drained_bytes']))
+                    except (LinkError, protocol.ProtocolError) as exc:
+                        self.stop_diagnostics['ack_wait_s'] = time.monotonic() - started
+                        self.assembler._problem(LINK, "link failed while stopping: %s" % exc)
+                    if self._receiver is not None:
+                        self.stop_diagnostics['receiver_after_wait'] = self._receiver.status()
+                self.running = False
+                if self._receiver is not None:
+                    receiver_stop_attempted = True
+                    try:
+                        self._receiver.stop()
+                        receiver_stopped = True
+                    except LinkError as exc:
+                        self.assembler._problem(LINK, str(exc))
+                # Acquisition is over. Assembly/callback costs no longer consume
+                # the acknowledgement deadline or compete with the wire reader.
+                pending.seek(0)
+                decode_started = time.monotonic()
+                packets=[]
+                while length := pending.read(4):
+                    size = struct.unpack('<I', length)[0]
+                    payload=pending.read(size)
+                    if self.assembly_batch_chunks==1:self.assembler.feed_bytes(payload)
+                    else:
+                        packets.append(payload)
+                        if len(packets)>=self.assembly_batch_chunks:
+                            self.assembler.feed_many(packets);packets.clear()
+                self.assembler.feed_many(packets)
+                self.stop_diagnostics['decode_s'] = time.monotonic() - decode_started
             if not self.assembler.finished and not any(p.kind in (LINK, SESSION) for p in self.assembler.problems):
                 self.assembler._problem(GAP, "the capture ended without its final chunk")
         finally:
             self.running = False
-            receiver_stopped = True
-            if self._receiver is not None:
+            if self._receiver is not None and not receiver_stop_attempted:
                 try:
                     self._receiver.stop()
+                    receiver_stopped = True
                 except LinkError as exc:
-                    receiver_stopped = False
                     self.assembler._problem(LINK, str(exc))
             sha = self.recorder.close() if self.recorder is not None else ""
             self.closed = True

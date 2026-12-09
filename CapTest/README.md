@@ -183,15 +183,91 @@ It does not qualify or fit drift. No force appears before `t0`. The six plots sh
 the package sum and B/L/C/R/T contributions, using the same package gain. Gain
 status is calibrated, provisional or initial. Parameters stay frozen for the run.
 
+**Force Display sampling (slice 1a).** V1 and V2 now scan only the selected
+PZT's five routes on one ADC; Force Calibration still scans all 50. The display
+has its own **Sampling rate per route**, 0.5–20 kHz (default 0.6), and **SPI clock**
+(default 20 MHz), with the actual Teensy divider clock alongside it. **Advanced**
+contains gap (200 ns) and first-clock delay (25 ns). V1 shows those three timing
+values read-only from its capacitance-fit acquisition signature. V2 allows its
+own SPI and visibly warns per sensor outside the fit's `spi_hz_range`.
+**Per-tab acquisition timing (slice 1b).** The 7953 Settings tab no longer has
+SPI, gap, first-clock delay or park time. V1 Fit Auto and Manual, their tau_off
+controls, and Force Calibration each remember independent timing. Capacitance
+and off-state jobs send their selected SPI before measuring; the force-input
+signature comes from the capacitance measurement snapshot, including park time.
+Mixed timing in existing channel results is refused at force export; remeasure
+those channels with the same timing. Force Calibration keeps its 50-route scan;
+its package-measurement shortcut uses V1 Fit Manual timing and park time.
+Scope Test remembers its own SPI, gap, park and first-clock delay. V2 Fit remembers
+its SPI/lag matrix, first-clock delay and park frames; capv2 uses its mandatory
+guard and independent lags, with no separate gap or park-us command field. Scope
+and V2 Fit park on completion/cancellation and leave their clock in place; the
+next acquisition sets its own clock. Existing settings load, with legacy timing
+seeding the capacitance tabs. ADC124 Settings are unchanged. Calibration lag no
+longer sets the display rate.
+
+The rate maps to whole-microsecond lag using the calibration frame model with
+five routes and the actual SPI clock: `lag_us = round((1/rate - base_sweep_s)*1e6)`,
+clipped to 0–1,000,000 us. Limits apply to the requested rate; whole-us quantisation
+can put the achieved estimate slightly outside an endpoint (500 Hz requests give
+499.89 Hz at default timing). The timing panel shows requested
+and estimated achieved rate, sweep period, lag, predicted `T_l`/`T_m`, and each
+limit's reason. It refuses a request above the zero-lag sweep limit at the chosen
+SPI. Before Start, V2 checks each sensor's model `R_l` against the engine's
+`MAX_LEAK_RATIO = 0.02`; refusal names the sensor and its lowest valid rate. Start
+also checks again using the measured `capv2timing` delta, before `capstart`.
+The fit's `R_l` is an assumption, not a measured resistance.
+
+**Hardware verification is pending.** The 20 kHz ceiling is unverified for sustained
+streaming (about 200,000 sensor/Vmid samples/s); `OVERRUN`/`GAP` stops the run and
+appears explicitly in the status and saved error. The prescribed frame model
+predicts a 28.44 us zero-lag sweep at 20 MHz. The independent simulator measures
+13.2 us with its default overhead, because it uses 12 frames and 100 ns overhead
+rather than the rate label's 18 frames and 580 ns overhead. Neither number verifies
+the hardware sweep or throughput. After stopping, the timing panel and recording
+show per-route measured median `T_l` and `T_m` from timestamps beside predictions.
+Force Display processes queued hardware packets in bounded batches (up to 64)
+so one-packet-per-sweep streams can keep up with high visit rates. Every original
+packet is CRC-checked and recorded unchanged; suspicious batches fall back to
+individual validation with the same fault boundaries. Force Calibration retains
+its original assembly path. Live graphs refresh up to 20 times/s, independently
+of sampling rate; all samples still contribute to force and saved recordings.
+Frozen loading-rate indicators are computed once per run. This reduces software
+latency; live hardware press-to-display latency still needs verification.
+V1 and V2 display captures and exact saved replay were tested at 0.6 and 3 kHz.
+The same known weight at about 0.6, 3 and 10 kHz must still be checked on hardware
+to verify transfer of d33 from the 50-route calibration. Long unloaded recordings
+and settling defaults belong to subsequent slices; Start still uses 3 s / 2 s.
+
 **Fit drift** is optional and session-local. While stopped, select **Fit duration**
-10–600 s (default 30 s); capture lasts 3 s plus that duration. The report under the
+10–600 s (default 30 s); capture lasts 3 s plus that duration. At its end, the
+stream is stopped and its final packet and acknowledgement are drained before
+calculating the drift statistics. Acquisition keeps one history in the capture
+assembler instead of repeatedly copying the growing drift window. Stop drains
+raw packets to a temporary disk spool first, then decodes and validates them;
+CPU time spent decoding cannot consume the four-second acknowledgement deadline.
+Missing/rejected acknowledgements, missing final packets, CRC errors and gaps
+still invalidate the capture. The recording's `capture_stop` block reports queue
+sizes, drained packets/bytes and acknowledgement/decode timings. A failed fit is
+explicitly reported as discarded; its correction is not attached. The report under the
 button gives each route's force rate ± 1 SD and second-half minus first-half change,
 the package rate, `U_corr` and `R` over 60 s, the halves bound `D_pkg`, the noise walk
 and any gate note or warning. It reports and does not gate. Opening a saved drift-fit
 recording shows the same report. Calibration drift is never
 borrowed by display. Basis, gain, polarity, scan or gate changes invalidate an
-attachment; disconnect clears the session cache. A cancelled fit keeps the previous
-fit. With a gate on, each route is judged on its own: a route whose gate is rarely
+attachment. **Use saved drift fit** is checked by default: after restart or
+reconnect, the latest valid matching drift-fit recording is rediscovered. The
+label shows its age and source filename. A fresh session fit takes priority;
+unchecking saved reuse prevents disk attachment and does not discard a fresh
+session fit. Fit drift remains available to measure again. Physical drift may
+change even with matching parameters; there is no automatic expiry threshold.
+Only current-format, intact, completed successful fits with usable corrections
+are reused; skipped invalid/obsolete candidates are reported in the label tooltip.
+Applying saved statistics needs only the self-contained JSON; reopening full
+recordings still needs their raw companions. Source files are never rewritten.
+New recordings save fit source, content identity and age at Start. V2 rebases the
+fit to the new baseline. Reopened recordings keep their own saved correction.
+A cancelled fit keeps the previous fit. With a gate on, each route is judged on its own: a route whose gate is rarely
 open, or whose fit fails, is left uncorrected (rate 0, no rebasing term) and the
 other routes keep their correction. A correction passes its held-out second half
 when the leftover drift is within the error budget, or when that half shows real
@@ -227,15 +303,18 @@ and voltage extrapolation warn; nonpositive `C_d` over the ADC span disables a
 source. V1 `Tc`/`Toff` arithmetic stays unchanged.
 
 Stop automatically saves raw `.cap`/`.npz`, force/drift `.csv` and
-`captest-force-display-2` `.force.json` under `Results/TestBoard_7953/force_display/`.
+`captest-force-display-3` `.force.json` under `Results/TestBoard_7953/force_display/`.
 The JSON freezes method, gate, labels, timing, baseline, `t0`, seeds, fit age,
-rebasing delta and zeroed counts. CSV preserves force columns and adds drift
+rebasing delta and zeroed counts. Its `sampling` block records requested/estimated
+achieved rate, per-route predicted timing and measured medians. Earlier display
+recording formats are obsolete and are refused without migration. CSV preserves force columns and adds drift
 columns; the seed rows are zero and `F + F_drift` reconstructs parameter force.
 **Open recording** uses those saved decisions exactly. **Save display** adds a PNG
 and graph view. Keep companion files together. Follow live and Visible history
 only affect the view. Faults retain the last intact prefix and the faulty raw data.
-Filtered force capture streams the package plus the final physical scan route,
-while retaining the complete scan order; older firmware streams the whole scan.
+Force Display scans and streams just the five package routes. Force Calibration
+retains the 50-route scan and streams the package plus its final sweep-boundary
+route when filtering is available; older firmware streams its whole scan.
 Hardware validation of timing equivalence, array swaps and the statistical defaults
 remains pending. The five recorded simulation deviations in the force plan remain
 expected failures; no defaults were tuned to hide them.

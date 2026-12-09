@@ -1,12 +1,13 @@
 # CapTest TestBoard_7953 Force Display (V1 and V2): sampling rate, R_l and settled V_inf
 
-Status: **Proposed 2026-12-08. Not implemented.** Plan only. All open questions were answered by the user on 2026-12-08 (D1-D8 below). Numeric defaults of step 3 are still provisional until the section 5 recordings exist.
+Status: **Slices 1a and 1b plus saved drift-fit reuse implemented 2026-12-08; full regression validation complete. Hardware review pending; slices 2–4 not started.** All open questions were answered by the user on 2026-12-08 (D1-D8 below). Numeric defaults of step 3 are still provisional until the section 5 recordings exist.
 
 Decisions in force (user, 2026-12-08):
 
 - **D1 Scan:** Force Display scans only the displayed PZT's routes, so it can reach higher rates (section 1.2).
 - **D2 `park_us`:** it does not enter any V2 or force calculation. It moves out of Settings into the tabs that use it (section 1.4).
 - **D3 Lowest rate:** 500 Hz, for V1 and V2. The leak approximation stays; no exact leak term is planned (section 1.3).
+- **D9 Highest rate:** 20 kHz, for V1 and V2 (section 1.3).
 - **D4 R_l:** Force Display takes one R_l per sensor. The R_l fit (step 4) fits each sensor. Combining values is a later decision.
 - **D5 Partial package:** a PZT can be displayed with sensors missing, provided at least one sensor has a usable fit. The graph shows every missing sensor as not measured, and the total is marked partial (section 3.4).
 - **D6 Saved V_inf:** V_inf is saved to disk. It is keyed only by what changes the measured voltage (section 3.1), not by d33, R_l, gates or the fitted parameters. A new measurement shows the difference from the last saved one.
@@ -38,7 +39,7 @@ So the problem lies in the display baseline timing and in the leak assumption at
 
 ### 1.1 Controls (Force Display tab, V1 and V2)
 
-- **Sampling rate (kHz)**, meaning the per-route visit rate. Range 0.5 kHz (D3) up to the measured maximum (1.3). Default 0.6 kHz, which is close to today's ~603.5 Hz, but now with the 5-route scan.
+- **Sampling rate (kHz)**, meaning the per-route visit rate. Range 0.5 kHz (D3) to 20 kHz (D9, 1.3). Default 0.6 kHz, which is close to today's ~603.5 Hz, but now with the 5-route scan.
 - **SPI clock (MHz)**, default 20. The rate the board actually runs is shown next to it (Teensy divider), as the Settings tab does today.
 - **Read-only timing panel**, for the selected package:
   - sweep period;
@@ -66,10 +67,11 @@ So the problem lies in the display baseline timing and in the leak assumption at
 
 ### 1.3 Limits shown and enforced
 
-- **Maximum:** the lower of `1/base_sweep_s` and the highest rate the stream sustains without `OVERRUN`/`GAP` problems.
-  - At 10 kHz, 5 routes plus their Vmid samples are about 100,000 samples/s.
+- **Maximum: 20 kHz** per route (user, 2026-12-08), a fixed GUI ceiling for V1 and V2. The GUI also refuses a rate above `1/base_sweep_s` at the chosen SPI. That only binds at slow SPI clocks, since at 20 MHz the 5-route sweep allows roughly 40 kHz.
+  - For reference, the user reports about 80 kHz as the fastest single-channel rate at 20 MHz SPI (user-reported, not re-measured here).
+  - At 20 kHz, 5 routes plus their Vmid samples are about 200,000 samples/s.
   - `force_display_panel` already paces the stream at short lags (the comment about 50 us lag and sleeping after every 32 chunks).
-  - Slice 1a measures the sustained maximum on hardware at 20 MHz. The GUI upper bound is that value with a margin, recorded in the help text.
+  - Slice 1a checks on hardware that 20 kHz streams without `OVERRUN`/`GAP` problems. If it does not, the ceiling is lowered to the highest clean rate and recorded in the help text.
 - **Minimum (D3): 500 Hz**, a fixed GUI floor for V1 and V2. Lag at most `2 ms - base_sweep_s`.
 - **Leak check, kept as a safeguard:**
   - The engine refuses a V2 capture when `T_l/(R_l C_pz) > MAX_LEAK_RATIO` (0.02), because `force_gain` uses the linear leak term `T_l/C_pz` (`v2/force.py`).
@@ -118,6 +120,35 @@ So the problem lies in the display baseline timing and in the leak assumption at
   - the predicted T_l and T_m;
   - the measured median T_l and T_m.
 - The scan signature already changes with lag and SPI, so drift fits and V_inf records (step 3) from another rate are not reused.
+
+### 1.6 Saved drift-fit reuse (added by user, 2026-12-08)
+
+This addition supersedes the earlier force-display plan's session-only restriction.
+Before slice 1b, implement automatic reuse of the latest valid matching drift fit
+from the existing Force Display recording directory for both V1 and V2.
+
+- A checked-by-default **Use saved drift fit** preference controls reuse from disk.
+  A fresh successful session fit remains usable independently of this preference.
+  **Fit drift** always permits a new measurement; **Drift correction** still selects
+  the plotted view for the attached fit.
+- Validate the current recording format, JSON integrity hash, successful capture
+  and force flags, completed fitted outcome, at least one corrected route, finite
+  correction values, and the recomputed basis/drift key. Do not convert older formats.
+  The key retains method, electrical model/revisions, board/connector/array label,
+  polarity/leakage, scan/SPI/lag, gates, d33 and gain source. A changed key cannot
+  silently reuse a fit. Failed/obsolete/corrupt candidates are reported and skipped.
+- Reuse the fitted statistics stored in the self-contained recording JSON; raw
+  companion data are not required to apply an already validated fit. No source
+  recording is rewritten. Directory discovery is cached while files are unchanged.
+- Show fit age, filename/source and corrected positions. New recordings retain
+  the attached fit's source, content identity and age at Start. V2 retains its
+  existing rebasing to the newly measured baseline; a saved fit does not prove
+  unchanged physical drift. There is no invented expiry threshold.
+- Restart/reconnect clears session objects but permits rediscovery of a compatible
+  saved fit. A user can disable disk reuse or fit again. Reopened recordings keep
+  their own attached correction and never substitute a newer fit.
+- Test restart/reconnect reuse, V1/V2, mismatches, failed/corrupt/obsolete records,
+  user opt-out, source/age recording, exact replay and source immutability.
 
 ## 2. Step 2: R_l input in Force Display
 
@@ -285,7 +316,8 @@ V1 Force Display follows steps 1 and 3 exactly as V2. The only differences come 
 
 | Slice | Content | Depends on |
 |---|---|---|
-| 1a | Force Display, V1 and V2: 5-route scan of the displayed PZT, rate and SPI controls (V1 read-only SPI), lag mapping, timing panel, limits (500 Hz floor, measured throughput maximum), recording fields | none |
+| 1a | Force Display, V1 and V2: 5-route scan of the displayed PZT, rate and SPI controls (V1 read-only SPI), lag mapping, timing panel, limits (500 Hz floor, 20 kHz ceiling), recording fields | none |
+| reuse | Saved matching drift-fit reuse (1.6), age/source, user opt-out | 1a |
 | 1b | Remove SPI, gap, first-clock delay and `park_us` from Settings; per-tab controls everywhere; V2 SPI rule | 1a |
 | 2 | R_l per sensor, basis-hash change, leak-limit check, replay with R_l | 1a |
 | 3 | V1 and V2: Calc V_inf, settle detection, saved V_inf (shared, minimal key) with history and comparison, drift fit after V_inf, gated Start, hidden span, consistency check, partial package display | 1a, 2; defaults from section 5 |
@@ -301,5 +333,273 @@ All resolved 2026-12-08: Q1 (D1), Q2 (D2), Q3 (D3), Q4 (D4), Q5 (D5), Q6 (D6), Q
 
 Pending numbers, not decisions:
 
-- The sustained maximum rate (slice 1a, hardware).
+- Confirmation that 20 kHz streams cleanly (slice 1a, hardware).
 - The step-3 defaults W, d_min, s_max, A, `tol` and the timeout (section 5 recordings).
+
+
+## 8. Slice 1a implementation record (2026-12-08)
+
+Implemented only slice 1a. Force Display now owns its five-route scan and persisted
+rate/SPI/Advanced controls, with V1 timing fixed to the capacitance-fit signature.
+The timing panel separates predictions from post-run timestamp medians. V2 SPI
+range warnings and per-model R_l leak checks run before Start; the measured
+capv2timing delta is checked again before capstart. Stream faults are surfaced in
+the status and recording. Force Calibration retains its 50-route scan, Settings
+retains its timing fields, and firmware 1.12.0 is unchanged.
+
+The implementation is in `CapTest/captest/force_display_timing.py`,
+`force_display.py` and `force_display_panel.py`. The shared engine's
+`boards/testboard_7953/identity.py` registers `captest-force-display-3`; earlier
+display recording formats are refused without migration. The new recording's
+`sampling` block stores requested/estimated achieved rate, per-route predicted
+T_l/T_m and measured medians. README and Help describe the same behavior.
+
+Evidence from the real simulator capture/record/replay path (not hardware):
+
+| Method | Requested Hz | Estimated achieved Hz | Lag us | Measured visit Hz | Median T_m us | Median T_l us |
+|---|---:|---:|---:|---:|---:|---:|
+| V1 | 600 | 600.0816 | 1638 | 605.6202 | ~1.0000 | ~1650.2000 |
+| V2 | 600 | 600.0816 | 1638 | 605.6202 | ~0.9725 | ~1650.2275 |
+| V1 | 3000 | 2999.0403 | 305 | 3142.6776 | ~1.0000 | ~317.2000 |
+| V2 | 3000 | 2999.0403 | 305 | 3142.6776 | ~0.9725 | ~317.2275 |
+
+The frame model currently in Force Calibration gives **28.44 us**, rather than
+the plan's approximate 25 us, for five routes at default timing. The independent
+simulator's zero-lag capture measures **13.2 us**: it uses 12 frames per sweep and
+100 ns frame overhead, while the prescribed rate-label model uses 18 frames and
+580 ns overhead. The implementation retains the prescribed model, records both
+predictions and measurements, and does not retune the simulator to match it.
+The requested rate is bounded; the exact prescribed rounding can put the achieved
+estimate slightly outside an endpoint (499.89 Hz for a 500 Hz request at defaults).
+
+Tests specifically cover rate/lag mapping and quantisation, fixed and slow-SPI
+limits, five-route contents, V1 read-only schedule, V2 SPI range warnings,
+pre-start per-sensor leak refusal, timing recording fields, exact replay at two
+rates for each method, and explicit GAP/OVERRUN failures at a 20 kHz request.
+Existing display tests were updated where they asserted a 50-route scan, an
+inherited calibration lag, or six streamed routes; the V2 startup/replay fixture
+now uses a five-route scan. Their force, leakage, integrity and replay checks are
+retained. No tests were weakened or newly skipped.
+
+Hardware still must establish the maximum sustained clean rate (including whether
+the 20 kHz request is sustainable), the actual five-route base sweep, and d33
+transfer from the 50-route calibration using one known weight at several rates
+(section 5). The 20 kHz ceiling and both sweep predictions remain unverified on
+hardware. Slice 1b waits for the user's review and hardware test of this slice.
+No behavior outside slice 1a was changed. The V2 SPI rule and the fit-model R_l
+preflight are included here as explicitly requested by the implementation task;
+R_l input controls and the other later-slice workflows are not implemented.
+
+Final validation on the completed slice:
+
+- `python -m pytest CapTest/tests -q -rs --junitxml=<temporary report>`:
+  **1009 passed, 13 skipped, 5 xfailed, 0 failed** (842.59 s).
+  The 13 unchanged Bash dry-run checks skip because Bash is unavailable. There
+  were 86 warnings: JUnit xunit2/record_property compatibility warnings and existing
+  pyqtgraph default-value deprecations. No test outcomes were changed for warnings.
+- `python -m pytest pzt-force-engine/tests -q`: **129 passed, 0 failed** (4.36 s).
+- Combined: **1138 passed, 13 skipped, 5 xfailed, 0 failed**. All 29 new tests pass.
+  Relative to the earlier 1122-pass run, 29 tests were added and 13 existing Bash
+  checks are skipped in this environment, accounting for the net increase of 16.
+- The focused display/GUI checks and an offscreen GUI preview also passed.
+  Python compilation and `git diff --check` passed. Each edited file retains its
+  original working-tree line endings; the LF plan and V2 display test stay LF.
+- No commit or push was made. Hardware was not exercised.
+
+
+### Slice 1a follow-up: drift-fit stop timeout (2026-12-08)
+
+The user reported repeated `LINK: the board did not acknowledge capstop` errors
+at a requested 4.8 kHz / 60 s V2 drift fit. Both calculations completed but were
+not attached because the captures lacked a validated stop handshake. A subsequent
+ordinary display capture at the same rate stopped cleanly. The original failed
+capture's 342,672 packets have consecutive sequence numbers, valid CRCs and no
+overrun flags, but no final packet. The latest failed recording was also refitted
+offline without changing it: all five drift rates match the saved rates exactly.
+This verifies the numerical fit, not the lost hardware stop response.
+
+A deterministic regression reproduced the identical capstop error with a stop
+response available: the host's four-second stop deadline included decoding the
+backlog before reaching that response. A second regression demonstrated that
+statistics were calculated before capture was stopped. These host defects are
+fixed; the saved hardware records do not establish exactly how much each
+contributed to the observed timeout.
+
+- Force Display now collects the fixed drift window, stops capture, then computes
+  the same statistics from the final arrays. After baseline freeze, it avoids
+  repeatedly concatenating the entire growing window while streaming.
+- Stop drains raw packets to a temporary disk spool through the final response
+  before assembling them, keeping memory bounded. Decode/callback time no longer
+  consumes the handshake deadline. The final packet, acknowledgement and every
+  CRC/sequence check remain required; corrupt or incomplete captures still fail.
+- Display recordings add `capture_stop` diagnostics (queue sizes, raw drain
+  counts/bytes and acknowledgement/decode times). The UI explicitly says a fit
+  was discarded when capture/recording fails.
+- `CapTest/captest/capture.py`, `force_startup.py`, `force_display.py` and
+  `force_display_panel.py` implement the fix. New regressions are in
+  `test_drift_capture_stop.py` and `test_gui_drift_capture_stop.py`.
+- The shared stop/drain correction also applies to Force Calibration and other
+  capture clients; their numerical behavior, scans and qualification rules are
+  unchanged. This is the necessary shared-path effect of this follow-up fix.
+- Firmware remains frozen; no old result is rewritten or attached as a valid fit.
+  The application must be restarted to load the fix. Hardware confirmation of
+  the repeated failing workflow is still required.
+
+
+Follow-up validation on the final files:
+
+- Regressions initially failed with the original code: slow queued decoding
+  produced the exact capstop timeout despite an available stop response, and
+  statistics ran while acquisition was active. Both now pass.
+- The six focused stop/deferred-fit regressions pass. They also reject missing
+  acknowledgements, missing final packets and negative acknowledgements, verify
+  exact deferred/immediate numerical equivalence, and check bounded drift-history
+  retention while acquiring.
+- The real Qt-worker simulator workflow at requested 4.8 kHz / 60 s passes: its
+  clean fit enables Drift correction immediately and attaches to the next Start.
+- `python -m pytest CapTest/tests -q -rs -o junit_family=legacy
+  --junitxml=<temporary report>`: **1016 passed, 13 skipped, 5 xfailed, 0 failed**
+  (911.97 s). The 13 unchanged Bash checks skip because Bash is unavailable;
+  75 existing pyqtgraph deprecation warnings remain.
+- `python -m pytest pzt-force-engine/tests -q`: **129 passed, 0 failed** (3.50 s).
+  Combined: **1145 passed, 13 skipped, 5 xfailed, 0 failed**. All seven added
+  follow-up regression cases pass.
+- Offline refit of `A1_PZT6_20261208T213301Z_2ba18e.force.json` and its unchanged
+  companion samples took about 0.56 s for the numerical analysis. All five fitted
+  drift rates exactly equal the saved rates; no old result was rewritten.
+- Python compilation, whitespace checks and original line-ending checks pass.
+  No commit or push was made. The fix still needs the user's hardware retry
+  after restarting CapTest; no later implementation slice was started.
+
+
+### Slice 1a follow-up: live-display latency (2026-12-08)
+
+After the stop fix, the user reported delayed press response at a 4.8 kHz request.
+The new diagnostics confirm real host backlog: the two clean display recordings
+`A1_PZT6_20261208T224404Z_295fea` and `A1_PZT6_20261208T224446Z_78f0b2` had
+30,991 and 10,904 queued packets at Stop (roughly 6.1 and 2.2 s of this stream).
+Their stop acknowledgements now arrived in 32 and 16 ms; their saved captures
+are valid. The older stop-timeout failure is therefore distinct from this live
+processing delay.
+
+Profiling identified per-packet NumPy assembly as the main cost: this hardware
+usually sends one packet per sweep, about 5,050 packets/s. Force Display now opts
+into bounded 64-packet processing batches. Each original packet is decoded and
+CRC-checked, raw bytes are saved unchanged, and only clean consecutive compatible
+packets share the vectorized assembly. The first packet establishes its original
+Vmid reference and time epoch. Any header/sequence/boot/session/flags/tag/reset/
+timestamp concern falls back to the original individual path, retaining exact
+problem reports and intact-prefix callback boundaries. Force Calibration and
+other clients keep the default individual assembly behavior.
+
+Live frames now refresh every 50 ms rather than 250 ms. The GUI caches the frozen
+per-run loading-rate indicator, reuses the run backend for gate labels, and avoids
+queuing unchanged status messages on each poll. There is no sample dropping,
+averaging, force-model change, firmware change or result-file migration.
+
+Evidence (offline and paced replay, not live hardware validation):
+
+- On a 20,000-packet prefix from the actual hardware recording, individual assembly
+  took 2.2521 s and batching 0.1585 s (~14.2x faster). Every decoded sample array
+  is exactly equal, including timestamps.
+- The full V2/drift accumulation plus 581 live-frame snapshots processed the
+  29.4682 s / 148,892-sweep / 148,868-packet recording in 7.9448 s (~3.71x real-time
+  headroom, excluding serial I/O and GUI painting). Parameter, drift and corrected
+  forces are bit-identical to full replay.
+- A paced replay of 12,000 real packet bytes at 5,050 packets/s, through the real
+  background receiver and Force Display processing, had at most 192 packets of
+  processing backlog and 88.7 ms age of the latest published force frame. Its
+  capture and stop handshake were valid. This is a short host benchmark, not a
+  hardware press-to-screen measurement or a sustained-throughput ceiling.
+- New tests in `test_capture_batching.py`, `test_live_display_latency.py` and
+  `test_gui_live_display_latency.py` cover exact data/force/drift replay, 13 fault
+  classes and counter wraps, callback-prefix equality, raw recording bytes,
+  fast refresh, cached indicators and status coalescing.
+- Hardware still needs a long live run at the same requested 4.8 kHz, checking
+  press response and the final receive-queue diagnostics after restarting CapTest.
+
+
+Latency follow-up validation on the final files:
+
+- Focused capture, force/replay, stop, batching and GUI checks: **84 passed**.
+- `python -m pytest CapTest/tests -q -rs -o junit_family=legacy
+  --junitxml=<temporary report>`: **1036 passed, 13 skipped, 5 xfailed, 0 failed**
+  (807.96 s). The 13 skips are unchanged Bash checks because Bash is unavailable;
+  75 existing pyqtgraph deprecation warnings remain.
+- `python -m pytest pzt-force-engine/tests -q`: **129 passed, 0 failed** (3.87 s).
+  Combined: **1165 passed, 13 skipped, 5 xfailed, 0 failed**. All 20 newly added
+  latency/batching regression cases pass; existing tests were not weakened.
+- Original line endings, Python compilation and `git diff --check` pass.
+  No commit or push was made. CapTest must be restarted to load the changes.
+  Sustained live hardware press-to-display latency still needs confirmation.
+
+
+### 2026-12-08: saved drift-fit reuse and slice 1b
+
+User authorized saved drift-fit reuse (section 1.6), then the next original phase,
+slice 1b. Implemented JSON validation/discovery with latest matching fit selection,
+fresh session priority, persisted opt-out, age/source display and recording, and
+V1/V2 exact replay coverage. Existing format-3 display fits are discoverable;
+older formats are reported obsolete without migration. No source is rewritten.
+
+The 7953 Settings form no longer exposes SPI/gap/first-clock delay/park. Independent
+remembered controls now belong to V1 Fit Auto and Manual, each Off-state panel,
+Force Calibration and the existing Force Display workflow. Capacitance/Off-state
+jobs send their own SPI before acquisition. Exports use the frozen capacitance
+snapshot, retain park in the signature, and check raw burst headers before adding
+results so mixed timing cannot be relabelled. The calibration shortcut to measure
+electrical inputs explicitly uses Manual timing; streaming uses calibration timing
+and still scans 50 routes. Legacy settings seed capacitance timing; ADC124 is unchanged.
+
+Scope has a first-clock-delay control and remembered timing. V2 remembers its
+SPI/lag matrix, first-clock delay and park frames. Protocol inventory found capv2
+has mandatory guard plus independent Lag_m/Lag_l, with no separate gap_ns or
+park_us field: those existing controls retain their meaning; no firmware change
+or artificial command field was added. Scope/V2 leave their clock on completion
+and cancellation, with the board parked; the next workflow sets its own SPI.
+This intentionally replaces restoring the removed global setting.
+
+Existing GUI tests changed only their moved-widget/persisted-state expectations
+and the explicit removal of global SPI restoration. New tests cover independent
+tab snapshots, legacy settings, persistence, worker locking, actual measurement
+SPI/gap/first-clock-delay/park, unchanged calibration scan size, exports after
+another workflow, mixed raw timing refusal, Off-state timing and Scope commands.
+Full-suite results will be recorded after the final run. Hardware timing and
+physical saved-fit stability remain unverified here; firmware stays at 1.12.0.
+
+Validation follow-up: the first full run was 1075 passed, 2 failed, 13 skipped,
+5 xfailed (1090.24 s). One failure was the intentionally removed Settings SPI
+widget still referenced by a Scope GUI test; its actual-divider assertions now
+use the Manual timing panel, and Scope assertions remain. The other was the
+existing 90 s wall-time bound for the 60 s / 4.8 kHz virtual-clock drift workflow;
+the saved fit itself was valid. The worker no longer adds a 2 ms wall-time pause
+on each virtual-clock drift poll. It still yields, keeps every simulated visit,
+and retains pacing for interactive/real-clock simulation and the hardware path.
+No timeout or integrity assertion was relaxed. The focused follow-up was 35
+passed in 80.11 s; the long workflow call took 70.87 s. An earlier isolated run
+before the pacing change passed in 85.59 s. Exploratory combined Qt runs also
+hit a Windows native access violation; repeated GUI checks passed (69 tests,
+then 43 after the scrolling fix). Final full coverage is being rerun as two
+disjoint file groups, with every collected test included.
+
+Final validation on the frozen implementation:
+
+- Full CapTest coverage rerun as two disjoint file groups via `python` and
+  `pytest.main`, equivalent to `python -m pytest` with those file lists:
+  571 passed / 4 xfailed (473.72 s), and 506 passed / 13 skipped / 1 xfailed
+  (511.64 s). **Combined: 1077 passed, 13 skipped, 5 xfailed, 0 failed**.
+  The 13 skips are unchanged Bash-unavailable flashing tests; all 75 warnings
+  are the existing pyqtgraph deprecations. JUnit case identities were compared
+  to the original full collection: all 1095 cases included exactly once, with
+  zero missing/extra cases and no failures/errors. Both previously failing
+  tests passed in this full rerun; the 90 s bound remains unchanged.
+- Full pzt-force-engine: **129 passed** (4.23 s).
+- Total passing tests across both suites: **1206**. No firmware changes, result
+  migration, commit or push. `compileall` and `git diff --check` passed; the
+  existing CRLF/LF working-tree conventions were retained. Auto/Manual controls
+  were visually inspected offscreen; scrolling keeps the taller timing forms
+  reachable and the Off-state fields at their normal height.
+- Hardware still needs the sustained streaming ceiling, five-route base sweep,
+  known-weight/d33 comparison at several rates, per-tab timing review and saved
+  drift-fit stability across real reconnects. R_l and settled-V_inf defaults
+  remain the later slices' work. Slices 2–4 have not started.

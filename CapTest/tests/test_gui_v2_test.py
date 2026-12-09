@@ -125,7 +125,7 @@ def test_run_plots_compare_and_refit(win, tmp_path):
     assert wait_for(win, lambda: win.worker is None and not panel.is_busy())
     session = panel.session
     assert session is not None and (2, 5) in session.fits, panel.message_label.text()
-    assert win.sim_device.spi_clock_hz == win.settings.spi_clock_hz          # restored
+    assert win.sim_device.spi_clock_hz == panel.conditions()[-1].command_spi_hz  # each tab sets its own clock
     assert Path(session.folder, "session.json").is_file()
 
     # A per-record view: both reference lines in the legend with values and units.
@@ -238,4 +238,4 @@ def test_cancel_during_a_long_vmid_wait(win):
     assert wait_for(win, lambda: win.worker is None and not panel.is_busy())
     assert win.sim_device.parked and not win.sim_device.v2.busy()
     assert "did not complete" in panel.message_label.text()
-    assert win.sim_device.commands[-1].startswith("spiclock")      # SPI restored after the cancellation
+    assert win.sim_device.commands[-1] == "capabort"  # parked; next acquisition sets its own SPI

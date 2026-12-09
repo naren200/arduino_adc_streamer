@@ -111,14 +111,14 @@ def test_stop_leaves_board_parked(window):
 
 
 def test_settings_round_trip_and_discharge_check(window, tmp_path):
-    window.s_gap.setValue(300)
+    window.acquisition_controls['capacitance_auto'].widgets['gap_ns'].setValue(300)
     window.s_vs0.setValue(0.05)
     window.bias_table.item(0, 1).setText("999000")
     s = window.collect_settings()
-    assert s.gap_ns == 300 and s.v_s0 == pytest.approx(0.05) and s.bias["1:0"] == 999000
+    assert s.acquisition_timing['capacitance_auto']['gap_ns'] == 300 and s.v_s0 == pytest.approx(0.05) and s.bias["1:0"] == 999000
     s.save(tmp_path / "s.json")
     window.apply_settings(type(s).load(tmp_path / "s.json"))
-    assert window.s_gap.value() == 300
+    assert window.acquisition_controls['capacitance_auto'].widgets['gap_ns'].value() == 300
     window.discharge_edit.setText("2:0")
     assert window.run_discharge_check()
     assert window.wait_idle()

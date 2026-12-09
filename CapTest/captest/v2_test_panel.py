@@ -49,8 +49,8 @@ class V2TestPanel(QtWidgets.QWidget):
         self.progress_text.connect(self._show_message)
         self._build_controls()
         self._build_workspace()
-        self._building = False
         self.apply_preset("production")
+        self._building = False
         self.refresh_state()
 
     # ------------------------------------------------------------------------------ controls
@@ -171,6 +171,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.park_spin = QtWidgets.QSpinBox()
         self.park_spin.setRange(16, 1024)
         self.park_spin.setValue(64)
+        self.park_spin.valueChanged.connect(self.update_preview)
         self.park_spin.setSuffix(" frames")
         self.fcd_spin = QtWidgets.QSpinBox()
         self.fcd_spin.setRange(0, 1000)
@@ -438,6 +439,27 @@ class V2TestPanel(QtWidgets.QWidget):
             out.append(vt.Condition(spi, lag_m, lag_l, scenario))
         return vt.build_matrix(out)
 
+    def _remember_timing(self):
+        if self._building:return
+        self.window.settings.acquisition_timing['v2_test'] = dict(
+            conditions=[dict(spi_hz=c.spi_hz, lag_m_us=c.lag_m_us, lag_l_us=c.lag_l_us,
+                             scenario=c.scenario) for c in self.conditions()],
+            first_clock_delay_ns=self.fcd_spin.value(), park_frames=self.park_spin.value())
+
+    def apply_settings(self, settings):
+        saved = settings.acquisition_timing.get('v2_test', {})
+        self._building = True
+        self.fcd_spin.setValue(saved.get('first_clock_delay_ns', 25))
+        self.park_spin.setValue(saved.get('park_frames', 64))
+        self.matrix.setRowCount(0)
+        conditions = saved.get('conditions')
+        self._building = False
+        if conditions is None:
+            self.apply_preset('production')
+        else:
+            for condition in conditions:self._append_row(vt.Condition(**condition))
+        self.update_preview()
+
     def setup(self) -> vt.V2TestSetup:
         settling = vt.SettlingCriteria(window_samples=int(self.window_spin.value()))
         return vt.V2TestSetup(routes=self.routes(), conditions=self.conditions(), repeats=int(self.repeats_spin.value()),
@@ -450,6 +472,7 @@ class V2TestPanel(QtWidgets.QWidget):
     def update_preview(self) -> None:
         if self._building:
             return
+        self._remember_timing()
         setup = self.setup()
         self.matrix.blockSignals(True)
         seen = {}
@@ -537,7 +560,8 @@ class V2TestPanel(QtWidgets.QWidget):
                        *self.preset_buttons.values(), self.add_row_button, self.remove_row_button,
                        self.clear_rows_button, self.repeats_spin, self.rest_spin, self.window_spin, self.park_spin,
                        self.fcd_spin, self.duty_spin, self.max_time_spin, self.r_l_spin, self.pilot_check):
-            widget.setEnabled(not running)
+            widget.setEnabled(not running and not (self.window.worker is not None and self.window.worker.isRunning())
+                              and not self.window.is_force_busy())
 
     def _show_message(self, text: str) -> None:
         self.message_label.setText(text)
@@ -591,13 +615,12 @@ class V2TestPanel(QtWidgets.QWidget):
                                array_labels=w.settings.array_labels, origin="simulated" if w.sim_check.isChecked() else "hardware")
         for snap in self.loaded.values():
             session.set_loaded(snap)
-        restore = int(w.settings.spi_clock_hz)
         bias = self.bias_for
         panel = self
 
         def job(measurement):
             result=vt.run_session(measurement.client, session, clock=measurement.clock, bias_lookup=bias,
-                                  restore_spi_hz=restore, log=measurement.on_log,
+                                  log=measurement.on_log,
                                   progress=lambda d, t, text: panel.progress_text.emit("%d/%d  %s" % (d, t, text)),
                                   should_stop=measurement.should_stop, on_transient=panel.transient_ready.emit,
                                   on_fit=lambda route, fit: panel.fit_ready.emit(route, fit), fit_modes=modes)
@@ -615,7 +638,7 @@ class V2TestPanel(QtWidgets.QWidget):
         self.session = session
         self.running = "survey" if survey_adc is not None else "run"
         self.view_combo.clear()
-        if not w.start_job(job):
+        if not w.start_job(job, acquisition='v2_test'):
             self.running = None
             self._show_message("Could not start: the board is busy or not ready.")
             self.refresh_state()
@@ -1023,17 +1046,16 @@ class V2TestPanel(QtWidgets.QWidget):
         w = self.window
         session = self.session
         current = self.bias_for(*snap.route)
-        restore = int(w.settings.spi_clock_hz)
         panel = self
 
         def job(measurement):
             return vt.measure_and_compare(measurement.client, session, snap, cond, clock=measurement.clock,
-                                          restore_spi_hz=restore, log=measurement.on_log,
+                                          log=measurement.on_log,
                                           should_stop=measurement.should_stop, on_transient=panel.transient_ready.emit,
                                           current_r_m=current)
 
         self.running = "compare"
-        if not w.start_job(job):
+        if not w.start_job(job, acquisition='v2_test'):
             self.running = None
             self._show_message("Could not start: the board is busy or not ready.")
             self.refresh_state()

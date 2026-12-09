@@ -67,7 +67,12 @@ def test_window_is_generated_from_the_descriptor(window):
     assert window.discharge_edit.text() == driver.discharge_check["default_channel"]
     assert window.s_vref.value() == pytest.approx(driver.vref)
     low, high, default = driver.spi_range
-    assert (window.s_clock.minimum(), window.s_clock.maximum(), window.s_clock.value()) == (low, high, default)
+    if driver.id == 'TestBoard_7953':
+        clock = window.acquisition_controls['capacitance_manual'].spi_spin
+        assert (clock.minimum(), clock.maximum(), clock.value()) == (low / 1e6, high / 1e6, default / 1e6)
+        assert 'spi_clock_hz' not in window._field_names
+    else:
+        assert (window.s_clock.minimum(), window.s_clock.maximum(), window.s_clock.value()) == (low, high, default)
     assert window.auto_per_address.isVisibleTo(window) == (driver.id == "TestBoard_ADC124")
 
 

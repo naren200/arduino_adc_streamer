@@ -372,10 +372,11 @@ def test_gui_shows_real_spi_clock():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     win = gui.MainWindow()
     try:
-        win.s_clock.setValue(100_000)
-        assert "933.85 kHz" in win.spi_actual_label.text()
-        win.s_clock.setValue(20_000_000)
-        assert win.spi_actual_label.text() == "runs at 20 MHz"
+        timing = win.acquisition_controls['capacitance_manual']
+        timing.spi_spin.setValue(0.1)
+        assert "0.933852 MHz" in timing.actual_label.text()
+        timing.spi_spin.setValue(20)
+        assert timing.actual_label.text() == "runs at 20 MHz"
         panel = gui.ScopeTestPanel(win) if hasattr(gui, "ScopeTestPanel") else None
         if panel is None:
             from captest.scope_test_panel import ScopeTestPanel

@@ -24,7 +24,7 @@ from . import capture as capture_module
 from . import force_calibration as fc, force_export, force_model as fm, force_session, sensor_groups
 from . import settings as settings_module, force_estimates, force_zero
 from . import offstate, offstate_run
-from . import force_sources, force_controls
+from . import force_sources, force_controls, protocol
 
 PLOT_REFRESH_MS = 100
 MAX_PLOT_POINTS = 1500
@@ -175,6 +175,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
 
         force_controls.install(self,layout,"calibration")
+        self.timing_controls=self.window._acquisition_form(layout,'force_calibration',park=False,
+            changed=self._configuration_changed)
         inputs = QtWidgets.QGroupBox("1. Electrical inputs of the package")
         form = QtWidgets.QGridLayout(inputs)
         self.array_combo = QtWidgets.QComboBox()
@@ -517,6 +519,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.lag_spin.valueChanged.connect(self.update_rate_label)
         self.array_combo.currentIndexChanged.connect(self._array_changed)
         self.pzt_combo.currentIndexChanged.connect(self._group_changed)
+        self.measure_button.setToolTip('Measure capacitance using the V1 Fit - Manual acquisition timing and park controls.')
         self.measure_button.clicked.connect(self.measure_package)
         self.add_button.clicked.connect(self.add_results_to_file)
         self.load_inputs_button.clicked.connect(self.load_inputs_dialog)
@@ -677,7 +680,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.refresh_state()
 
     def _context_key(self):
-        return (tuple(sorted(self.window.settings.array_labels.items())), self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
+        return (tuple(sorted(self.timing_controls.values().items())),tuple(sorted(self.window.settings.array_labels.items())), self.group_id(), self.lag_spin.value(), self.d33_spin.value(), self.repeats_spin.value(),
                 self.hold_spin.value(), self.instance(), self.workflow_check.isChecked(), self.guard_spin.value(),
                 self.masses_edit.text().strip(), tuple(self.relative_polarity_values().values()), self.off_leakage_spin.value(), self.method_combo.currentText(), self.gate_spin.value(), self.center_gate_spin.value())
 
@@ -851,6 +854,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
         self.clear_displays()
         if self.controller is None:
             self.steps_table.setRowCount(0)
+        self.update_rate_label()
         self.refresh_state()
 
     def _run_analysis(self, operation, completed):
@@ -922,8 +926,8 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
 
     def update_rate_label(self) -> None:
         """Estimated sweep period and USB data rate for the chosen added lag."""
-        st = self.window.settings
-        frame = 16.0 / float(st.spi_clock_hz) + st.gap_ns * 1e-9 + FRAME_EXTRA_S
+        st = self.window.acquisition_settings('force_calibration')
+        frame = 16.0 / protocol.actual_spi_hz(st.spi_clock_hz) + st.gap_ns * 1e-9 + FRAME_EXTRA_S
         sweep_s = (2 * ROUTES_IN_SCAN + 8) * frame + self.lag_spin.value() * 1e-6
         rate = 1.0 / sweep_s
         ctl = self.controller
@@ -1109,7 +1113,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             if previous is None and path.exists():
                 previous = force_export.ForceInputs.load(path, self.group_map)
             inputs, changed = force_sources.merge_measurements(
-                previous, results, self.group_map, self.window.settings,
+                previous, results, self.group_map, self.window.session.settings,
                 board_instance=self.instance(), simulated=self.window.sim_check.isChecked(),
                 firmware=self._firmware_info(), boot_id=self.window.session.boot_id)
             if not changed:
@@ -1146,11 +1150,15 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             return False
         group = self.group_map.get(gid)
         self.window.append_log("Measuring %s (%d routes)" % (gid, len(group.refs)))
-        return self.window.start_job(lambda s: s.run_manual(list(group.refs)))
+        return self.window.start_job(lambda s: s.run_manual(list(group.refs)), acquisition='capacitance_manual')
+
+    def _measurement_settings(self):
+        return getattr(self.window, '_capacitance_settings',
+                       self.window.session.settings if self.window.session else self.window.settings)
 
     def _new_inputs(self) -> force_export.ForceInputs:
         return force_export.ForceInputs.new(
-            self.group_map, self.window.settings, board_instance=self.instance(),
+            self.group_map, self._measurement_settings(), board_instance=self.instance(),
             simulated=bool(self.window.sim_check.isChecked()),
             firmware=self._firmware_info())
 
@@ -1175,7 +1183,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             if not chosen:
                 return False
             target = Path(chosen)
-        settings = self.window.settings
+        settings = self._measurement_settings()
         try:
             forces = (force_export.ForceInputs.load(target, self.group_map) if target.exists()
                       else self._new_inputs())
@@ -1292,7 +1300,7 @@ class ForceCalibrationPanel(QtWidgets.QWidget):
             return False
         try:
             self.controller = force_session.ForceCalibrationController(
-                self.forces, self.group_map, gid, self.window.session.client, self.window.settings,
+                self.forces, self.group_map, gid, self.window.session.client, self.window.acquisition_settings('force_calibration'),
                 d33_initial=self.d33_spin.value() * 1e-12, scan_lag_us=self.lag_spin.value(),
                 off_leakage_pc_per_s=self.off_leakage_spin.value() if self.method_combo.currentText()=="V1" else 0,
                 gate_threshold=self.gate_spin.value(), center_gate_threshold=self.center_gate_spin.value(),

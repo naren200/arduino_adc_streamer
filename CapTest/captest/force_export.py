@@ -28,7 +28,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import __version__, capfit, force_model, sensor_groups
+from . import __version__, capfit, force_model, sensor_groups, protocol
 from .settings import Settings
 
 FORMAT = "captest-force-inputs-2"
@@ -432,6 +432,22 @@ class ForceInputs:
         return problems
 
     # ------------------------------------------------------------------ adding
+    @staticmethod
+    def validate_result_timing(results, settings):
+        """Refuse stale/mixed tab timing before labelling raw measurements with a signature."""
+        for ref, result in results.items():
+            for measurement in result.measurements:
+                if measurement.source is None:continue
+                burst = protocol.decode_burst_packet(measurement.source.packet)
+                expected = dict(gap_ns=settings.gap_ns, first_clock_delay_ns=settings.first_clock_delay_ns,
+                                park_us=settings.park_us)
+                problems = [key for key, value in expected.items() if getattr(burst, key) != value]
+                if protocol.actual_spi_hz(burst.spi_clock_hz) != protocol.actual_spi_hz(settings.spi_clock_hz):
+                    problems.append('spi_clock_hz')
+                if problems:
+                    raise ForceExportError('Route %s was measured with different %s; remeasure it with the '
+                                           'current capacitance timing before exporting' % (ref, ', '.join(problems)))
+
     def add_package(self, group: sensor_groups.PztGroup, results: Dict[Channel, object],
                     settings: Settings, group_map: sensor_groups.GroupMap, *,
                     board_instance: Optional[str] = None, simulated: bool = False,
@@ -455,6 +471,7 @@ class ForceInputs:
             raise ForceExportError("results of other routes given for %s: %s"
                                    % (group.group_id, stray))
 
+        self.validate_result_timing(results, settings)
         raw_ids: Dict[int, str] = {}
         packets = self.data["raw_packets"]
         for ref, result in results.items():

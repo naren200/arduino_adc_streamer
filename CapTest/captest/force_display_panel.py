@@ -12,8 +12,9 @@ import pyqtgraph as pg
 
 from . import force_display as fd, force_evidence, force_sources, settings as settings_module
 from .force_calibration_panel import AnalysisWorker
-from . import force_controls
+from . import force_controls, force_display_timing as rate_timing, protocol, saved_drift
 from .force_startup import StartupSettings,SessionDriftFits,MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S
+from .link import VirtualClock
 
 
 class DisplayWorker(QtCore.QThread):
@@ -25,10 +26,14 @@ class DisplayWorker(QtCore.QThread):
         super().__init__(parent)
         self.session = session
         self.stop_requested = threading.Event()
+        link = getattr(getattr(getattr(session, 'capture', None), 'client', None), 'link', None)
+        clock = getattr(getattr(link, 'device', None), 'clock', None)
+        self.fast_virtual_fit = getattr(session, 'mode', '') == 'drift_fit' and isinstance(clock, VirtualClock)
 
     def run(self):
         error = ""
         last_frame = None
+        last_status = None
         try:
             self.session.start()
             cfg = self.session.capture.config
@@ -36,7 +41,8 @@ class DisplayWorker(QtCore.QThread):
                              (len(cfg.routes), len(cfg.wire_routes)))
             while not self.stop_requested.is_set():
                 running = self.session.tick()
-                if hasattr(self.session,"status"):self.status.emit(self.session.status)
+                if hasattr(self.session,"status") and self.session.status!=last_status:
+                    last_status=self.session.status;self.status.emit(last_status)
                 if self.session.frame is not last_frame:
                     last_frame = self.session.frame
                     self.frame_ready.emit(last_frame)
@@ -46,7 +52,7 @@ class DisplayWorker(QtCore.QThread):
                 # 50 us added lag). Sleeping after every 32 chunks builds a
                 # receive backlog, especially with Windows sleep granularity.
                 # Capture.poll blocks for data and bounds each work slice.
-                if self.session.simulated:
+                if self.session.simulated and not self.fast_virtual_fit:
                     self.msleep(2)  # the virtual device otherwise runs without a clock limit
                 else:
                     self.yieldCurrentThread()
@@ -54,7 +60,8 @@ class DisplayWorker(QtCore.QThread):
             error = "%s: %s" % (type(exc).__name__, exc)
             self.session.error = error
         finally:
-            self.status.emit("Stopping and saving the recording...")
+            self.status.emit("Stopping capture, then calculating the drift fit and saving..."
+                if getattr(self.session, 'mode', '') == 'drift_fit' else "Stopping and saving the recording...")
             try:
                 self.session.finish()
                 self.frame_ready.emit(self.session.frame)
@@ -74,8 +81,12 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.frame = None
         self.opened_path = None
         self.opened_body = None
+        self._last_sampling = None
+        self._rates_session = None
         self._operation_completed = None
         self.drift_fits=SessionDriftFits()
+        self.saved_drift_fits=saved_drift.SavedDriftFits(
+            settings_module.results_dir(self.window.driver.id)/"force_display")
         self._build()
         self._load_groups()
         self.method_combo.currentTextChanged.connect(self._method_changed)
@@ -103,6 +114,38 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         form.addRow("Array", self.array_combo)
         form.addRow("PZT package", self.pzt_combo)
         layout.addLayout(form)
+        saved = self.window.settings.force_views.get('display', {})
+        self._v2_schedule = {k: saved.get(k, v) for k, v in
+            dict(spi_clock_hz=20_000_000, gap_ns=200, first_clock_delay_ns=25).items()}
+        self.rate_spin = QtWidgets.QDoubleSpinBox()
+        self.rate_spin.setDecimals(3)
+        self.rate_spin.setRange(rate_timing.MIN_RATE_HZ / 1e3, rate_timing.MAX_RATE_HZ / 1e3)
+        self.rate_spin.setSingleStep(.1); self.rate_spin.setSuffix(' kHz')
+        self.rate_spin.setValue(saved.get('sampling_rate_hz', rate_timing.DEFAULT_RATE_HZ) / 1e3)
+        self.spi_spin = QtWidgets.QDoubleSpinBox()
+        self.spi_spin.setDecimals(6)
+        lo, hi, _ = self.window.driver.spi_range
+        self.spi_spin.setRange(lo / 1e6, hi / 1e6); self.spi_spin.setSuffix(' MHz')
+        self.spi_spin.setValue(self._v2_schedule['spi_clock_hz'] / 1e6)
+        self.spi_actual_label = QtWidgets.QLabel('runs at %.6g MHz' % (protocol.actual_spi_hz(
+            self._v2_schedule['spi_clock_hz']) / 1e6))
+        spi_row = QtWidgets.QHBoxLayout();spi_row.addWidget(self.spi_spin);spi_row.addWidget(self.spi_actual_label)
+        self.gap_spin = QtWidgets.QSpinBox();self.gap_spin.setRange(0, 100_000);self.gap_spin.setSuffix(' ns gap')
+        self.first_clock_spin = QtWidgets.QSpinBox();self.first_clock_spin.setRange(0, 1000)
+        self.first_clock_spin.setSuffix(' ns first-clock delay')
+        self.gap_spin.setValue(self._v2_schedule['gap_ns'])
+        self.first_clock_spin.setValue(self._v2_schedule['first_clock_delay_ns'])
+        advanced = QtWidgets.QHBoxLayout();advanced.addWidget(self.gap_spin);advanced.addWidget(self.first_clock_spin)
+        timing_form = QtWidgets.QFormLayout()
+        timing_form.addRow('Sampling rate per route', self.rate_spin)
+        timing_form.addRow('SPI clock', spi_row);timing_form.addRow('Advanced', advanced)
+        layout.addLayout(timing_form)
+        self.timing_label = QtWidgets.QLabel();self.timing_label.setWordWrap(True)
+        self.timing_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.timing_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.timing_label)
+        for widget in (self.rate_spin, self.spi_spin, self.gap_spin, self.first_clock_spin):
+            widget.valueChanged.connect(self._timing_changed)
         self.source_label = QtWidgets.QLabel("Load the full force-input file used for calibration.")
         self.source_label.setWordWrap(True); layout.addWidget(self.source_label)
         self.load_button = QtWidgets.QPushButton("Load force inputs...")
@@ -125,6 +168,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.correction_label = QtWidgets.QLabel(); self.correction_label.setWordWrap(True)
         self.scan_label = QtWidgets.QLabel(); self.scan_label.setWordWrap(True)
         for widget in (self.gain_label, self.correction_label, self.scan_label): layout.addWidget(widget)
+        self.reuse_drift_check=QtWidgets.QCheckBox('Use saved drift fit')
+        self.reuse_drift_check.setChecked(self.window.settings.force_views.get('display',{}).get('reuse_saved_drift',True))
+        self.reuse_drift_check.setToolTip('Reuse the latest valid matching fit from disk; its age and source are shown. Physical drift may have changed.')
+        self.reuse_drift_check.toggled.connect(self._reuse_drift_changed)
+        layout.addWidget(self.reuse_drift_check)
+        self.saved_fit_label=QtWidgets.QLabel();self.saved_fit_label.setWordWrap(True)
+        self.saved_fit_label.setStyleSheet('color: #b35900;')
+        layout.addWidget(self.saved_fit_label)
         self.fit_drift_button=QtWidgets.QPushButton('Fit drift')
         self.fit_duration_spin=QtWidgets.QSpinBox()
         self.fit_duration_spin.setRange(MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S)
@@ -193,6 +244,58 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.array_combo.currentIndexChanged.connect(self._array_changed)
         self.pzt_combo.currentIndexChanged.connect(self._selection_changed)
 
+    def _timing_changed(self, *_):
+        if self.method_combo.currentText() == 'V2':
+            self._v2_schedule = dict(spi_clock_hz=round(self.spi_spin.value() * 1e6),
+                gap_ns=self.gap_spin.value(), first_clock_delay_ns=self.first_clock_spin.value())
+        force_controls.remember(self, sampling_rate_hz=self.rate_spin.value() * 1e3, **self._v2_schedule)
+        self._selection_changed()
+
+    def _sync_timing(self, source):
+        method = self.method_combo.currentText()
+        schedule = rate_timing.package_timing(source, method, **self._v2_schedule)
+        for widget, key, scale in ((self.spi_spin, 'spi_clock_hz', 1e6),
+                (self.gap_spin, 'gap_ns', 1), (self.first_clock_spin, 'first_clock_delay_ns', 1)):
+            widget.blockSignals(True);widget.setValue(schedule[key] / scale if scale != 1 else schedule[key]);widget.blockSignals(False)
+            widget.setReadOnly(method == 'V1')
+            widget.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons if method == 'V1'
+                                    else QtWidgets.QAbstractSpinBox.ButtonSymbols.UpDownArrows)
+            widget.setToolTip('Fixed to the V1 capacitance-fit schedule' if method == 'V1'
+                              else 'Force Display timing; SPI outside a fitted range raises a warning')
+        actual = protocol.actual_spi_hz(schedule['spi_clock_hz'])
+        self.spi_actual_label.setText('runs at %.6g MHz%s' % (actual / 1e6,
+            ' (V1 fit; read-only)' if method == 'V1' else ''))
+        return schedule
+
+    def _describe_timing(self, parameters):
+        sampling = parameters.sampling
+        if not sampling:return
+        scan = parameters.scan
+        if (not sampling.get('measured_median') and self._last_sampling
+                and self._last_sampling[0] == (parameters.method, scan.signature())):
+            sampling = self._last_sampling[1]
+        text = ('Requested %.6g kHz; achieved estimate %.6g kHz. Sweep %.6g us; lag %d us; '
+                'zero-lag sweep estimate %.6g us.\n'
+                'Allowed requested rate: %.3g–%.6g kHz. Floor: 500 Hz policy; ceiling: 20 kHz '
+                '(streaming throughput unverified on hardware); SPI/sweep limit: %.6g kHz. '
+                'Predictions are unverified on hardware.' % (
+                sampling['sampling_rate_requested_hz'] / 1e3, sampling['sampling_rate_achieved_hz'] / 1e3,
+                sampling['sweep_period_s'] * 1e6, scan.lag_us, sampling['base_sweep_s'] * 1e6,
+                rate_timing.MIN_RATE_HZ / 1e3, min(rate_timing.MAX_RATE_HZ, 1 / sampling['base_sweep_s']) / 1e3,
+                1 / sampling['base_sweep_s'] / 1e3))
+        for ref, position in parameters.positions.items():
+            key = '%d:%d' % ref; predicted = sampling['predicted'][key]
+            text += '\n%s (%s): predicted T_m %.6g us; T_l %.6g us' % (
+                position, key, predicted['t_m_s'] * 1e6, predicted['t_l_s'] * 1e6)
+            measured = sampling.get('measured_median', {}).get(key)
+            if measured:
+                text += '; measured median T_m %s us; T_l %s us' % tuple(
+                    'n/a' if measured[k] is None else '%.6g' % (measured[k] * 1e6)
+                    for k in ('t_m_s', 't_l_s'))
+        if parameters.method == 'V2':
+            text += '\nV2 delta: %s. T_l may extrapolate beyond the fit; see warnings.' % sampling['v2_delta_source']
+        self.timing_label.setText(text)
+
     def _source(self):
         return self.window.force_panel.source_for(self.method_combo.currentText())
 
@@ -204,6 +307,10 @@ class ForceDisplayPanel(QtWidgets.QWidget):
 
     def _gate_changed(self,*_):
         force_controls.remember(self)
+        self._selection_changed()
+
+    def _reuse_drift_changed(self,*_):
+        force_controls.remember(self,reuse_saved_drift=self.reuse_drift_check.isChecked())
         self._selection_changed()
 
     def _drift_view_changed(self,*_):
@@ -245,6 +352,8 @@ class ForceDisplayPanel(QtWidgets.QWidget):
 
     def _selection_changed(self):
         if self.is_busy():return
+        self._last_sampling=None
+        self._rates_session=None
         self.opened_path=self.opened_body=None
         self.frame=None;self.run_session=None
         for curve in self.curves.values():curve.setData([],[])
@@ -260,9 +369,10 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             for item in reversed(list(cal._controllers.values())):
                 if item.forces is source and item.group.group_id == gid:
                     controller=item;break
+        schedule=self._sync_timing(source)
         parameters=fd.parameters_from_calibration(source,cal.group_map,gid,self.window.settings,
             controller=controller,current_d33=cal.d33_spin.value()*1e-12 if cal.forces is source and cal.group_id()==gid else None,
-            fallback_lag=cal.lag_spin.value())
+            sampling_rate_hz=self.rate_spin.value()*1e3, **schedule)
         parameters.gate_threshold=self.gate_spin.value()
         parameters.center_gate_threshold=self.center_gate_spin.value()
         entry=source.data['force_inputs']['d33_eff_c_per_n'].get(gid,{})
@@ -273,10 +383,17 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             parameters.notes.append('gate outer %d / center %d LSB; d33_eff calibrated at outer %d / center %d LSB'%(
                 parameters.gate_threshold,parameters.center_gate_threshold,*calibration_gates))
         parameters.drift=self.drift_fits.get(parameters.backend(),parameters.d33,parameters.gain_source)
+        if parameters.drift is None and self.reuse_drift_check.isChecked():
+            parameters.drift=self.saved_drift_fits.get(parameters.backend(),parameters.d33,parameters.gain_source)
+        errors=self.saved_drift_fits.errors if self.reuse_drift_check.isChecked() else []
+        self.saved_fit_label.setText('Saved fit files skipped: %d (see tooltip)'%len(errors) if errors else '')
+        self.saved_fit_label.setToolTip('\n'.join(errors))
         parameters.correction_status="included" if parameters.drift else "none"
         return parameters
 
     def _describe(self, parameters):
+        self._describe_timing(parameters)
+        self.quality_label.setText("; ".join(parameters.notes))
         self._drift_available(parameters)
         measured = force_sources.measurement_text(parameters.provenance)
         self.measurement_label.setText(measured)
@@ -290,8 +407,10 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             age=max(0.,time.time()-parameters.drift.get('completed_wall_time_s',time.time()))
             corrected=force_controls.corrected_positions(parameters.drift,parameters.positions)
             scope='' if len(corrected)==len(parameters.positions) else ' Corrects %s only.'%(', '.join(corrected))
-            self.correction_label.setText('Drift: %.0f s session fit, %.1f min ago.%s' %
-                (parameters.drift.get('fit_duration_s',0),age/60,scope))
+            source=parameters.drift.get('source',{})
+            self.correction_label.setText('Drift: %.0f s %s fit, %.1f min ago.%s%s' %
+                (parameters.drift.get('fit_duration_s',0),source.get('kind','session'),age/60,scope,
+                 ' Source: '+Path(source['file']).name if source.get('file') else ''))
         else:self.correction_label.setText('Drift: none. Use Fit drift to measure a session correction.')
         self.correction_label.setToolTip("\n".join(parameters.notes))
         text="Added lag: %d us. Parameters frozen for each recording." % parameters.scan.lag_us
@@ -338,6 +457,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                 if self.opened_path is None and self.run_session is None:
                     self.parameters=None;self.gain_label.setText(str(exc));self.correction_label.setText("");self.scan_label.setText("")
                     self.context_label.setText("")
+                    self.timing_label.setText(str(exc))
                     self.measurement_label.setText(force_sources.measurement_text(
                         force_sources.measurement_provenance(self._source(), self.group_id()))
                         if self._source() else "Electrical measurement time: unavailable.")
@@ -361,6 +481,10 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.center_gate_spin.setEnabled(not busy and not other_busy)
         self.fit_drift_button.setEnabled(self.start_button.isEnabled())
         self.fit_duration_spin.setEnabled(not busy and not other_busy)
+        self.reuse_drift_check.setEnabled(not busy and not other_busy)
+        self.rate_spin.setEnabled(not busy and not other_busy)
+        for widget in (self.spi_spin, self.gap_spin, self.first_clock_spin):
+            widget.setEnabled(not busy and not other_busy and self.method_combo.currentText() == 'V2')
         force_controls.eligibility(self.pzt_combo,self._source())
         if self.method_combo.currentText()=='V2':
             from .v2_io import latest_path
@@ -400,7 +524,8 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                 drift_fit=parameters.drift if mode=="display_start" else None)
         except Exception as exc:
             self.status_label.setText("Cannot start: "+str(exc));return False
-        force_controls.remember(self,fit_duration_s=self.fit_duration_spin.value())
+        force_controls.remember(self,fit_duration_s=self.fit_duration_spin.value(),
+            sampling_rate_hz=self.rate_spin.value()*1e3, **self._v2_schedule)
         self.parameters=self.run_session.parameters;parameters=self.parameters;self.opened_path=self.opened_body=None;self.frame=None
         self._describe(parameters)
         for curve in self.curves.values():curve.setData([],[])
@@ -427,14 +552,25 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         path=self.run_session.saved_path if self.run_session else None
         self.status_label.setText(("Stopped with capture/recording error: "+error+". " if error else "Stopped. ")+
             ("Recording saved: "+str(path) if path else "Recording was not saved; see the log."))
+        if self.run_session:
+            parameters = self.run_session.parameters
+            self._last_sampling = ((parameters.method, parameters.scan.signature()), parameters.sampling)
+            self._describe_timing(parameters)
         if self.run_session and self.run_session.mode=='drift_fit':
+            if error:self.status_label.setText('Drift fit discarded because capture/recording failed: '+error+'. '+
+                ('Recording saved: '+str(path) if path else 'Recording was not saved; see the log.'))
             record=self.run_session.parameters.startup
             self.fit_report_label.setText(force_controls.drift_report(record,
                 self.run_session.parameters.positions,self.run_session.parameters.group_id))
             if record.get('state')=='completed' and not error:
                 positions=self.run_session.parameters.positions
                 corrected=force_controls.corrected_positions(record,positions)
-                if corrected:self.drift_fits.put(record)
+                if corrected:
+                    try:self.drift_fits.put(saved_drift.read_fit(path,kind='session'))
+                    except (OSError,ValueError,KeyError,TypeError) as exc:
+                        self.status_label.setText('Drift fit could not be attached: '+str(exc))
+                        self.window.append_log(self.status_label.text())
+                        self.run_session=None;self.frame=None;self.refresh_state();return
                 else:self.drift_fits.records.pop(record.get('drift_key'),None)
                 self.status_label.setText(('Drift fit finished: no drift correction (no route qualified). ' if not corrected else
                     'Drift fit finished: corrects %s. '%('all routes' if len(corrected)==len(positions) else ', '.join(corrected)))+
@@ -461,11 +597,13 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         for name,plot in self.plots.items():plot.setTitle((self.parameters.group_id+' - package sum' if name=='SUM' else name)+off)
         self.context_label.setText('%s | %s | d33 %+.3f pC/N (%s) | gate %s | arrays %s%s' %
             (self.parameters.method,self.parameters.group_id,self.parameters.d33*1e12,self.parameters.gain_status,
-             self.parameters.backend().gate_text(),self.parameters.provenance['array_labels'],off))
+             (self.run_session.backend if self.run_session else self.parameters.backend()).gate_text(),self.parameters.provenance['array_labels'],off))
         if self.run_session and self.run_session.parameters.baselines:
             self._drift_available(self.run_session.parameters)
-            force_controls.rates(self.equivalent_rate_label,self.run_session.backend,self.run_session.startup.samples,
-                                 self.parameters.d33,self.parameters.gain_status)
+            if self._rates_session is not self.run_session:
+                force_controls.rates(self.equivalent_rate_label,self.run_session.backend,self.run_session.startup.samples,
+                                     self.parameters.d33,self.parameters.gain_status)
+                self._rates_session=self.run_session
         def show(name,t,y):
             step=max(1,len(t)//3000)
             ix=np.arange(0,len(t),step)
@@ -530,6 +668,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             parameters,frame,body=value
             self.run_session=None;self.parameters=parameters;self.opened_path=Path(path);self.opened_body=body
             self.method_combo.blockSignals(True);self.method_combo.setCurrentText(parameters.method);self.method_combo.blockSignals(False)
+            for widget, value in ((self.rate_spin, parameters.sampling['sampling_rate_requested_hz'] / 1e3),
+                    (self.spi_spin, parameters.scan.spi_clock_hz / 1e6), (self.gap_spin, parameters.scan.gap_ns),
+                    (self.first_clock_spin, parameters.scan.first_clock_delay_ns)):
+                widget.blockSignals(True);widget.setValue(value);widget.blockSignals(False)
+            if parameters.method == 'V2':
+                self._v2_schedule = dict(spi_clock_hz=parameters.scan.spi_clock_hz,
+                    gap_ns=parameters.scan.gap_ns, first_clock_delay_ns=parameters.scan.first_clock_delay_ns)
+            self.spi_actual_label.setText('runs at %.6g MHz' % (protocol.actual_spi_hz(parameters.scan.spi_clock_hz) / 1e6))
             self.gate_spin.blockSignals(True);self.gate_spin.setValue(parameters.gate_threshold);self.gate_spin.blockSignals(False)
             center=parameters.gate_threshold if parameters.center_gate_threshold is None else parameters.center_gate_threshold
             self.center_gate_spin.blockSignals(True);self.center_gate_spin.setValue(center);self.center_gate_spin.blockSignals(False)

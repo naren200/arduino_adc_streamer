@@ -36,7 +36,7 @@ def test_no_session_drift_preserves_off_current_and_uses_current_gain(gm,tmp_pat
     assert params.drift is None and len(params.leakage)==5 and params.d33 == -450e-12
     assert params.gain_status=="initial" and params.correction_status=="none"
     assert evidence.digest(rig[3].data)==before and not ctl.trials
-    assert len(params.scan.routes)==50
+    assert params.scan.routes==tuple(gm.get(GID).refs) and len(ctl.scan.routes)==50
 
 
 def test_calibration_drift_is_not_borrowed_and_off_state_is_frozen(gm,tmp_path):
@@ -104,7 +104,7 @@ def test_saved_tau_off_predictor_is_restored_with_its_drift(gm,tmp_path):
     assert params.drift is None and all(m.tau_off_s==.3 for m in params.leakage.values())
 
 
-def test_saved_correction_gain_and_legacy_scan_signature_are_restored(gm,tmp_path):
+def test_saved_gain_and_leakage_are_restored_but_display_owns_its_scan(gm,tmp_path):
     rig=make_rig(gm)
     ctl=make_controller(gm,rig,tmp_path,off_leakage_pc_per_s=150,d33_initial=-600e-12,scan_lag_us=500)
     ctl.unloaded_correction=drift_for(ctl)
@@ -117,7 +117,7 @@ def test_saved_correction_gain_and_legacy_scan_signature_are_restored(gm,tmp_pat
         "leakage":ctl._leakage_snapshot()}
     forces.update_sensor_params(GID,state)
     params=resolve(gm,rig)
-    assert params.scan.lag_us==500 and params.d33==-330e-12
+    assert params.scan.lag_us==1638 and params.d33==-330e-12
     assert params.gain_status=="calibrated" and params.drift is None and len(params.leakage)==5
     state["route_polarity"]["2:2"]=-1
     forces.update_sensor_params(GID,state)
@@ -148,7 +148,7 @@ def test_live_recording_and_portable_replay_reproduce_group_and_channels(gm,tmp_
     while run.tick():pass
     result=run.finish()
     assert result.valid and run.saved_path.exists() and result.sweeps==3200
-    assert len(result.config.routes)==50 and len(result.config.wire_routes)==6
+    assert len(result.config.routes)==5 and len(result.config.wire_routes)==5
     seeded={r:{k:v[run.parameters.startup['seeds']['%d:%d'%r]['sample_index']:] for k,v in d.items()} for r,d in result.samples.items()}
     expected=fm.accumulate(params.models,seeded,polarity=params.polarity,leakage=params.leakage,route_polarity=params.route_polarity)
     np.testing.assert_allclose(run.frame.force,expected.force(params.d33),atol=1e-12,rtol=1e-12)
@@ -202,7 +202,7 @@ def test_hardware_one_sweep_packets_at_50us_preserve_all_force_and_stop_cleanly(
     from test_capture_receiver import StreamingClient
     rig = make_rig(gm, firmware_version="1.7.0")
     ctl = make_controller(gm, rig, tmp_path, scan_lag_us=50)
-    params = resolve(gm, rig, ctl)
+    params = resolve(gm, rig, ctl, sampling_rate_hz=1 / (28.44e-6 + 50e-6))
     class FilteredClient(StreamingClient):
         def capture_require(self):
             return {"route_filter": 1}
@@ -230,7 +230,7 @@ def test_hardware_one_sweep_packets_at_50us_preserve_all_force_and_stop_cleanly(
         if not run.capture.closed:
             run.finish()
     assert result.valid, result.reasons()
-    assert result.config.lag_us == 50 and len(result.config.wire_routes) == 6
+    assert result.config.lag_us == 50 and len(result.config.wire_routes) == 5
     assert result.sweeps == client.count
     assert len(run.frame.t) == sum(client.count-seed["sample_index"] for seed in run.parameters.startup["seeds"].values())
     expected = fd.calculate_frame(run.parameters, result.samples)

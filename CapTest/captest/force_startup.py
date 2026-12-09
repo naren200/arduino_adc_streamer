@@ -173,7 +173,7 @@ class ForceStartup:
                                       getattr(backend, 'metadata', {}).get('array_labels', {'1': None, '2': None}))
         self.record['scan_signature'] = backend.scan_signature
 
-    def feed(self, samples):
+    def feed(self, samples, *, defer_drift_fit=False):
         self._charge = None
         for ref, data in samples.items():
             if ref not in self.samples:
@@ -181,7 +181,7 @@ class ForceStartup:
             else:
                 for key, value in data.items():
                     self.samples[ref][key] = np.concatenate([self.samples[ref][key], value])
-        return self._evaluate()
+        return self._evaluate(defer_drift_fit=defer_drift_fit)
 
     def update(self, samples, charge=None):
         """``charge``: optional ungated V1 charge of exactly ``samples`` (``live_charge``),
@@ -230,7 +230,7 @@ class ForceStartup:
         self.record.update(t0=float(end), seeds=seeds, baselines=rows)
         return True
 
-    def _evaluate(self):
+    def _evaluate(self, *, defer_drift_fit=False):
         if self.record['state'] != 'running':
             return self.record
         ends = self._ends()
@@ -265,6 +265,9 @@ class ForceStartup:
             target = self.record['t0'] + self.settings.fit_duration_s
             if latest < target:
                 self.record['status'] = 'fitting drift'
+                return self.record
+            if defer_drift_fit:
+                self.record['status'] = 'ready_to_fit'
                 return self.record
             end = float(ends[np.searchsorted(ends, target)])
             start = self.record['t0']

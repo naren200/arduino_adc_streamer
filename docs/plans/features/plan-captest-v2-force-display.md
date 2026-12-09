@@ -314,7 +314,7 @@ There is no qualification. If a valid drift fit exists, it is attached to the ru
 4. **Report, without blocking.** Per route: the rate in mN/s with its bootstrap uncertainty (3.3), and the first-half versus second-half rate difference with the S1 test result (*no significant change detected* or *drift changed*). For the package: `U_corr` and `R` over 60 s, the halves bound `D_pkg` with its status (3.3), and `σ_walk,pkg`. A large `R` is shown as *too noisy to judge drift change*. The user decides whether to use the fit, so different durations can be tried and compared.
 5. Each fit is saved as a start-up record in mode `drift_fit` (3.6), with its raw capture, so fits of different durations can be compared afterwards. Cancel stops it and saves nothing as a correction.
 
-The latest fit replaces the previous one in the tab. It is kept for the session only: closing the app or reconnecting the board drops it. It is **valid** for a later Start only when all of these still match:
+The latest session fit replaces the previous session fit in the tab. **Updated by the user, 2026-12-08:** saved matching fits may also be rediscovered after restart/reconnect, with age/source shown and an opt-out control; see section 1.6 of the sampling-rate plan. A fit is **valid** for a later Start only when all of these still match:
 
 - the **basis hash** (4.2) of the method's backend, which covers the electrical fingerprint, the model revisions, the board polarity and each route's relative polarity, and, in V1, the off-state leakage models applied and whether they are applied;
 - the gain `d33_eff` and its source;

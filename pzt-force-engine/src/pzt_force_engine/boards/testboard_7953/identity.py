@@ -11,7 +11,7 @@ CURRENT_FORMATS = (
     "captest-force-inputs-2", "captest-offstate-2", "captest-offstate-comparison-3",
     "captest-7953-v2-session-2", "captest-7953-v2-record-2", "captest-7953-v2-params-2",
     "captest-force-calibration-2", "captest-force-trial-2", "captest-press-polarity-3",
-    "captest-force-display-2", "captest-7953-v2-cd-survey-1",
+    "captest-force-display-3", "captest-7953-v2-cd-survey-1",
 )
 
 

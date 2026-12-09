@@ -76,7 +76,7 @@ def test_v2_recording_reopens_exactly_and_csv_starts_each_route_at_its_seed(tmp_
 def test_v2_real_capture_startup_and_reopen(tmp_path):
     from test_capture import make,full_config
     client,_,_=make(version='1.12.0',noise=.5)
-    parameters,_=fixture();parameters.scan=full_config(lag_us=1500)
+    parameters,_=fixture();parameters.scan=ScanConfig(tuple(parameters.models),lag_us=1500)
     run=fd.ForceDisplaySession(parameters,client,tmp_path,simulated=True)
     run.start(max_sweeps=3200)
     while run.tick():pass
