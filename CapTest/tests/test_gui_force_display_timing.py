@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from captest import force_display_timing as timing
-from test_gui_force_display import app, window, measured, pump
+from test_gui_force_display import app, window, measured, pump, calculate_vinf
 from test_force_v2_sources import source_file
 
 
@@ -26,6 +26,7 @@ def test_v1_readonly_schedule_rate_control_and_persistence(window, app, tmp_path
     assert panel.parameters.scan.lag_us == 305
     assert window.settings.force_views['display']['sampling_rate_hz'] == 3000.
     assert (window.settings.spi_clock_hz, window.settings.gap_ns, window.settings.first_clock_delay_ns) == before
+    calculate_vinf(window,app)
     assert panel.start()
     assert not panel.rate_spin.isEnabled()
     assert pump(app, lambda: panel.frame is not None and len(panel.frame.t) > 10)
@@ -64,7 +65,7 @@ def test_v2_editable_timing_actual_clock_warning_and_method_roundtrip(window, tm
     assert not panel.start_button.isEnabled() and 'zero-lag sweep limit' in panel.timing_label.text()
 
 
-def test_v2_leak_refuses_before_start_and_names_center(window, tmp_path):
+def test_v2_leak_refuses_before_start_and_names_center(window, app, tmp_path):
     panel, source = v2_source(window, tmp_path)
     source._models[(2, 2)] = replace(source._models[(2, 2)],
         params=replace(source._models[(2, 2)].params, r_l_ohm=100_000_000))
@@ -75,12 +76,14 @@ def test_v2_leak_refuses_before_start_and_names_center(window, tmp_path):
     assert window.sim_device.scan.sessions_started == 0
     assert 'lowest valid rate' in panel.status_label.text()
     panel.rate_spin.setValue(10.)
+    calculate_vinf(window,app)
     assert panel.start_button.isEnabled()
 
 
 def test_high_rate_gap_is_visible_to_user(window, app, tmp_path):
     measured(window, app, tmp_path);panel = window.force_display
     panel.rate_spin.setValue(20.)
+    calculate_vinf(window,app)
     window.sim_device.scan.faults.drop_chunk_seq = 1
     assert panel.start()
     assert pump(app, lambda: not panel.worker.isRunning());app.processEvents()

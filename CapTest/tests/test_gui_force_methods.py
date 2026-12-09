@@ -1,7 +1,7 @@
 import json
 import numpy as np
 from captest import force_display as fd
-from test_gui_force_display import app, window, measured, pump
+from test_gui_force_display import app, window, measured, pump, calculate_vinf
 from test_force_v2_sources import source_file
 
 
@@ -19,6 +19,7 @@ def test_independent_methods_share_sources_and_reject_wrong_method(window,app,tm
     assert source.method=='V2' and cal.forces is original
     display.pzt_combo.setCurrentIndex(display.pzt_combo.findData('A1_PZT1'))
     display.refresh_state()
+    calculate_vinf(window,app)
     assert display.start_button.isEnabled()
     assert display.parameters.method=='V2'
     assert not display.load_inputs(cal.forces_path)

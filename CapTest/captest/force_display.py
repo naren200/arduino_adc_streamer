@@ -69,6 +69,9 @@ class DisplayParameters:
     baselines: dict = field(default_factory=dict)
     center_gate_threshold: int | None = None
     sampling: dict | None = None
+    r_l: dict = field(default_factory=dict)
+    vinf: dict = field(default_factory=dict)
+    measured: dict = field(default_factory=dict)
 
     def backend(self):
         from .force_method import V1Backend,V2Backend
@@ -84,7 +87,7 @@ class DisplayParameters:
             "charge_conversion_model": fm.CHARGE_MODEL if self.method=="V1" else FORCE_MODEL_REVISION,
             "method":self.method,"gate_threshold":self.gate_threshold,
             "center_gate_threshold":self.center_gate_threshold,"startup":self.startup,"timing":self.timing,
-            "sampling":self.sampling,
+            "sampling":self.sampling,"r_l":self.r_l,"vinf":self.vinf,"measured":self.measured,
             "baselines":{"%d:%d"%r:v for r,v in self.baselines.items()},
             "basis_hash":self.backend().basis_hash(),
             "revisions":dict(model=MODEL_REVISION,force=FORCE_MODEL_REVISION,timing=TIMING_REVISION,switch_delay=SWITCH_DELAY_REVISION) if self.method=="V2" else {},
@@ -129,7 +132,7 @@ class DisplayParameters:
             {_ref(k): fm.LeakageModel.from_json(v) for k, v in data.get("leakage", {}).items()},
             data["correction_status"], data.get("notes", []), data.get("provenance", {}),
             method,data["gate_threshold"],data.get("startup"),data.get("timing"),
-            {_ref(k):v for k,v in data.get("baselines",{}).items()},data.get("center_gate_threshold"),data["sampling"])
+            {_ref(k):v for k,v in data.get("baselines",{}).items()},data.get("center_gate_threshold"),data["sampling"],data.get("r_l",{}),data.get("vinf",{}),data.get("measured",{}))
 
 
 @dataclass
@@ -139,11 +142,15 @@ class V2DisplayParameters(DisplayParameters):
 
 def parameters_from_calibration(inputs, group_map, group_id, settings, *, controller=None,
                                 current_d33=None, sampling_rate_hz=rate_timing.DEFAULT_RATE_HZ,
-                                spi_clock_hz=20_000_000, gap_ns=200, first_clock_delay_ns=25):
+                                spi_clock_hz=20_000_000, gap_ns=200, first_clock_delay_ns=25, partial=False, voltage_only=False):
     """Freeze electrical/gain/off-state parameters; session drift is attached at Start."""
     if inputs.data["array_labels"] != arrays.labels(settings.array_labels):
         raise fm.ModelError("Array labels differ from the selected electrical inputs")
-    models = inputs.route_models(group_id)
+    excluded={}
+    if partial:
+        from .display_package import models_and_reasons
+        models,excluded=models_and_reasons(inputs,group_id)
+    else:models = inputs.route_models(group_id)
     electrical_hash = inputs.electrical_hash(group_id)
     group = group_map.get(group_id)
     signs = inputs.route_polarity(group_id)
@@ -179,13 +186,13 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
     sampling = rate_timing.prediction(scan, method, sampling_rate_hz)
     if method == 'V2':
         notes.extend(rate_timing.spi_warnings(inputs, models, scan.spi_clock_hz, positions))
-        notes.extend(rate_timing.validate_v2(scan, models, positions, sampling))
+        if not voltage_only:notes.extend(rate_timing.validate_v2(scan, models, positions, sampling))
     if method == 'V1':
         mismatch = capture.schedule_mismatches(inputs.data["acquisition"]["signature"], scan)
         if mismatch:raise fm.ModelError("force scan does not match electrical inputs: " + "; ".join(mismatch))
     if inputs.data["acquisition"]["voltage_span_v"] != settings.vref:
         raise fm.ModelError("restore the ADC span used in this package's calibration")
-    notes.append("Display drift uses only an explicit session Fit drift measurement.")
+    notes.append("Display drift uses a matching validated display Fit drift measurement.")
     if method == 'V2':notes.extend(inputs.data.get('polarity_warnings',{}).get(group_id, '').splitlines())
     gain, gain_status, gain_source = current_d33, "initial", "current initial d33"
     if active and controller.fit is not None and controller._fit_basis == controller._basis():
@@ -217,7 +224,8 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
          "board_instance":inputs.data["provenance"]["board_instance"],
          "origin":inputs.data["provenance"]["origin"],"voltage_span_v":settings.vref,
          **({'record_metadata':{'%d:%d'%r:copy.deepcopy(inputs._entries['%d:%d'%r]) for r in models}}
-            if method=='V2' else {})}, sampling=sampling)
+            if method=='V2' else {})}, sampling=sampling,
+        measured={'%d:%d'%r.ref:dict(measured=r.ref in models,reason=excluded.get('%d:%d'%r.ref,'')) for r in group.routes})
 
 
 
@@ -227,24 +235,32 @@ def parameters_from_calibration(inputs, group_map, group_id, settings, *, contro
 
 
 class ForceDisplaySession:
-    def __init__(self,parameters,client,directory,*,simulated=False,mode='display_start',startup_settings=None,drift_fit=None):
+    def __init__(self,parameters,client,directory,*,simulated=False,mode='display_start',startup_settings=None,drift_fit=None,settling_settings=None,baseline_records=None):
         from .force_startup import StartupSettings
         self.simulated,self.mode=simulated,mode
         self.parameters=copy.deepcopy(parameters)
         self.parameters.startup=None;self.parameters.baselines={}
+        if mode!='display_start':self.parameters.vinf={}
         if self.parameters.sampling is None:
             period = rate_timing.base_sweep_s(parameters.scan) + parameters.scan.lag_us * 1e-6
             self.parameters.sampling = rate_timing.prediction(parameters.scan, parameters.method, 1 / period)
         self.parameters.sampling['measured_median'] = {}
-        if self.parameters.method == 'V2':
+        if self.parameters.method == 'V2' and mode!='calc_vinf':
             rate_timing.validate_v2(self.parameters.scan, self.parameters.models,
                 self.parameters.positions, self.parameters.sampling)
         self.parameters.drift=copy.deepcopy(drift_fit)
         self.parameters.correction_status='included' if drift_fit else 'none'
         self.backend=self.parameters.backend()
         self.startup_settings=startup_settings or StartupSettings()
-        self.startup=self.backend.startup(mode,gain=parameters.d33,gain_source=parameters.gain_source,settings=self.startup_settings)
+        self.startup=self.backend.startup('display_start' if mode=='calc_vinf' else mode,gain=parameters.d33,gain_source=parameters.gain_source,settings=self.startup_settings)
         self.timing=None
+        self.settler=None
+        if mode=='calc_vinf' or settling_settings is not None:
+            from .display_baseline import BaselineAcquisition
+            if mode=='display_start' and not baseline_records:raise ValueError('Calculate V_inf first')
+            self.settler=BaselineAcquisition(self.parameters,settling_settings,
+                baseline_records if mode=='display_start' else None)
+            self.startup.record['mode']=mode
         directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
         self.stem=directory/(parameters.group_id+'_'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'_'+uuid.uuid4().hex[:6])
         self._pending_samples=[];self.accumulator=ForceAccumulator(self.parameters)
@@ -271,8 +287,8 @@ class ForceDisplaySession:
             self.parameters.timing=self.timing.block
             self.parameters.sampling=rate_timing.prediction(self.parameters.scan, 'V2',
                 self.parameters.sampling['sampling_rate_requested_hz'], self.timing.per_adc)
-            for warning in rate_timing.validate_v2(self.parameters.scan, self.parameters.models,
-                    self.parameters.positions, self.parameters.sampling):
+            for warning in ([] if self.mode=='calc_vinf' else rate_timing.validate_v2(self.parameters.scan, self.parameters.models,
+                    self.parameters.positions, self.parameters.sampling)):
                 if warning not in self.parameters.notes:self.parameters.notes.append(warning)
             self.capture._record_meta['parameters']=self.parameters.to_json()
         self.capture.start(max_sweeps=max_sweeps)
@@ -282,15 +298,67 @@ class ForceDisplaySession:
             self._pending_samples.clear()
             if self.startup.record.get('status')!='ready_to_fit':return
             # Use the assembler's complete arrays once, after the wire is closed.
-            record=self.startup.update(self.result.samples)
+            record=self.startup.update({r:d for r,d in self.result.samples.items() if r in self.parameters.models})
         else:
             if not self._pending_samples:return
             batches=self._pending_samples;combined={r:{k:np.concatenate([b[r][k] for b in batches]) for k in batches[0][r]} for r in batches[0]}
             self._pending_samples.clear()
             if self.timing:
                 combined=self.timing.apply(combined)
-                for warning in self.timing.validate(self.parameters.models,combined):
+                for warning in ([] if self.mode=='calc_vinf' else self.timing.validate(self.parameters.models,combined)):
                     if warning not in self.parameters.notes:self.parameters.notes.append(warning)
+            if self.settler is not None and 't0' not in self.startup.record:
+                if not self.settler.feed(combined):
+                    progress=[]
+                    for ref in self.parameters.models:
+                        row=self.settler.rows.get('%d:%d'%ref,{})
+                        phase=('averaging' if 'settle_s' in row and row.get('status')!='settled' else row.get('status','waiting for windows'))
+                        slope=row.get('check',{}).get('slope_lsb_per_s')
+                        progress.append(self.parameters.positions[ref]+': '+phase+(' (slope %.3g LSB/s)'%slope if slope is not None else ''))
+                    self.status='V_inf %.1f / %g s: %s. Keep sensors unloaded.'%(getattr(self.settler,'last_time_s',0),self.settler.settings.timeout_s,'; '.join(progress))
+                    self.startup.record.update(status='settling V_inf',duration_s=getattr(self.settler,'last_time_s',0))
+                    self.parameters.startup=copy.deepcopy(self.startup.record);return
+                rows=self.settler.rows
+                if self.mode!='display_start':
+                    from .display_baseline import key_fields
+                    for ref in self.parameters.models:
+                        rows['%d:%d'%ref].update(key_fields=key_fields(self.parameters,ref),
+                            measured_wall_time_s=time.time(),source_kind=self.mode)
+                self.parameters.vinf=copy.deepcopy(rows)
+                if self.mode=='calc_vinf':
+                    self.startup.record.update(state='completed',mode='calc_vinf',status='completed',vinf=copy.deepcopy(rows))
+                    self.parameters.startup=copy.deepcopy(self.startup.record);self.status='V_inf measurement complete';return
+                failed=[key for key,row in rows.items() if row.get('status')!='settled']
+                if self.mode=='display_start' and failed:
+                    self.error='V_inf consistency check failed for '+', '.join(failed)+'; Recalc V_inf before Start'
+                    self.startup.record.update(state='consistency_failed',status='Recalc V_inf',reason=self.error,vinf=copy.deepcopy(rows))
+                    self.parameters.startup=copy.deepcopy(self.startup.record);return
+                selected={r:m for r,m in self.parameters.models.items() if rows['%d:%d'%r].get('status')=='settled'}
+                if not selected:
+                    self.error='No sensor settled; calculate V_inf again'
+                    self.startup.record.update(state='timed_out',status='not settled',reason=self.error);return
+                for key in failed:self.parameters.measured[key]=dict(measured=False,reason='not settled')
+                self.parameters.models=selected;self.backend=self.parameters.backend()
+                self.startup=self.backend.startup(self.mode,gain=self.parameters.d33,
+                    gain_source=self.parameters.gain_source,settings=self.startup_settings)
+                all_samples,_=self.capture.assembler.live_snapshot()
+                if self.timing:all_samples=self.timing.apply(all_samples)
+                self.startup.samples={r:d for r,d in all_samples.items() if r in selected}
+                ends=self.startup._ends();index=int(np.searchsorted(ends,self.settler.checked_end))
+                if index>=len(ends):index=len(ends)-1
+                baselines={r:rows['%d:%d'%r]['value_v'] for r in selected}
+                estimates={'%d:%d'%r:dict(value=baselines[r],se=rows['%d:%d'%r]['se_v'],dropped_fraction=0.) for r in selected}
+                if not self.startup._freeze(float(ends[index]),index,baselines,estimates):
+                    self.error='Settled V_inf has no valid final-sweep seeds';return
+                self.startup.record.update(vinf=copy.deepcopy(rows),hidden_span_s=[0.,float(ends[index])],
+                    stored_vinf_used=self.mode=='display_start',baseline_window_s=[self.settler.checked_end-self.settler.settings.window_s,self.settler.checked_end])
+                self.parameters.baselines=baselines
+                if self.mode=='display_start':self.startup.record.update(state='completed',status='completed')
+                record=self.startup.record;self.parameters.startup=copy.deepcopy(record)
+                if self.mode=='display_start':
+                    self.accumulator=ForceAccumulator(self.parameters);self.accumulator.append(self.startup.samples)
+                    self.force_started=True;self.status='Force from checked V_inf; t0 %.6f s'%record['t0'];return
+                self.parameters.startup=copy.deepcopy(record);return
             if self.force_started:
                 self.accumulator.append(combined);return
             if self.mode=='drift_fit' and 't0' in self.startup.record:
@@ -332,7 +400,7 @@ class ForceDisplaySession:
         now=time.monotonic()
         if now-self._last_view>=LIVE_FRAME_INTERVAL_S or not self.capture.running:
             self.frame=self.accumulator.frame();self._last_view=now
-        return self.capture.running and not self.error and not(self.mode=='drift_fit' and self.startup.record.get('status')=='ready_to_fit')
+        return self.capture.running and not self.error and not(self.mode=='calc_vinf' and self.settler.done) and not(self.mode=='drift_fit' and self.startup.record.get('status')=='ready_to_fit')
 
     def finish(self):
         if self.mode=='drift_fit':
@@ -356,6 +424,31 @@ class ForceDisplaySession:
         self.frame=self.accumulator.frame(full=True)
         self.saved_path=save_recording(self,self.stem.with_suffix('.force.json'))
         return self.result
+
+
+class SettledForceDisplaySession(ForceDisplaySession):
+    """Product workflow: every fresh Start requires a stored, physically matching V_inf."""
+    def __init__(self,parameters,*args,settling_settings=None,baseline_records=None,**kwargs):
+        from .display_baseline import SettlingSettings,key_fields
+        if kwargs.get('mode','display_start')=='display_start' and baseline_records is None:
+            baseline_records=parameters.vinf
+        if kwargs.get('mode','display_start')=='display_start':
+            if not baseline_records:raise fm.ModelError('Calculate V_inf first')
+            selected={}
+            for ref in parameters.models:
+                name='%d:%d'%ref;row=baseline_records.get(name,{})
+                if row.get('status')!='settled' or row.get('key_fields')!=key_fields(parameters,ref):
+                    raise fm.ModelError('Calculate V_inf first: acquisition key differs for '+name)
+                if not all(isinstance(row.get(n),(int,float)) and math.isfinite(row[n]) for n in ('value_v','se_v','settle_s','reference_v')):
+                    raise fm.ModelError('Invalid V_inf statistics for '+name)
+                selected[name]=row
+            baseline_records=selected
+        requested=(parameters.sampling or {}).get('sampling_rate_requested_hz',
+            1/(rate_timing.base_sweep_s(parameters.scan)+parameters.scan.lag_us*1e-6))
+        rate_timing.scan_for_rate(parameters.scan.routes,requested,spi_clock_hz=parameters.scan.spi_clock_hz,
+            gap_ns=parameters.scan.gap_ns,first_clock_delay_ns=parameters.scan.first_clock_delay_ns)
+        super().__init__(parameters,*args,settling_settings=settling_settings or SettlingSettings(),
+            baseline_records=baseline_records,**kwargs)
 
 
 def _file_entry(path):
@@ -399,24 +492,29 @@ def save_recording(session, target):
             session.parameters.provenance["array_labels"]).save(samples_path)
     csv_path = stem.with_name(stem.name + ".csv")
     frame = session.frame
-    names = list(session.parameters.models)
+    names = list(session.parameters.positions)
     with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
         handle.write("# array_labels: " + json.dumps(session.parameters.provenance["array_labels"], sort_keys=True) + "\n")
         writer = csv.writer(handle)
-        writer.writerow(["device_time_s", "total_force_n", *[session.parameters.positions[r]+"_force_n" for r in names],
+        writer.writerow(["device_time_s", ('total_force_n_partial' if any(not r.get('measured',True) for r in session.parameters.measured.values()) else 'total_force_n'), *[session.parameters.positions[r]+"_force_n" for r in names],
                          "total_drift_n",*[session.parameters.positions[r]+"_drift_n" for r in names]])
         if len(frame.t):
             values = []
             for ref in names:
+                if ref not in frame.channels:
+                    values.append(np.full(len(frame.t),np.nan));continue
                 t, y = frame.channels[ref]
                 ix = np.searchsorted(t, frame.t, side="right")-1
                 values.append(np.where(ix >= 0, y[np.maximum(ix,0)], 0.))
-            np.testing.assert_allclose(np.sum(values, axis=0), frame.force, atol=1e-10, rtol=1e-10)
+            np.testing.assert_allclose(np.nansum(values, axis=0), frame.force, atol=1e-10, rtol=1e-10)
             drift_values=[]
             for ref in names:
+                if ref not in frame.drift_channels:
+                    drift_values.append(np.full(len(frame.t),np.nan));continue
                 t,y=frame.drift_channels[ref];ix=np.searchsorted(t,frame.t,side='right')-1
                 drift_values.append(np.where(ix>=0,y[np.maximum(ix,0)],0.))
-            writer.writerows(zip(frame.t,frame.force,*values,frame.drift_force,*drift_values))
+            for row in zip(frame.t,frame.force,*values,frame.drift_force,*drift_values):
+                writer.writerow(['' if isinstance(v,(float,np.floating)) and not np.isfinite(v) else v for v in row])
     body = {"format": FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "parameters": session.parameters.to_json(), "capture_valid": session.result.valid,
         "method":session.parameters.method,"gate_threshold":session.parameters.gate_threshold,
@@ -444,7 +542,7 @@ def save_recording(session, target):
     return target
 
 
-def load_recording(path):
+def load_recording(path, *, r_l_values=None):
     path = Path(path)
     body = evidence.read_json(path)
     arrays.reject_obsolete_tree(body, path.name, error=fm.ModelError)
@@ -460,5 +558,37 @@ def load_recording(path):
         # Reopen only the displayed intact prefix, not the tail across the fault.
         samples = {r: {k: np.asarray(v)[d["t"] <= end] for k,v in d.items()}
                    for r,d in samples.items()} if end is not None else {}
+    if r_l_values is not None:
+        from .display_rl import apply
+        original = parameters
+        parameters = apply(parameters, r_l_values)
+        if parameters.backend().basis_hash() != original.backend().basis_hash():
+            body = copy.deepcopy(body)
+            body['replay'] = dict(r_l=parameters.r_l, differs_from_recording=True,
+                                  source_unchanged=True, drift_correction='invalidated by R_l change')
     frame = calculate_frame(parameters, samples)
     return parameters, frame, body
+
+
+def save_replay(source_path,target_path,*,r_l_values=None):
+    """Save an explicitly requested replay variant under a new name, preserving its source."""
+    from types import SimpleNamespace
+    source_path=Path(source_path);target_path=Path(target_path)
+    if not target_path.name.endswith('.force.json'):target_path=target_path.with_suffix('.force.json')
+    if target_path.exists():raise fm.ModelError('Choose a new name for the replay; source recordings are immutable')
+    parameters,frame,body=load_recording(source_path,r_l_values=r_l_values)
+    entry=body['samples'];samples=Capture.load(source_path.parent/entry['file'],entry['sha256']).samples
+    raw=body.get('raw_capture');raw_path=source_path.parent/raw['file'] if raw else None
+    if raw and (Path(raw['file']).name!=raw['file'] or hashlib.sha256(raw_path.read_bytes()).hexdigest()!=raw['sha256']):
+        raise fm.ModelError('Recorded raw capture hash mismatch')
+    parameters.provenance['replay_source']=dict(file=source_path.name,recording_id=evidence.digest(evidence.read_json(source_path)))
+    result=SimpleNamespace(samples=samples,raw_file=str(raw_path) if raw_path else '',valid=body['capture_valid'],
+        reasons=lambda:body.get('capture_problems',[]),sweeps=body['sweeps'],duration_s=body['duration_s'],config=parameters.scan)
+    session=SimpleNamespace(parameters=parameters,frame=frame,error=body.get('error',''),saved_path=None,
+        backend=parameters.backend(),startup=SimpleNamespace(samples=samples),result=result,
+        drift_fit_age_s=body.get('drift_fit_age_s') if parameters.drift else None)
+    target=save_recording(session,target_path)
+    saved=evidence.read_json(target)
+    saved['replay']=dict(body.get('replay') or {},source=parameters.provenance['replay_source'],r_l=parameters.r_l)
+    evidence.write_json(target,saved)
+    return target

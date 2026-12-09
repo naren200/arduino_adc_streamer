@@ -178,8 +178,9 @@ polarity when available, otherwise warns about its initial +1 signs; its press
 listener settles 3 s and starts detection and the 20 s timeout at `t0`. V1's listener
 is unchanged. V2 has no V1 off-state controls: leakage uses `R_l`.
 
-**Force Display Start** settles for 3 s and takes its own 2 s clipped-mean baseline.
-It does not qualify or fit drift. No force appears before `t0`. The six plots show
+**Force Display Start** requires saved settled V_inf for the current acquisition.
+Use **Calc V_inf** unloaded first; Start hides a new transient and checks the stored
+reference before defining `t0`. It does not fit drift. No force appears before `t0`. The six plots show
 the package sum and B/L/C/R/T contributions, using the same package gain. Gain
 status is calibrated, provisional or initial. Parameters stay frozen for the run.
 
@@ -237,10 +238,11 @@ latency; live hardware press-to-display latency still needs verification.
 V1 and V2 display captures and exact saved replay were tested at 0.6 and 3 kHz.
 The same known weight at about 0.6, 3 and 10 kHz must still be checked on hardware
 to verify transfer of d33 from the 50-route calibration. Long unloaded recordings
-and settling defaults belong to subsequent slices; Start still uses 3 s / 2 s.
+are still needed to validate the provisional settling defaults.
 
-**Fit drift** is optional and session-local. While stopped, select **Fit duration**
-10–600 s (default 30 s); capture lasts 3 s plus that duration. At its end, the
+**Fit drift** is optional. While stopped, select **Fit duration** 10–600 s
+(default 30 s). It first settles and averages V_inf, then fits drift for that
+duration; a successful fit also saves V_inf. At its end, the
 stream is stopped and its final packet and acknowledgement are drained before
 calculating the drift statistics. Acquisition keeps one history in the capture
 assembler instead of repeatedly copying the growing drift window. Stop drains
@@ -678,3 +680,67 @@ The Teensy runs one image at a time. `scripts/flash_firmware.ps1 -Board <id> -Fi
 6. **Tests**: the registry test and the board-parametrised end-to-end and GUI tests pick the new board up without edits; `tests/test_registry.py::test_adding_a_board_is_one_entry_a_descriptor_and_a_driver` builds a throw-away board from scratch to prove it.
 
 Keep `capfit` board-neutral: it takes times + voltages (+ baseline) + R_bias and returns tau / C_total / ratio / flags.
+
+
+### Settled display V_inf and sensor R_l (slices 2–4)
+
+**Calc V_inf** measures unloaded per-sensor baselines. Provisional defaults are
+5 s adjacent windows, mean change below max(0.1 LSB, 3 SE), slope below 0.02 LSB/s,
+no clipped-mean spike flag, then 10 s averaging; timeout 180 s. Controls are in the
+display and remain provisional until hardware recordings validate them. Seconds,
+visits, clipped mean/SE, windows, slope and reference are recorded. Optional slow
+simulator voltage uses `display_slow_settling_lsb` and `display_slow_tau_s` in both
+continuous display and capv2; zero amplitude preserves existing output.
+
+`force_display/vinf_latest.json` stores latest and history per board instance/origin,
+connector/label/route, actual SPI, gap, first-clock delay, lag and ADC span. V1/V2
+share it; gain, gates, R_l and electrical refits are excluded from the key. A fresh
+completed not-settled result supersedes the old value. Cancelled/failed captures
+retain it. Invalid catalogues are reported and preserved under an `_invalid_`
+filename before a fresh acquisition creates a replacement, without format migration.
+New measurements report old/new LSB and mV, age and model/gain-based apparent drift;
+the recording retains that comparison.
+
+**Start** requires a saved matching value, hides the new transient until the measured
+settle time plus 20%, and checks another window within 0.3 LSB of the reference.
+Mismatch keeps force hidden and offers **Recalc V_inf**. Stored V_inf is used;
+`t0` and predecessors come from the final check sweep and the first transition
+counts in full. The GUI uses the settled workflow for both methods; shared
+calibration and low-level diagnostic helpers retain their existing startup policy.
+
+A package is displayable with at least one usable sensor. **Include sensors** can
+exclude routes. Missing/not-settled sensors have grey legend entries and plot
+labels; the total is explicitly partial/lower bound, with unchanged d33 and no
+rescaling. Missing CSV cells are empty, never zero; the total header says partial.
+Electrical calibration keeps its complete-package requirements.
+
+V2 has one **R_l** field per B/L/C/R/T, with source, fitted SE when applicable,
+minimum rate, **From fit**, and **All from fit**. Overrides copy the display model,
+invalidate its drift key and preserve its V_inf key. Preferences belong to the
+physical board/connector/label/package. V1 shows leakage sources instead. Open
+recordings recompute R_l; **Save display** exports a new replay variant with changed
+values and source identity, leaving the original JSON/raw companions unchanged.
+
+**R_l fit** in V2 Fit fixes current accepted C_pz, C_d0, k and R_m. It acquires at
+20 MHz, Lag_m=0 and Lag_l=0, 0.25, 0.5, 1, 2, 5, 10, 20 ms: three repeats through
+2 ms, one above, under the existing 32768-frame/600 s caps. Used records need settled
+V_inf and 1000 settled visits. The shortest records cannot span the default seconds
+windows within that cap: they report NOT_SETTLED and are excluded; thresholds
+are not silently reduced. The voltage fitter uses the exact exponential without
+the force inversion leak-approximation limit.
+
+Reports include all/short/per-lag estimates, RMS and residual trend (limit 0.3),
+a fit excluding the first second, and V_inf against measured T_l. Inconsistent
+long lags are MODEL_MISFIT and use an acceptable short-lag fit. Unresolved R_l gets
+an informative 95% profile lower bound, plus its estimated 500 Hz drift effect per
+LSB at the stated gain. Profile uncertainty assumes Gaussian weighted independent
+residuals, with variance inflation and local-Jacobian SE. Search-bound,
+uninformative or failed fits do not become defaults. Raw records and R_l analyses
+survive save/reopen. Latest entries carry R_l, origin, SE, lag range, status and
+hash-checked fixed-electrical evidence. A matching valid value/bound becomes the
+display default; invalid/mismatched evidence falls back to the assumption.
+Capacitances and saved d33 are preserved; drift depends on effective R_l.
+
+Hardware still needs sustained-rate/timing checks, known weight at several rates,
+long unloaded recordings to tune settling, and R_l identifiability/slow-process
+checks. Firmware stays frozen at 1.12.0.

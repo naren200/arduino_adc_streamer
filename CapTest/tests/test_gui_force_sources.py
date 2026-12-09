@@ -164,6 +164,8 @@ def test_automatic_measurement_saves_partial_groups_and_vmid_does_not_override(w
 def test_saved_recording_keeps_its_measurement_label_after_new_acquisition(window, app):
     measure(window)
     display = window.force_display
+    from test_gui_force_display import calculate_vinf
+    calculate_vinf(window,app)
     assert display.start()
     deadline = time.monotonic() + 10
     while display.frame is None and time.monotonic() < deadline:
@@ -272,4 +274,6 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
     assert cal.file_error_label.isHidden() and display.file_error_label.isHidden()
     assert "user override" in cal.source_label.text()
     assert "user override" in display.source_label.text()
+    from test_gui_force_display import calculate_vinf
+    calculate_vinf(window,app)
     assert display.start_button.isEnabled()

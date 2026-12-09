@@ -1,6 +1,6 @@
 # CapTest TestBoard_7953 Force Display (V1 and V2): sampling rate, R_l and settled V_inf
 
-Status: **Slices 1a and 1b plus saved drift-fit reuse implemented 2026-12-08; full regression validation complete. Hardware review pending; slices 2–4 not started.** All open questions were answered by the user on 2026-12-08 (D1-D8 below). Numeric defaults of step 3 are still provisional until the section 5 recordings exist.
+Status: **Slices 1a–4 and saved drift-fit reuse implemented.** Full regression validation for slices 2–4 passed. The sustained rate, settling thresholds and R_l identifiability still require hardware measurements.
 
 Decisions in force (user, 2026-12-08):
 
@@ -603,3 +603,43 @@ Final validation on the frozen implementation:
   known-weight/d33 comparison at several rates, per-tab timing review and saved
   drift-fit stability across real reconnects. R_l and settled-V_inf defaults
   remain the later slices' work. Slices 2–4 have not started.
+
+
+## Slices 2–4 implementation record (2026-12-09)
+
+- Slice 2 added per-sensor V2 R_l controls and reset actions, source and uncertainty
+  labels, minimum-rate checks, and replay export with source identity. R_l overrides
+  are scoped to the board instance, origin, connector, array label and package.
+  A changed R_l invalidates drift compatibility and retains the V_inf key.
+- Slice 3 added Calc V_inf, a history per acquisition key, a fresh consistency check
+  before Start, and drift fitting after settling and averaging. Partial packages
+  display only usable included sensors. Missing channels are named in the plots
+  and left blank in CSV. The sum keeps the saved package d33. The provisional
+  thresholds use the values in section 3.1. The simulator has an optional slow
+  voltage term for continuous Force Display and V2 Fit. Calibration and the
+  low-level diagnostic session retain their existing startup behavior.
+- Slice 4 added the unloaded Lag_l sweep to V2 Fit. The solver holds the current
+  electrical coefficients fixed and fits the exact voltage model. Reports retain
+  settled V_inf, per-lag diagnostics, short-lag and full-range fits, and sensitivity
+  to omitting the first second. An informative profile lower bound can become the
+  default when a point estimate is unavailable. Profile intervals assume Gaussian
+  weighted independent residuals and use variance inflation and a local Jacobian
+  for the standard error. The latest file validates the fit against the fixed
+  electrical parameters before applying it. Existing package calibration and
+  electrical coefficients retain their identity.
+- At the shortest lags, the frozen frame cap cannot provide enough elapsed time
+  for the provisional settling and averaging windows. These records report
+  NOT_SETTLED and are excluded. A sweep without valid short records cannot
+  establish short-versus-long agreement. Hardware data should guide any adjustment
+  to the settling settings. Firmware 1.12.0 uses the existing acquisition commands.
+- Existing display UI tests now acquire V_inf for their selected timing before
+  starting. A dedicated simulator test exercises the default windows. The earlier
+  90-second high-rate drift regression continues to test stop and fit behavior.
+
+
+The two CapTest groups and the final GUI rerun cover all 1,132 collected cases.
+There were **1,114 passes**, 13 existing Bash-dependent skips and five existing
+expected failures. The force engine passed all 129 tests. The Qt layout was
+verified offscreen with the V2 controls visible. Hardware validation remains
+open for sustained sampling, known-weight agreement, settling thresholds, and
+the reliability of R_l estimates on the real sensors.

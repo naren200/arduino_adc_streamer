@@ -257,6 +257,11 @@ class V2Simulator:
             else:
                 v_s = leak_target + (v_s - leak_target) * math.exp(-rest / tau_l)
                 node = v_r
+        if cfg.display_slow_settling_lsb:
+            if cfg.display_slow_tau_s<=0:raise ValueError('Slow settling time constant must be positive')
+            elapsed=np.r_[0.,np.cumsum(periods[:-1])]
+            slow=cfg.display_slow_settling_lsb*cfg.vref/4096*np.exp(-elapsed/cfg.display_slow_tau_s)
+            volts=volts+np.where(tags!=15,slow,0.)
         codes = dev._adc_noise_code(volts)
         words = ((tags << 12) | codes).astype(np.uint16)
 

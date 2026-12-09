@@ -39,12 +39,19 @@ def remember(panel, **extra):
         'center_gate': panel.center_gate_spin.value(), **extra}
 
 
-def eligibility(combo, source):
+def eligibility(combo, source, *, partial=False):
     for i in range(combo.count()):
         issues = source.quality_issues(combo.itemData(i)) if source else ['No electrical source selected']
+        if partial and source:
+            from .display_package import models_and_reasons
+            try:
+                models,reasons=models_and_reasons(source,combo.itemData(i));issues=[]
+                detail='; '.join('%s: %s'%item for item in reasons.items())
+            except ValueError as exc:issues=[str(exc)];detail='; '.join(issues)
+        else:detail='; '.join(issues)
         item = combo.model().item(i)
         item.setEnabled(not issues)
-        item.setToolTip('; '.join(issues))
+        item.setToolTip(detail)
 
 
 def rates(label, backend, samples, gain, gain_status):
@@ -76,7 +83,10 @@ def drift_report(record, positions, group_id):
              'Per route: rate ± 1 SD; second half minus first half:']
     total = 0.
     for ref, position in positions.items():
-        row = record['routes']['%d:%d' % ref]
+        row = record['routes'].get('%d:%d' % ref)
+        if row is None:
+            lines.append('%s %d:%d: not measured' % (position, *ref))
+            continue
         rate, sd = row['q_rate_c_per_s'] / gain, row['rate_sd_c_per_s']
         total += rate
         result = ('capture problem' if row.get('capture_problem') else
@@ -128,5 +138,6 @@ def corrected_positions(record, positions):
     """Position letters whose drift the record corrects, in package order."""
     if not record or not record.get('correction_enabled', True):
         return []
-    return [p for ref, p in positions.items()
-            if record['routes'].get('%d:%d' % ref, {}).get('correction_enabled', True)]
+    routes = record['routes']
+    return [position for ref, position in positions.items()
+            if (row := routes.get('%d:%d' % ref)) is not None and row.get('correction_enabled', True)]

@@ -261,7 +261,11 @@ class ScanSimulator:
             tc = rel - conn
             u = cfg.vmid - (cfg.vmid - v0) * np.exp(-tc / self.tau)
         self.v_s, self.t_last = u, rel.copy()
-        codes_s = dev._adc_noise_code(u)
+        measured_u=u
+        if cfg.display_slow_settling_lsb:
+            if cfg.display_slow_tau_s<=0:raise ValueError('Slow settling time constant must be positive')
+            measured_u=u+cfg.display_slow_settling_lsb*cfg.vref/4096*np.exp(-rel/cfg.display_slow_tau_s)
+        codes_s = dev._adc_noise_code(measured_u)
         codes_v = dev._adc_noise_code(np.full(n, v_d))
         sensor = ((self.channels << 12) | codes_s).astype(np.uint16)
         vmid = ((15 << 12) | codes_v).astype(np.uint16)

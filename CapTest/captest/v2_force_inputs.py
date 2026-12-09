@@ -88,7 +88,14 @@ class V2ForceInputs(fx.ForceInputs):
                 if row.status != 'ACCEPTED':
                     raise ValueError('fit status '+row.status)
                 arrays.check_entry(self._entries[key],self.data['array_labels'],arrays.connector_for_adc(row.adc))
-                model = RouteForceModel((row.adc,row.input), row.electrical,
+                electrical=row.electrical
+                entry=self._entries[key]
+                if 'r_l_assumed_ohm' in entry:
+                    from dataclasses import replace
+                    from .v2_rl_fit import validated_default
+                    fitted=validated_default(entry,electrical)
+                    electrical=replace(electrical,r_l_ohm=fitted['r_l_ohm'] if fitted else entry['r_l_assumed_ohm'])
+                model = RouteForceModel((row.adc,row.input), electrical,
                     row.metadata['v_fit_range_v'],row.t_l_range_s,row.t_m_range_s,settings.vref)
                 model.validate_span()
                 self._models[(row.adc,row.input)] = model
@@ -169,7 +176,12 @@ class V2ForceInputs(fx.ForceInputs):
         for r in group['routes']:
             ref=(r['adc'],r['input']);key='%d:%d'%ref
             row=self._entries.get(key,{})
-            rows[key]={k:v for k,v in row.items() if k not in sp.ROUTE_METADATA and k not in ('connector','array_label')}
+            # R_l display identification does not refit capacitance or package d33.
+            # The force backend still hashes the effective R_l and invalidates drift.
+            rows[key]={k:v for k,v in row.items() if k not in sp.ROUTE_METADATA and
+                k not in ('connector','array_label','r_l_assumed_ohm','r_l_origin','r_l_se_ohm',
+                          'r_l_lag_l_range_us','r_l_fit_status','r_l_fit')}
+            if 'r_l_assumed_ohm' in row:rows[key]['r_l_ohm']=row['r_l_assumed_ohm']
         return fingerprint(dict(method='V2',group=group,routes=rows,
             identity=arrays.entry_identity(self.data['array_labels'],group['array']),
             board=self.data['provenance'],model=self.document.get('model_revision',self.document.get('model_revision_family'))))

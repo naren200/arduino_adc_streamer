@@ -12,6 +12,8 @@ def test_sixty_second_v2_fit_at_4800_hz_enables_correction(window, app, tmp_path
     window.tabs.setCurrentWidget(panel)
     panel.method_combo.setCurrentText('V2');panel.pzt_combo.setCurrentIndex(0)
     panel.rate_spin.setValue(4.8);panel.fit_duration_spin.setValue(60)
+    from test_gui_display_settled import fast_settings
+    fast_settings(panel)
     panel.refresh_state()
     assert panel.start(mode='drift_fit')
     assert pump(app, lambda: not panel.worker.isRunning(), timeout=90)

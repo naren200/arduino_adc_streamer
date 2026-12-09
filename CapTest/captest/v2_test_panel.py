@@ -8,6 +8,7 @@ from __future__ import annotations
 from .result_files import open_result_file
 
 import math
+import copy
 import json
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -253,6 +254,9 @@ class V2TestPanel(QtWidgets.QWidget):
         buttons = QtWidgets.QGridLayout()
         self.run_button = QtWidgets.QPushButton("Run")
         self.cancel_button = QtWidgets.QPushButton("Cancel")
+        self.rl_button=QtWidgets.QPushButton('R_l fit')
+        self.rl_button.setToolTip('Fixed current C_pz/C_d/k; unloaded Lag_l sweep 0 to 20 ms at 20 MHz. Reports frame-limited NOT_SETTLED records.')
+        self.rl_button.clicked.connect(lambda:self.start_rl_fit())
         self.refit_button = QtWidgets.QPushButton("Refit")
         self.load_button = QtWidgets.QPushButton("Load parameters...")
         self.apply_button = QtWidgets.QPushButton("Apply entered parameters")
@@ -265,7 +269,7 @@ class V2TestPanel(QtWidgets.QWidget):
                                       "this session (one C_pz per channel) and compare with the individual fits.")
         for index, button in enumerate((self.run_button, self.cancel_button, self.refit_button, self.load_button,
                                         self.apply_button, self.export_button, self.save_params_button,
-                                        self.open_button, self.folder_button, self.shared_button)):
+                                        self.open_button, self.folder_button, self.shared_button,self.rl_button)):
             buttons.addWidget(button, index // 3, index % 3)
         layout.addLayout(buttons)
         self.run_button.clicked.connect(lambda: self.start())
@@ -546,6 +550,7 @@ class V2TestPanel(QtWidgets.QWidget):
         setup = self.setup()
         matrix_ok = bool(setup.conditions) and all(not vt.validate_condition(c, setup) for c in setup.conditions)
         self.run_button.setEnabled(ready and not running and matrix_ok and bool(setup.routes))
+        self.rl_button.setEnabled(ready and not running and bool(setup.routes))
         self.survey_button.setEnabled(ready and not running and matrix_ok)
         self.survey_compare_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
@@ -567,6 +572,93 @@ class V2TestPanel(QtWidgets.QWidget):
         self.message_label.setText(text)
 
     # ------------------------------------------------------------------------------ jobs
+    def start_rl_fit(self):
+        from . import v2_rl_fit
+        ready,text=self._board_state()
+        if not ready or self.running:
+            self._show_message(text);return False
+        fixed={};source=self.window.force_panel.source_for('V2')
+        records=copy.deepcopy(source._entries) if source is not None else {}
+        for key,snap in self.loaded.items():
+            if snap.status==['ACCEPTED'] and not snap.mapped_from:records[key]=v2_io.route_document(snap)
+        try:
+            for route in self.routes():
+                key='%d:%d'%route
+                snap=(self.session.latest_snapshot(route) if self.session else None) or self.loaded.get(key)
+                if snap is not None:
+                    if snap.status!=['ACCEPTED']:raise ValueError('Current electrical fit is not ACCEPTED for '+key)
+                    if snap.params.r_m_ohm!=self.bias_for(*route)[0]:raise ValueError('R_m changed for '+key)
+                    if snap.mapped_from:raise ValueError('Mapped parameters require a fresh electrical fit for '+key)
+                    fixed[route]=snap.params;records[key]=v2_io.route_document(snap)
+                elif source is not None and route in source._models:
+                    fixed[route]=source._models[route].params;records[key]=copy.deepcopy(source._entries[key])
+                else:raise ValueError('Load or measure a current V2 electrical fit for '+key)
+                from . import array_labels
+                array_labels.check_entry(records[key],self.window.settings.array_labels,array_labels.connector_for_adc(route[0]))
+                if fixed[route].r_m_ohm!=self.bias_for(*route)[0]:raise ValueError('R_m changed for '+key)
+            if not fixed:raise ValueError('Select at least one sensor')
+            if not self.window.connected_arrays.ready(list(fixed)):return False
+            setup=self.setup();setup.conditions=[vt.Condition(20_000_000,0.,lag,'r_l_fit') for lag in v2_rl_fit.LAGS_US]
+            setup.max_frames=32768;setup.max_record_s=600.;setup.pilot=False
+            session=vt.V2Session(self.window.driver.id,self.window.settings.vref,setup,
+                board_instance=self.window.force_panel.instance(),array_labels=self.window.settings.array_labels,
+                origin='simulated' if self.window.sim_check.isChecked() else 'hardware')
+            settings=self.window.force_display.settling_settings()
+        except Exception as exc:
+            self._show_message('Cannot fit R_l: '+str(exc));return False
+        gains={}
+        for route in fixed:
+            gains[route]=self.window.force_panel.d33_spin.value()*1e-12
+            group=self.window.force_panel.group_map.group_of(route)
+            if source is not None and group is not None:
+                from . import force_display
+                try:gains[route]=force_display.parameters_from_calibration(source,self.window.force_panel.group_map,
+                    group.group_id,self.window.settings,partial=True,voltage_only=True,current_d33=gains[route]).d33
+                except ValueError:pass
+        self._rl_session=session;self.running='r_l_fit'
+        def job(measurement):
+            value=v2_rl_fit.run(measurement.client,session,fixed,clock=measurement.clock,settings=settings,
+                should_stop=measurement.should_stop,log=measurement.on_log,
+                display_gain_c_per_n=gains)
+            value['latest_path']=str(v2_rl_fit.publish(session,value['routes'],records,force_state=source.document.get('force_state') if source is not None else None))
+            return value
+        if not self.window.start_job(job,acquisition='v2_test'):
+            self.running=None;return False
+        self._show_message('Measuring R_l; leave every selected sensor unloaded. Raw records are saved per condition.')
+        self.refresh_state();return True
+
+    def _rl_finished(self,value,*,notify=True):
+        lines=['R_l fit; fixed current C_pz, C_d0 and k.',
+            'Uncertainty: Gaussian weighted residual profile (95% delta chi-square 3.841); local Jacobian SE; residual independence assumed.']
+        points=[]
+        for name,row in value['routes'].items():
+            def describe(result):
+                v=result.get('r_l_ohm')
+                return ('> ' if result.get('status')=='LOWER_BOUND' else '')+('%.5g GOhm'%(v/1e9) if v else result.get('status','unavailable'))+(' +/- %.3g GOhm SE'%(result['se_ohm']/1e9) if result.get('se_ohm') else '')
+            lines.append('%s: %s; all lags %s; <=2 ms %s; selected %s; %s'%(name,row['status'],
+                describe(row['all_lags']),describe(row['short_lags']),row['selection'],', '.join(row['flags']) or 'no model flags'))
+            lines.append('  Exclude first %g s: %s; lower-bound display effect at 500 Hz: %s mN/s per LSB (d33 %g pC/N)'%
+                (row['exclude_first_s'],describe(row['excluded_early_fit']),row.get('display_effect_mn_per_s_per_lsb') if row.get('display_effect_at_500hz_supported') else 'unsupported at 500 Hz',row['display_gain_c_per_n']*1e12))
+            for lag,result in row['per_lag'].items():lines.append('  Lag_l %g ms: %s'%(float(lag)/1000,describe(result)))
+            lines.append('  All-lag residual RMS %.4g mV; trend corr %.4g (limit 0.3)'%
+                (row['all_lags'].get('rms_v',float('nan'))*1000,row['all_lags'].get('residual_trend_r',float('nan'))))
+            lines.append('  Records: '+', '.join(sorted({r['status'] for r in row['records']})))
+            excluded=[r for r in row['records'] if r['status']!='SETTLED']
+            if excluded:lines.append('  Excluded Lag_l: '+', '.join('%g ms'%v for v in sorted({r['lag_l_us']/1000 for r in excluded}))+': NOT_SETTLED or invalid; see raw session for limits/reasons.')
+            points.append((name,row['vinf_vs_lag']))
+        lines.append('Saved '+value['latest_path']);self._show_message('\n'.join(lines))
+        if not hasattr(self,'rl_plot'):
+            self.rl_plot=pg.PlotWidget(title='Settled V_inf versus measured T_l (report only)')
+            self.rl_plot.setLabel('bottom','Measured T_l',units='ms');self.rl_plot.setLabel('left','V_inf',units='V')
+            self.workspace.layout().addWidget(self.rl_plot);self.rl_plot.addLegend()
+        self.rl_plot.clear()
+        for i,(name,values) in enumerate(points):
+            self.rl_plot.plot([r['t_l_s']*1000 for r in values],[r['v_inf_v'] for r in values],
+                pen=pg.mkPen(COLORS[i%len(COLORS)]),symbol='o',name=name)
+        if notify:
+            self.window.force_panel.v2_latest_published(value['latest_path'],acquired=True,error='')
+            self.window.force_display.refresh_state()
+
     def _fit_modes(self) -> dict:
         """Modes and entered values; a 'loaded' value is looked up per route (``V2Session.loaded_for``)."""
         def value(mode_combo, spin):
@@ -658,6 +750,9 @@ class V2TestPanel(QtWidgets.QWidget):
         if (kind in ('run','survey') and self.session is not None and
                 (isinstance(value, vt.V2Session) or any('route' in row for row in self.session.analyses))):
             self._save_latest(acquired=True)     # also after a cancelled run: finished routes are already published
+        if kind=='r_l_fit' and isinstance(value,dict) and value.get('purpose')=='r_l_fit':
+            self.session=self._rl_session;self._refresh_snapshots();self._refresh_views(select_last=True)
+            self._rl_finished(value);self.refresh_state();return
         if isinstance(value, vt.V2Session):
             self._show_message("Run finished: %d transients saved in %s" % (len(value.transients), value.folder))
             if kind=='survey':
@@ -669,8 +764,10 @@ class V2TestPanel(QtWidgets.QWidget):
             self._show_message(value.label)
             self.compare_label.setText(self._comparison_text(value))
         else:
-            self._show_message("%s did not complete: %s" % ("ADC C_d survey" if kind=="survey" else "Run" if kind == "run" else "Measure and compare",
+            self._show_message("%s did not complete: %s" % ("R_l fit" if kind=="r_l_fit" else "ADC C_d survey" if kind=="survey" else "Run" if kind == "run" else "Measure and compare",
                                                            error or "stopped"))
+            if kind=='r_l_fit':
+                self._show_message(self.message_label.text()+' Raw records retained: '+str(self._rl_session.folder))
             if kind=='survey':
                 folder=self.session.folder if self.session is not None else None
                 self.survey_label.setStyleSheet('color: #dc5149;')
@@ -978,10 +1075,12 @@ class V2TestPanel(QtWidgets.QWidget):
         for key in session.routes_info:
             self.add_route(tuple(int(x) for x in key.split(":")))
         self._refresh_snapshots()
-        self._refresh_views()
+        self._refresh_views(select_last=any(row.get('kind')=='r_l_fit' for row in session.analyses))
         self._show_message("Opened %s: %d transients, %d analysis revisions, %d comparisons%s" % (
             path, len(session.transients), len(session.analyses), len(session.comparisons),
             ("; " + "; ".join(session.notes)) if session.notes else ""))
+        rl_rows={'%d:%d'%tuple(row['route']):row['result'] for row in session.analyses if row.get('kind')=='r_l_fit'}
+        if rl_rows:self._rl_finished(dict(routes=rl_rows,latest_path=str(path)),notify=False)
         self.refresh_state()
         return True
 

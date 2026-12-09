@@ -15,6 +15,7 @@ from .force_calibration_panel import AnalysisWorker
 from . import force_controls, force_display_timing as rate_timing, protocol, saved_drift
 from .force_startup import StartupSettings,SessionDriftFits,MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S
 from .link import VirtualClock
+from . import display_rl, display_baseline
 
 
 class DisplayWorker(QtCore.QThread):
@@ -28,7 +29,7 @@ class DisplayWorker(QtCore.QThread):
         self.stop_requested = threading.Event()
         link = getattr(getattr(getattr(session, 'capture', None), 'client', None), 'link', None)
         clock = getattr(getattr(link, 'device', None), 'clock', None)
-        self.fast_virtual_fit = getattr(session, 'mode', '') == 'drift_fit' and isinstance(clock, VirtualClock)
+        self.fast_virtual_fit = getattr(session, 'mode', '') in ('drift_fit','calc_vinf') and isinstance(clock, VirtualClock)
 
     def run(self):
         error = ""
@@ -83,10 +84,12 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.opened_body = None
         self._last_sampling = None
         self._rates_session = None
+        self._plot_label_key = None
         self._operation_completed = None
         self.drift_fits=SessionDriftFits()
         self.saved_drift_fits=saved_drift.SavedDriftFits(
             settings_module.results_dir(self.window.driver.id)/"force_display")
+        self.vinf_store=display_baseline.BaselineStore(settings_module.results_dir(self.window.driver.id)/"force_display"/"vinf_latest.json")
         self._build()
         self._load_groups()
         self.method_combo.currentTextChanged.connect(self._method_changed)
@@ -168,6 +171,25 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.correction_label = QtWidgets.QLabel(); self.correction_label.setWordWrap(True)
         self.scan_label = QtWidgets.QLabel(); self.scan_label.setWordWrap(True)
         for widget in (self.gain_label, self.correction_label, self.scan_label): layout.addWidget(widget)
+        include_row=QtWidgets.QHBoxLayout();include_row.addWidget(QtWidgets.QLabel('Include sensors:'));self.include_checks={}
+        for position in ('B','L','C','R','T'):
+            check=QtWidgets.QCheckBox(position);check.setChecked(True)
+            check.setToolTip('Include this sensor when it has a usable fit and settled V_inf. Partial totals are not rescaled.')
+            check.toggled.connect(self._included_changed);self.include_checks[position]=check;include_row.addWidget(check)
+        layout.addLayout(include_row)
+        self.rl_box=QtWidgets.QGroupBox('Sensor leakage R_l')
+        rl_form=QtWidgets.QGridLayout(self.rl_box);self.rl_spins={};self.rl_labels={};self.rl_resets={}
+        for i, position in enumerate(('B','L','C','R','T')):
+            spin=QtWidgets.QDoubleSpinBox();spin.setRange(.001,1e9);spin.setDecimals(6);spin.setSuffix(' GOhm')
+            label=QtWidgets.QLabel();label.setWordWrap(True)
+            reset=QtWidgets.QPushButton('From fit');reset.clicked.connect(lambda _=False,p=position:self._reset_rl(p))
+            spin.valueChanged.connect(self._rl_changed)
+            self.rl_spins[position]=spin;self.rl_labels[position]=label;self.rl_resets[position]=reset
+            rl_form.addWidget(QtWidgets.QLabel(position),i,0);rl_form.addWidget(spin,i,1)
+            rl_form.addWidget(reset,i,2);rl_form.addWidget(label,i,3)
+        reset_all=QtWidgets.QPushButton('All from fit');reset_all.clicked.connect(lambda:self._reset_rl())
+        rl_form.addWidget(reset_all,5,0,1,3);layout.addWidget(self.rl_box)
+        self.v1_leak_label=QtWidgets.QLabel();self.v1_leak_label.setWordWrap(True);layout.addWidget(self.v1_leak_label)
         self.reuse_drift_check=QtWidgets.QCheckBox('Use saved drift fit')
         self.reuse_drift_check.setChecked(self.window.settings.force_views.get('display',{}).get('reuse_saved_drift',True))
         self.reuse_drift_check.setToolTip('Reuse the latest valid matching fit from disk; its age and source are shown. Physical drift may have changed.')
@@ -176,6 +198,21 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.saved_fit_label=QtWidgets.QLabel();self.saved_fit_label.setWordWrap(True)
         self.saved_fit_label.setStyleSheet('color: #b35900;')
         layout.addWidget(self.saved_fit_label)
+        self.calc_vinf_button=QtWidgets.QPushButton('Calc V_inf')
+        self.calc_vinf_button.clicked.connect(lambda:self.start(mode='calc_vinf'));layout.addWidget(self.calc_vinf_button)
+        self.vinf_label=QtWidgets.QLabel('Calculate V_inf first');self.vinf_label.setWordWrap(True);layout.addWidget(self.vinf_label)
+        self.vinf_report_label=QtWidgets.QLabel();self.vinf_report_label.setWordWrap(True);layout.addWidget(self.vinf_report_label)
+        self.settling_box=QtWidgets.QGroupBox('V_inf settling (provisional hardware defaults)')
+        settling_form=QtWidgets.QFormLayout(self.settling_box);self.settling_spins={}
+        defaults=display_baseline.SettlingSettings()
+        saved_settling=self.window.settings.force_views.get('display',{}).get('settling',{})
+        for key,label,suffix in [('window_s','Window',' s'),('averaging_s','Average after settling',' s'),
+                ('minimum_change_lsb','Window change floor',' LSB'),('maximum_slope_lsb_per_s','Maximum slope',' LSB/s'),
+                ('timeout_s','Timeout',' s'),('margin','Restart margin',''),('consistency_lsb','Restart tolerance',' LSB')]:
+            spin=QtWidgets.QDoubleSpinBox();spin.setDecimals(3);spin.setRange(.001,3600.)
+            spin.setValue(saved_settling.get(key,getattr(defaults,key)));spin.setSuffix(suffix)
+            spin.valueChanged.connect(self._settling_changed);self.settling_spins[key]=spin;settling_form.addRow(label,spin)
+        layout.addWidget(self.settling_box)
         self.fit_drift_button=QtWidgets.QPushButton('Fit drift')
         self.fit_duration_spin=QtWidgets.QSpinBox()
         self.fit_duration_spin.setRange(MIN_DRIFT_FIT_S,MAX_DRIFT_FIT_S)
@@ -233,16 +270,103 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.graphs = pg.GraphicsLayoutWidget()
         right.addWidget(self.graphs,1)
         self.plots, self.curves = {}, {}
+        self.missing_labels={};self.legend_labels={};self.curve_pens={}
         colors = {"SUM":"#e8e8e8", "B":"#4d9be6", "L":"#e7a147", "C":"#b57be0", "R":"#4ac394", "T":"#ee7777"}
         for i, name in enumerate(("SUM", "B", "L", "C", "R", "T")):
             plot = self.graphs.addPlot(row=i//2,col=i%2,title="Package sum" if name=="SUM" else name)
             plot.setLabel("left","Relative force",units="N");plot.setLabel("bottom","Device time",units="s")
             plot.addItem(pg.InfiniteLine(pos=0,angle=0,pen=pg.mkPen("#ed4242",style=QtCore.Qt.PenStyle.DashLine)))
             curve = plot.plot(pen=pg.mkPen(colors[name],width=2 if name=="SUM" else 1.4))
+            legend=pg.TextItem(name,color='#cccccc',anchor=(0,0));plot.addItem(legend,ignoreBounds=True)
+            plot.getViewBox().sigRangeChanged.connect(lambda _vb,ranges,_changed,item=legend:item.setPos(ranges[0][0],ranges[1][1]))
+            self.curve_pens[name]=curve.opts['pen'];self.legend_labels[name]=legend
+            missing=pg.TextItem('',color='#999999',anchor=(.5,.5));plot.addItem(missing,ignoreBounds=True);missing.hide()
+            plot.getViewBox().sigRangeChanged.connect(lambda _vb,ranges,_changed,item=missing: item.setPos(sum(ranges[0])/2,sum(ranges[1])/2))
+            self.missing_labels[name]=missing
             self.plots[name], self.curves[name] = plot, curve
             if name != "SUM":plot.setXLink(self.plots["SUM"])
         self.array_combo.currentIndexChanged.connect(self._array_changed)
         self.pzt_combo.currentIndexChanged.connect(self._selection_changed)
+
+    def _included_changed(self, *_):
+        if self.is_busy():return
+        saved=self.window.settings.force_views.get('display',{}).get('included_sensors',{}).copy()
+        if self._source() is None or self.group_id() not in self._source().group_ids:return
+        saved[display_rl.selection_key(self._source(),self.group_id())]=[p for p,w in self.include_checks.items() if w.isChecked()]
+        force_controls.remember(self,included_sensors=saved);self._selection_changed()
+
+    def settling_settings(self):
+        return display_baseline.SettlingSettings(**{k:w.value() for k,w in self.settling_spins.items()})
+
+    def _settling_changed(self, *_):
+        force_controls.remember(self,settling={k:w.value() for k,w in self.settling_spins.items()})
+        self.refresh_state()
+
+    def _rl_values(self):
+        if not self.parameters or self.parameters.method != 'V2':
+            return {}
+        return {'%d:%d' % ref: model.params.r_l_ohm
+                for ref, model in self.parameters.models.items()}
+
+    def _reset_rl(self, position=None):
+        if not self.parameters or self.parameters.method != 'V2':
+            return
+        refs = [ref for ref in self.parameters.models
+                if position is None or position == self.parameters.positions[ref]]
+        self._edit_rl({'%d:%d' % ref: None for ref in refs})
+
+    def _rl_changed(self, value):
+        if not self.parameters or self.parameters.method != 'V2':
+            return
+        spin = self.sender()
+        for ref in self.parameters.models:
+            if spin is self.rl_spins[self.parameters.positions[ref]]:
+                self._edit_rl({'%d:%d' % ref: value * 1e9})
+                break
+
+    def _edit_rl(self, changes):
+        if not changes or self.is_busy():
+            return
+        if self.opened_path is not None:
+            path = self.opened_path
+            values = self._rl_values()
+            for key, value in changes.items():
+                values[key] = self.parameters.r_l.get(key, {}).get('fit_r_l_ohm', values[key]) if value is None else value
+
+            def completed(result):
+                self.parameters, self.frame, self.opened_body = result
+                self._describe(self.parameters)
+                self._draw(self.frame)
+                self.status_label.setText('Replay recomputed with displayed R_l; original recording unchanged.')
+
+            self._operate(lambda:fd.load_recording(path, r_l_values=values), completed)
+        elif self._source() is not None:
+            saved = self.window.settings.force_views.get('display', {}).get('r_l_overrides', {}).copy()
+            state_key = display_rl.selection_key(self._source(), self.group_id())
+            overrides = saved.get(state_key, {}).copy()
+            for key, value in changes.items():
+                if value is None:
+                    overrides.pop(key, None)
+                else:
+                    overrides[key] = value
+            saved[state_key] = overrides
+            force_controls.remember(self, r_l_overrides=saved)
+            self._selection_changed()
+
+    def _describe_rl(self, parameters):
+        v2=parameters.method=='V2';self.rl_box.setVisible(v2);self.v1_leak_label.setVisible(not v2)
+        if not v2:
+            self.v1_leak_label.setText('V1 leakage: '+', '.join(parameters.positions[r]+': '+
+                getattr(parameters.leakage.get(r),'kind','none') for r in parameters.models));return
+        for ref,p in parameters.positions.items():
+            self.rl_spins[p].setEnabled(ref in parameters.models);self.rl_resets[p].setEnabled(ref in parameters.models)
+            if ref not in parameters.models:self.rl_labels[p].setText('not measured')
+        for ref, model in parameters.models.items():
+            p=parameters.positions[ref];row=parameters.r_l.get('%d:%d'%ref,{})
+            spin=self.rl_spins[p];spin.blockSignals(True);spin.setValue(model.params.r_l_ohm/1e9);spin.blockSignals(False)
+            minimum=1/(rate_timing.MAX_LEAK_RATIO*model.params.r_l_ohm*model.params.c_pz_f+parameters.sampling['predicted']['%d:%d'%ref]['t_m_s'])
+            self.rl_labels[p].setText('%s; min %.3g Hz%s'%(row.get('source','assumed in V2 fit'),minimum,
+                '; SE %.3g GOhm'%(row['se_ohm']/1e9) if row.get('se_ohm') else ''))
 
     def _timing_changed(self, *_):
         if self.method_combo.currentText() == 'V2':
@@ -359,7 +483,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         for curve in self.curves.values():curve.setData([],[])
         self.refresh_state()
 
-    def _resolve(self):
+    def _resolve(self, *, for_voltage=False):
         cal = self.window.force_panel
         source=self._source()
         if source is None:raise ValueError("Load electrical inputs for method "+self.method_combo.currentText())
@@ -372,7 +496,16 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         schedule=self._sync_timing(source)
         parameters=fd.parameters_from_calibration(source,cal.group_map,gid,self.window.settings,
             controller=controller,current_d33=cal.d33_spin.value()*1e-12 if cal.forces is source and cal.group_id()==gid else None,
-            sampling_rate_hz=self.rate_spin.value()*1e3, **schedule)
+            sampling_rate_hz=self.rate_spin.value()*1e3,partial=True,voltage_only=True, **schedule)
+        state_key=display_rl.selection_key(source,gid)
+        included=self.window.settings.force_views.get('display',{}).get('included_sensors',{}).get(state_key,['B','L','C','R','T'])
+        for ref in list(parameters.models):
+            if parameters.positions[ref] not in included:
+                parameters.models.pop(ref);parameters.measured['%d:%d'%ref]=dict(measured=False,reason='excluded by user')
+        if not parameters.models:raise ValueError('Include at least one sensor with a usable electrical fit')
+        values=self.window.settings.force_views.get('display',{}).get('r_l_overrides',{}).get(state_key,{})
+        parameters=display_rl.with_fitted_defaults(parameters,getattr(source,'_entries',{}))
+        parameters=display_rl.apply(parameters,values)
         parameters.gate_threshold=self.gate_spin.value()
         parameters.center_gate_threshold=self.center_gate_spin.value()
         entry=source.data['force_inputs']['d33_eff_c_per_n'].get(gid,{})
@@ -382,6 +515,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         if parameters.gain_status!='initial' and calibration_gates!=(parameters.gate_threshold,parameters.center_gate_threshold):
             parameters.notes.append('gate outer %d / center %d LSB; d33_eff calibrated at outer %d / center %d LSB'%(
                 parameters.gate_threshold,parameters.center_gate_threshold,*calibration_gates))
+        parameters.vinf=self.vinf_store.get(parameters)
+        if self.vinf_store.last_notice:parameters.notes.append(self.vinf_store.last_notice)
+        if parameters.vinf and not for_voltage:
+            for ref in list(parameters.models):
+                if '%d:%d'%ref not in parameters.vinf:
+                    parameters.models.pop(ref);parameters.measured['%d:%d'%ref]=dict(measured=False,reason='not settled')
+        if parameters.method=='V2' and not for_voltage:
+            rate_timing.validate_v2(parameters.scan,parameters.models,parameters.positions,parameters.sampling)
         parameters.drift=self.drift_fits.get(parameters.backend(),parameters.d33,parameters.gain_source)
         if parameters.drift is None and self.reuse_drift_check.isChecked():
             parameters.drift=self.saved_drift_fits.get(parameters.backend(),parameters.d33,parameters.gain_source)
@@ -392,6 +533,14 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         return parameters
 
     def _describe(self, parameters):
+        self._plot_label_key = None
+        for ref,position in parameters.positions.items():
+            self.include_checks[position].blockSignals(True)
+            self.include_checks[position].setChecked(parameters.measured.get('%d:%d'%ref,{}).get('reason')!='excluded by user')
+            self.include_checks[position].blockSignals(False)
+        self._describe_rl(parameters)
+        available=[parameters.positions[r] for r in parameters.models if '%d:%d'%r in parameters.vinf]
+        self.vinf_label.setText('Saved settled V_inf: '+', '.join(available) if available else 'Calculate V_inf first')
         self._describe_timing(parameters)
         self.quality_label.setText("; ".join(parameters.notes))
         self._drift_available(parameters)
@@ -447,10 +596,13 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         other_busy |= bool(self.window.script_worker and self.window.script_worker.isRunning())
         ready=False
         if not busy and not other_busy and (self.opened_path is not None or self.run_session is not None):
-            ready=bool(self._source() and not self._source().quality_issues(self.group_id()))
+            try:
+                from .display_package import models_and_reasons
+                ready=bool(models_and_reasons(self._source(),self.group_id())[0]) if self._source() else False
+            except ValueError:ready=False
         elif not busy and not other_busy:
             try:
-                params=self._resolve();ready=True
+                params=self._resolve(for_voltage=True);ready=True
                 if self.opened_path is None and self.run_session is None:
                     self.parameters=params;self._describe(params)
             except Exception as exc:
@@ -470,22 +622,33 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         self.source_label.setText("Source: %s — %s" % (selection,Path(source).name) if source
                                  else cal._source_error or "Measure a package or load a full force-input file.")
         self.source_label.setToolTip(source or "")
-        self.start_button.setEnabled(not busy and not other_busy and ready and self.window.session is not None and self.window.firmware_is_ready())
+        acquisition_ready=not busy and not other_busy and ready and self.window.session is not None and self.window.firmware_is_ready()
+        force_issue=''
+        try:has_vinf=bool(self._resolve().vinf) if acquisition_ready else False
+        except Exception as exc:has_vinf=False;force_issue=str(exc)
+        if force_issue and not busy and not self.timing_label.text().endswith(force_issue):
+            self.timing_label.setText(self.timing_label.text()+'\n'+force_issue)
+        self.start_button.setEnabled(acquisition_ready and has_vinf)
+        self.start_button.setToolTip('' if has_vinf else force_issue or 'Calculate V_inf first')
+        self.calc_vinf_button.setEnabled(acquisition_ready)
+        self.settling_box.setEnabled(not busy and not other_busy)
         self.stop_button.setEnabled(bool(self.worker and self.worker.isRunning()))
-        self.save_button.setEnabled(not busy and self.run_session is not None and self.run_session.saved_path is not None)
+        self.save_button.setEnabled(not busy and (self.opened_path is not None or self.run_session is not None and self.run_session.saved_path is not None))
         self.open_button.setEnabled(not busy and not other_busy)
         self.load_button.setEnabled(not busy and not other_busy)
         self.latest_button.setEnabled(not busy and not other_busy and cal.latest_button.isEnabled())
         self.array_combo.setEnabled(not busy);self.pzt_combo.setEnabled(not busy)
         self.method_combo.setEnabled(not busy and not other_busy);self.gate_spin.setEnabled(not busy and not other_busy)
         self.center_gate_spin.setEnabled(not busy and not other_busy)
-        self.fit_drift_button.setEnabled(self.start_button.isEnabled())
+        self.fit_drift_button.setEnabled(acquisition_ready and not force_issue)
+        for check in self.include_checks.values():check.setEnabled(not busy and not other_busy)
+        self.rl_box.setEnabled(not busy and not other_busy)
         self.fit_duration_spin.setEnabled(not busy and not other_busy)
         self.reuse_drift_check.setEnabled(not busy and not other_busy)
         self.rate_spin.setEnabled(not busy and not other_busy)
         for widget in (self.spi_spin, self.gap_spin, self.first_clock_spin):
             widget.setEnabled(not busy and not other_busy and self.method_combo.currentText() == 'V2')
-        force_controls.eligibility(self.pzt_combo,self._source())
+        force_controls.eligibility(self.pzt_combo,self._source(),partial=True)
         if self.method_combo.currentText()=='V2':
             from .v2_io import latest_path
             self.latest_button.setEnabled(not busy and not other_busy and
@@ -516,16 +679,24 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         if self.window.script_worker and self.window.script_worker.isRunning():return False
         if not self.window.firmware_is_ready():return False
         try:
-            parameters=self._resolve()
-            self.run_session=fd.ForceDisplaySession(parameters,self.window.session.client,
+            parameters=self._resolve(for_voltage=mode!='display_start')
+            if mode=='display_start':
+                if not parameters.vinf:raise ValueError('Calculate V_inf first')
+                for ref in list(parameters.models):
+                    if '%d:%d'%ref not in parameters.vinf:
+                        parameters.models.pop(ref);parameters.measured['%d:%d'%ref]=dict(measured=False,reason='not settled')
+            self.run_session=fd.SettledForceDisplaySession(parameters,self.window.session.client,
                 settings_module.results_dir(self.window.driver.id)/"force_display",
                 simulated=self.window.sim_check.isChecked(),mode=mode,
                 startup_settings=StartupSettings(fit_duration_s=self.fit_duration_spin.value()),
-                drift_fit=parameters.drift if mode=="display_start" else None)
+                drift_fit=parameters.drift if mode=="display_start" else None,
+                settling_settings=self.settling_settings(),baseline_records=parameters.vinf if mode=='display_start' else None)
         except Exception as exc:
             self.status_label.setText("Cannot start: "+str(exc));return False
         force_controls.remember(self,fit_duration_s=self.fit_duration_spin.value(),
             sampling_rate_hz=self.rate_spin.value()*1e3, **self._v2_schedule)
+        if mode in ('calc_vinf','drift_fit'):
+            self.vinf_report_label.setText('');self.vinf_report_label.setStyleSheet('');self.calc_vinf_button.setText('Calc V_inf')
         self.parameters=self.run_session.parameters;parameters=self.parameters;self.opened_path=self.opened_body=None;self.frame=None
         self._describe(parameters)
         for curve in self.curves.values():curve.setData([],[])
@@ -556,6 +727,26 @@ class ForceDisplayPanel(QtWidgets.QWidget):
             parameters = self.run_session.parameters
             self._last_sampling = ((parameters.method, parameters.scan.signature()), parameters.sampling)
             self._describe_timing(parameters)
+        if self.run_session and self.run_session.mode in ('calc_vinf','drift_fit') and not error and self.run_session.parameters.startup.get('state')=='completed':
+            try:
+                params=self.run_session.parameters
+                comparison=self.vinf_store.put(params,params.vinf)
+                if comparison:
+                    self.vinf_report_label.setText('; '.join('%s: delta %+.3g LSB / %+.3g mV; apparent %+.3g mN/s; previous %.1f min ago'%
+                        (key,row['delta_lsb'],row['delta_mv'],row.get('apparent_drift_mn_per_s',float('nan')),row['age_s']/60)
+                        for key,row in comparison.items()))
+                if self.vinf_store.last_notice:self.vinf_report_label.setText(self.vinf_report_label.text()+'\n'+self.vinf_store.last_notice)
+                body=force_evidence.read_json(path);body['vinf_comparison']=comparison
+                if self.vinf_store.last_notice:body['vinf_catalogue_notice']=self.vinf_store.last_notice
+                body['parameters']['vinf']=params.vinf
+                force_evidence.write_json(path,body)
+            except Exception as exc:
+                self.vinf_report_label.setStyleSheet('color: #dc5149;');self.vinf_report_label.setText('V_inf could not be saved: '+str(exc))
+                self.status_label.setText('V_inf could not be saved: '+str(exc));self.window.append_log(self.status_label.text())
+        if self.run_session and self.run_session.mode=='calc_vinf':
+            self.status_label.setText('V_inf '+self.run_session.parameters.startup.get('state','stopped')+'. '+', '.join(key+': '+row.get('status','unknown')+
+                (' (last slope %s LSB/s)'%row.get('check',{}).get('slope_lsb_per_s') if row.get('status')!='settled' else '') for key,row in self.run_session.parameters.vinf.items()))
+            self.run_session=None;self.frame=None
         if self.run_session and self.run_session.mode=='drift_fit':
             if error:self.status_label.setText('Drift fit discarded because capture/recording failed: '+error+'. '+
                 ('Recording saved: '+str(path) if path else 'Recording was not saved; see the log.'))
@@ -576,6 +767,7 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                     'Drift fit finished: corrects %s. '%('all routes' if len(corrected)==len(positions) else ', '.join(corrected)))+
                     ('Recording saved: '+str(path) if path else 'Recording was not saved; see the log.'))
             self.run_session=None;self.frame=None
+        if error and 'Recalc V_inf' in error:self.calc_vinf_button.setText('Recalc V_inf')
         self.window.append_log("Force Display: "+self.status_label.text())
         self.refresh_state()
 
@@ -588,13 +780,52 @@ class ForceDisplayPanel(QtWidgets.QWidget):
         if newest is not self.frame:
             self._draw(newest)
 
+    def _update_plot_labels(self, correction_suffix):
+        parameters = self.parameters
+        missing = {
+            position: parameters.measured.get('%d:%d' % ref, {}).get('reason', 'not measured')
+            for ref, position in parameters.positions.items()
+            if ref not in parameters.models
+        }
+        key = (parameters.group_id, tuple(missing.items()), correction_suffix)
+        if self._plot_label_key == key:
+            return
+        self._plot_label_key = key
+        for name, plot in self.plots.items():
+            item = self.missing_labels[name]
+            if name in missing:
+                reason = missing[name]
+                title = name + ' - not measured: ' + reason
+                self.curves[name].setData([], [])
+                self.curves[name].setPen(pg.mkPen('#999999'))
+                self.legend_labels[name].setText(title, color='#999999')
+                plot.setTitle(title, color='#999999')
+                item.setText('Not measured\n' + reason)
+                x, y = plot.viewRange()
+                item.setPos(sum(x) / 2, sum(y) / 2)
+                item.show()
+                continue
+            item.hide()
+            self.curves[name].setPen(self.curve_pens[name])
+            if name == 'SUM' and missing:
+                count = len(parameters.models)
+                title = 'Partial: %d of 5 sensors (%s missing); lower bound' % (count, ', '.join(missing))
+                legend = 'SUM - partial %d of 5' % count
+            elif name == 'SUM':
+                title = parameters.group_id + ' - package sum'
+                legend = name
+            else:
+                title = legend = name
+            self.legend_labels[name].setText(legend, color='#cccccc')
+            plot.setTitle(title + correction_suffix, color='#cccccc')
+
     def _draw(self,frame):
         if frame is None or self.parameters is None:return
         self.frame=frame
         if self.run_session:self._drift_available(self.run_session.parameters)
         frame=frame.for_correction(self.drift_check.isChecked())
         off='' if self.drift_check.isChecked() else ' | drift correction off'
-        for name,plot in self.plots.items():plot.setTitle((self.parameters.group_id+' - package sum' if name=='SUM' else name)+off)
+        self._update_plot_labels(off)
         self.context_label.setText('%s | %s | d33 %+.3f pC/N (%s) | gate %s | arrays %s%s' %
             (self.parameters.method,self.parameters.group_id,self.parameters.d33*1e12,self.parameters.gain_status,
              (self.run_session.backend if self.run_session else self.parameters.backend()).gate_text(),self.parameters.provenance['array_labels'],off))
@@ -641,9 +872,11 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                 self.window.append_log(self.status_label.text())
 
     def save_display(self,path=None):
-        if self.is_busy() or self.run_session is None or self.run_session.result is None:return False
+        if self.is_busy() or (self.opened_path is None and (self.run_session is None or self.run_session.result is None)):return False
         if path is None:
-            path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Save force display",str(self.run_session.saved_path),
+            default=(self.opened_path.with_name(self.opened_path.name.replace('.force.json','_replay.force.json'))
+                     if self.opened_path is not None else self.run_session.saved_path)
+            path,_=QtWidgets.QFileDialog.getSaveFileName(self,"Save force display",str(default),
                                                        "Force display recording (*.force.json)")
         if not path:return False
         def completed(target):
@@ -656,6 +889,9 @@ class ForceDisplayPanel(QtWidgets.QWidget):
                                 "drift_visible":self.drift_check.isChecked()}
             force_evidence.write_json(target,body)
             self.status_label.setText("Saved graphs, raw data, CSV and parameters: "+str(target))
+        if self.opened_path is not None:
+            source=self.opened_path;values=self._rl_values()
+            return self._operate(lambda:fd.save_replay(source,path,r_l_values=values),completed)
         return self._operate(lambda:fd.save_recording(self.run_session,path),completed)
 
     def open_recording(self,path=None):
