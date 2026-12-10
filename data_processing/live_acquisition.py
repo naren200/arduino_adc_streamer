@@ -1,4 +1,6 @@
 """GUI lifecycle and latest-state rendering for profile-selected acquisition."""
+
+from diagnostics import diagnostic
 from copy import deepcopy
 import math
 import time
@@ -82,7 +84,7 @@ class LiveAcquisitionMixin:
     def _log_stall_watchdog_messages(self):
         watchdog = getattr(self, '_stall_watchdog', None)
         for message in watchdog.pop_messages() if watchdog is not None else ():
-            self.log_status(message)
+            diagnostic(self, 'warning', message)
 
     def _stop_stall_watchdog(self):
         timer = getattr(self, '_stall_beat_timer', None)
@@ -103,8 +105,8 @@ class LiveAcquisitionMixin:
                 summary.update(complete=False, interruption=reason)
                 if summary is getattr(self, 'capture_summary', None):
                     self._capture_incomplete_reason = reason
-                self.log_status(f"Capture {summary['generation']} incomplete: {reason}")
-                self.statusBar().showMessage(f'Capture incomplete: {reason}')
+                diagnostic(self, 'error', f"Capture {summary['generation']} incomplete: {reason}", status='Capture incomplete. See log for details.')
+                self.statusBar().showMessage('Capture incomplete. See log for details.')
             if status['state'] not in ('closed', 'failed'):
                 pending.append((writer, summary))
         self._pending_archive_completions = pending
@@ -143,7 +145,7 @@ class LiveAcquisitionMixin:
         error = state['error'] or (writer_status.get('last_error') if writer_status.get('state') == 'failed' else None)
         if error and self.is_capturing and not self._capture_finishing:
             self._capture_incomplete_reason = error
-            self.log_status(f'Capture incomplete: {error}')
+            diagnostic(self, 'error', f'Capture incomplete: {error}', status='Capture incomplete. See log for details.')
             self.stop_capture()
             return
         now = time.perf_counter()
@@ -222,6 +224,7 @@ class LiveAcquisitionMixin:
                 self.serial_thread.set_capturing(False)
                 self.serial_thread.configure_batch_consumer(None, worker.generation)
             except Exception as exc:
+                diagnostic(self, 'warning', 'live_acquisition._finish_acquisition_pipeline: caught exception')
                 self._capture_incomplete_reason = str(exc)
         worker.stop_nowait()
         deadline = time.perf_counter() + 15
@@ -230,7 +233,7 @@ class LiveAcquisitionMixin:
             worker.join(0.01)
         if worker.is_alive():
             path = dump_all_threads('acquisition drain timed out after 15 s')
-            self.log_status(f'Acquisition worker did not exit within 15 s; thread stacks written to {path}')
+            diagnostic(self, 'error', f'Acquisition worker did not exit within 15 s; thread stacks written to {path}')
             self._stop_stall_watchdog()
             raise RuntimeError('acquisition drain timed out; restart is blocked until the worker exits')
         self._stop_stall_watchdog()
@@ -257,6 +260,10 @@ class LiveAcquisitionMixin:
             ghost_baseline_changes=worker.baseline_changes,
             reader=reader, processing={k: v for k, v in worker.snapshot().items() if k not in ('baselines', 'force_result')},
             gap_policy='reset state at received intervals > max(10 us, 3 normal periods); reject affected FFT/PSD windows')
+        diagnostic(self, 'error' if error else 'info',
+                   f'Capture finalized generation={worker.generation} complete={not bool(error)} '
+                   f'sweeps={worker.count} gaps={worker.gaps} rejections={reader.get("parser_rejections", 0)} '
+                   f'device={diagnostics} reason={error}')
         if self._archive_writer:
             self._archive_writer.final_summary = self.capture_summary
             pending = getattr(self, '_pending_archive_completions', [])

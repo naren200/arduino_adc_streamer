@@ -10,6 +10,15 @@ This folder contains all serial-port code for the Arduino ADC Streamer GUI: conn
 
 ## Files
 
+Connection workers record the original exception before emitting a failure
+string to the GUI. ADC and force attempts carry role, port, and attempt IDs.
+ADC session DEBUG records observe commands and incoming text before waiter
+consumption; logging introduces no extra device queries or reads. Reader and
+processing exceptions are logged locally before crossing signal boundaries.
+The isolated reader keeps stdout exclusively for its binary pipe traffic and
+sends tracebacks through separately drained stderr to the parent logger.
+See [diagnostic logging](../README.md#diagnostic-logs) for file locations and DEBUG launch.
+
 ### __init__.py
 
 Package entry point; imports and re-exports all public classes, dataclasses, and builder functions from the other modules in this folder via `__all__`.

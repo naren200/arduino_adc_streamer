@@ -2,7 +2,7 @@
 
 import unittest
 
-from data_processing.shear_detector import ShearDetector
+from pzt_force_engine.decomposition.shear import ShearDetector
 
 
 class ShearDetectorTests(unittest.TestCase):

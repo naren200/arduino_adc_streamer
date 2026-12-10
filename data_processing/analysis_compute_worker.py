@@ -7,6 +7,7 @@ switching to the Analysis tab, or changing its controls, never blocks the UI.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import queue
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -38,6 +39,7 @@ class AnalysisComputeWorker(QThread):
                     pass
             self._queue.put_nowait(payload)
         except Exception:
+            diagnostic(self, 'warning', 'analysis_compute_worker.submit: caught exception')
             pass
 
     def run(self) -> None:
@@ -70,6 +72,7 @@ class AnalysisComputeWorker(QThread):
                     "auto_range": payload.get("auto_range", False),
                 })
             except Exception as exc:
+                diagnostic(self, 'error', 'analysis_compute_worker.run: caught exception')
                 self.error_occurred.emit(generation, str(exc))
 
     def stop(self) -> None:
@@ -82,4 +85,5 @@ class AnalysisComputeWorker(QThread):
                     pass
             self._queue.put_nowait(None)
         except Exception:
+            diagnostic(self, 'warning', 'analysis_compute_worker.stop: caught exception')
             pass

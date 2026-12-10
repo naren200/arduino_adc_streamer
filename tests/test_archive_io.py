@@ -97,28 +97,29 @@ class ArchiveIoTests(unittest.TestCase):
             self.assertEqual(timestamps, [0.0, 0.5])
 
     def test_archive_loader_keeps_embedded_timestamps_despite_unknown_entry(self):
-        with workspace_tempdir("archive_unknown_entry") as tmpdir:
-            archive_path = tmpdir / "capture.jsonl"
-            archive_path.write_text(
-                "\n".join(
-                    [
-                        json.dumps({"metadata": {"channels": [1, 2]}}),
-                        json.dumps({"timestamp_s": 1.0, "samples": [1, 2]}),
-                        json.dumps("unsupported entry"),
-                        json.dumps({"timestamp_s": 2.0, "samples": [3, 4]}),
-                    ]
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            with workspace_tempdir("archive_unknown_entry") as tmpdir:
+                archive_path = tmpdir / "capture.jsonl"
+                archive_path.write_text(
+                    "\n".join(
+                        [
+                            json.dumps({"metadata": {"channels": [1, 2]}}),
+                            json.dumps({"timestamp_s": 1.0, "samples": [1, 2]}),
+                            json.dumps("unsupported entry"),
+                            json.dumps({"timestamp_s": 2.0, "samples": [3, 4]}),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
                 )
-                + "\n",
-                encoding="utf-8",
-            )
 
-            loader = DummyArchiveLoader(archive_path)
-            sweeps, timestamps = loader.load_archive_data()
+                loader = DummyArchiveLoader(archive_path)
+                sweeps, timestamps = loader.load_archive_data()
 
-            # One junk record must not discard the real per-sweep timestamps.
-            self.assertEqual(sweeps, [[1, 2], [3, 4]])
-            self.assertEqual(timestamps, [1.0, 2.0])
-            self.assertTrue(any("unsupported entries" in msg for msg in loader.log_messages))
+                # One junk record must not discard the real per-sweep timestamps.
+                self.assertEqual(sweeps, [[1, 2], [3, 4]])
+                self.assertEqual(timestamps, [1.0, 2.0])
+                self.assertTrue(any("unsupported entries" in msg for msg in diagnostic_logs.output))
 
     def test_archive_loader_reconstructs_timestamps_from_sidecar(self):
         with workspace_tempdir("archive_sidecar") as tmpdir:
@@ -172,20 +173,21 @@ class ArchiveIoTests(unittest.TestCase):
             self.assertEqual(timestamps, [0, 1, 2])
 
     def test_finalize_archive_logs_writer_failure(self):
-        with workspace_tempdir("archive_finalize_failure") as tmpdir:
-            loader = DummyArchiveLoader(tmpdir / "capture.jsonl")
-            writer = ArchiveWriterThread(
-                str(tmpdir / "missing" / "capture.jsonl"),
-                {"metadata": {"channels": [1], "repeat": 1}},
-            )
-            loader._archive_writer = writer
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            with workspace_tempdir("archive_finalize_failure") as tmpdir:
+                loader = DummyArchiveLoader(tmpdir / "capture.jsonl")
+                writer = ArchiveWriterThread(
+                    str(tmpdir / "missing" / "capture.jsonl"),
+                    {"metadata": {"channels": [1], "repeat": 1}},
+                )
+                loader._archive_writer = writer
 
-            writer.start()
-            writer.stop(timeout=1.0)
-            loader._finalize_archive_if_active()
+                writer.start()
+                writer.stop(timeout=1.0)
+                loader._finalize_archive_if_active()
 
-            self.assertIsNone(loader._archive_writer)
-            self.assertTrue(any("Archive writer failed" in msg for msg in loader.log_messages))
+                self.assertIsNone(loader._archive_writer)
+                self.assertTrue(any("Archive writer failed" in msg for msg in diagnostic_logs.output))
 
 
 if __name__ == "__main__":

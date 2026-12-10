@@ -20,7 +20,7 @@ from typing import Mapping, Sequence
 import numpy as np
 from scipy.optimize import least_squares
 
-from data_processing.pzt_timing_context import PztDecayTimingContext
+from pzt_force_engine.boards.pcb17.v1.timing_context import PztDecayTimingContext
 
 
 class PztDecayState(Enum):

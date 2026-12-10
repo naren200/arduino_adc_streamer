@@ -10,6 +10,9 @@ ADC and Force serial mixins instead of each owning its own worker thread.
 from __future__ import annotations
 
 import queue
+import time
+import uuid
+from diagnostics import diagnostic
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -46,12 +49,27 @@ class SerialConnectWorker(QThread):
                 break
 
             session, port_name, workflow_kwargs = job
+            self._diagnostic_role = type(self._workflow).__name__.removesuffix('ConnectionWorkflow').lower()
+            self._diagnostic_port = port_name
+            self._diagnostic_attempt = uuid.uuid4().hex[:8]
+            self._diagnostic_board = '-'
+            for key in ('_diagnostic_role', '_diagnostic_port', '_diagnostic_attempt'):
+                try:
+                    setattr(session, key, getattr(self, key))
+                except AttributeError:
+                    pass  # Lightweight/slotted sessions used by callers and tests.
+            started = time.monotonic()
+            diagnostic(self, 'info', 'Connection attempt started')
             try:
                 outcome = self._workflow.connect(session, port_name, **workflow_kwargs)
+                self._diagnostic_board = getattr(outcome, 'mcu_name', None) or '-'
+                diagnostic(self, 'info', f'Connection succeeded in {time.monotonic() - started:.3f}s')
                 self.connected.emit(outcome)
             except Exception as exc:
+                diagnostic(self, 'error', f'Connection failed after {time.monotonic() - started:.3f}s: {exc}')
                 self.failed.emit(str(exc))
 
     def stop(self) -> None:
+        diagnostic(self, 'info', 'Connection worker stopping')
         self._running = False
         self._queue.put(None)

@@ -1,4 +1,4 @@
-"""Registered acquisition interpretation around the existing mixin algorithms."""
+"""Board-selected acquisition adapters for descriptors and channel specs."""
 from dataclasses import dataclass
 
 

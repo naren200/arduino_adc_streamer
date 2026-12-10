@@ -1,14 +1,38 @@
 # Data Processing
 
-This folder implements the data pipeline that sits between the serial/binary input stream and the GUI plots. It covers binary ADC block parsing into circular numpy buffers, the live and static IIR filter pipeline, ADC and Rosette (RS) curve rendering, force-sensor ingestion/calibration/overlay, offline Analysis tab preparation, spectrum (FFT/Welch) computation on a background thread, the piezo and 555-resistance heatmap pipelines (including shear detection, normal-force computation, and pressure-map surface generation), capture lifecycle/archival (JSONL archive writer plus block-timing CSV), capture-cache cleanup, and capture timing bookkeeping. Most files are PyQt6 mixins composed together in `processing_stack.py` into the single `DataProcessorMixin` consumed by the main GUI class; a smaller set of files (`shear_detector.py`, `normal_force_calculator.py`, `pressure_map_generator.py`, `pressure_map_array_generator.py`, `signal_integrator.py`, `heatmap_signal_processing.py`, `pzt_force_calculation.py`) are GUI-independent, unit-testable signal-processing classes. `__init__.py` re-exports the mixins and key classes as the public surface of the package.
+This folder implements the data pipeline that sits between the serial/binary input stream and the GUI plots. It covers binary ADC block parsing into circular numpy buffers, the live and static IIR filter pipeline, ADC and Rosette (RS) curve rendering, force-sensor ingestion/calibration/overlay, offline Analysis tab preparation, spectrum (FFT/Welch) computation on a background thread, the piezo and 555-resistance heatmap pipelines (including shear detection, normal-force computation, and pressure-map surface generation), capture lifecycle/archival (JSONL archive writer plus block-timing CSV), capture-cache cleanup, and capture timing bookkeeping. Most files are PyQt6 mixins composed together in `processing_stack.py` into the single `DataProcessorMixin` consumed by the main GUI class; a smaller set of files (`pressure_map_generator.py`, `pressure_map_array_generator.py`, `heatmap_signal_processing.py`) are GUI-independent, unit-testable signal-processing classes. Shared PZT force, shear, normal, integration, and timing classes are imported directly from `pzt_force_engine`; their former forwarding modules have been removed. `__init__.py` re-exports the mixins and key classes as the public surface of the package.
+
+The shared-engine sections below describe engine APIs consumed by this folder.
+`config/boards/adc_mux_timing.py` owns board-registry acquisition adaptation; timing classes
+and metadata serialization are imported directly from the engine.
 
 ## Files
+
+### acquisition_queue.py
+
+Thread-safe bounded FIFO between capture stages. Reports backlog and raises
+`AcquisitionOverrun` when its byte or item budget would be exceeded; queued
+measurements are never evicted. Defaults live in `constants/acquisition.py`.
+
+### acquisition_timing.py
+
+Extends wrapping device microsecond timestamps into elapsed seconds, rejects
+ambiguous/restarted timelines, detects missing intervals, and builds peak-preserving
+plot envelopes with gap markers. Timing policies live in `constants/acquisition.py`.
+
+### acquisition_worker.py
+
+Background timed-sweep consumer for boards selecting batched acquisition. Owns the
+capture buffers, initial timing estimation, baseline/ghost/blip correction, filters,
+force reconstruction and archive handoff. It preserves measurement order and resets
+processing state at gaps. Host budgets and publication cadence live in
+`constants/acquisition.py`; PZT noise scaling and attenuation reuse `constants/pzt_ghost.py`.
 
 ### __init__.py
 
 Package entry point that imports and re-exports all mixins and standalone classes used by the rest of the app via `__all__`.
 
-- No functions/classes defined directly; re-exports `DataProcessorMixin`, `ADCPlottingMixin`, `CaptureCacheMixin`, `CaptureLifecycleMixin`, `BinaryProcessorMixin`, `FilterProcessorMixin`, `ForceOverlayMixin`, `ForceProcessorMixin`, `HeatmapProcessorMixin`, `NormalForceCalculator`, `NormalForceResult`, `PressureMapGenerator`, `PressureMapResult`, `PressureQuadrantPlane`, `ShearDetector`, `ShearResult`, `SignalIntegrator`, `SignalIntegrationProcessorMixin`, `TimingDisplayMixin`, `SpectrumProcessorMixin`.
+- No functions/classes defined directly; re-exports `DataProcessorMixin`, `ADCPlottingMixin`, `CaptureCacheMixin`, `CaptureLifecycleMixin`, `BinaryProcessorMixin`, `FilterProcessorMixin`, `ForceOverlayMixin`, `ForceProcessorMixin`, `HeatmapProcessorMixin`, `PressureMapGenerator`, `PressureMapResult`, `PressureQuadrantPlane`, `SignalIntegrationProcessorMixin`, `TimingDisplayMixin`, `SpectrumProcessorMixin`.
 
 ### analysis_workbench.py
 
@@ -23,13 +47,13 @@ GUI-independent helpers for the Analysis tab's offline data model, source loadin
 - `build_overlay_traces(...)` — computes shear and normal-pressure derived traces from position-aware R/L/C/T/B channels.
 - `counts_to_volts(...)`, `build_trace_x_axis(...)`, `build_force_traces(...)`, `filter_offline_data(...)` — shared conversion, axis, force, and optional filter helpers.
 
-### pzt_force_calculation.py
+### Shared engine: pzt_force_engine.integration.events
 
 Reusable PZT voltage-to-force reconstruction helpers, intentionally independent of Analysis tab dataclasses and GUI widgets.
 
 - `PztQuietBaselineEstimate` — dataclass containing Vmid, noise threshold, MAD, displayed sigma, and quiet-window sample count.
 - `estimate_pzt_quiet_baseline(...)` — estimates Vmid from an initial quiet window and uses a consistent percentile-deviation threshold for each channel.
-- `calculate_pzt_force_from_settings(...)` — convenience wrapper that accepts UI/persisted settings from `constants.pzt_force`.
+- `calculate_pzt_force_from_settings(...)` — convenience wrapper that accepts UI/persisted settings using defaults from `pzt_force_engine.profiles`.
 - `calculate_pzt_force_from_voltage(...)` — low-level SI-unit force reconstruction using PZT capacitance, leak resistance, d33, per-channel Vmid/noise thresholding, and bipolar-event zeroing.
 - `pzt_capacitance_to_farads(...)` / `validate_pzt_force_settings(...)` — unit conversion and parameter validation helpers.
 
@@ -160,7 +184,7 @@ Mixin providing ADC filter state, static/live reprocessing, and live timeseries 
 - FilterProcessorMixin.filter_sweeps_block(block_data, total_fs_hz, sweep_timestamps_sec=None) — filters one block synchronously using the cached runtime.
 - FilterProcessorMixin.reprocess_filtered_buffer() — rebuilds the entire processed buffer from raw data (used after capture or settings change).
 
-### pzt_timing_context.py
+### Shared engine: pzt_force_engine.boards.pcb17.v1.timing_context
 
 Per-ADC-input PZT sampling-timing context derived from the MUX timing model (no Qt or serial code). Used by the Force Display block worker and Pressure Map panel.
 
@@ -260,7 +284,7 @@ GUI-independent per-channel signal conditioning (bias removal, high-pass filteri
 - HeatmapSignalProcessor.compute_rms(channel_samples, dc_removal_mode, sample_rate_hz, window_end_time_sec, remove_negatives=False) — computes per-channel RMS after bias or HPF-based DC removal.
 - HeatmapSignalProcessor.smooth_and_threshold(values, alpha, threshold) — applies EMA smoothing and a magnitude threshold.
 
-### normal_force_calculator.py
+### Shared engine: pzt_force_engine.decomposition.normal
 
 GUI-independent computation of signed normal force, force type, and global centroid from shear-removed five-sensor signals (Step 5 of the Shear & Pressure Map pipeline).
 
@@ -323,7 +347,7 @@ Composition layer that combines all the focused mixins (plus the serial parser m
 
 - DataProcessorMixin (class) — multiple inheritance of `ForceOverlayMixin`, `HeatmapProcessorMixin`, `SignalIntegrationProcessorMixin`, `CaptureCacheMixin`, `TimingDisplayMixin`, `ADCPlottingMixin`, `CaptureLifecycleMixin`, `FilterProcessorMixin`, `SerialParserMixin`, `BinaryProcessorMixin`, `ForceProcessorMixin`. No own logic; defines the MRO only.
 
-### shear_detector.py
+### Shared engine: pzt_force_engine.decomposition.shear
 
 GUI-independent detector that extracts lateral shear from calibrated five-sensor signals and returns shear-removed residuals (Step 4 of the Shear & Pressure Map pipeline).
 
@@ -358,7 +382,7 @@ Mixin for a currently-dormant signal-integration pipeline (DC removal + moving-s
 - SignalIntegrationProcessorMixin._prune_signal_integration_display_buffers() — trims display buffers to the configured rolling window.
 - SignalIntegrationProcessorMixin._maybe_update_signal_integration_plot() — rate-limits and triggers the Signal Integration plot update.
 
-### signal_integrator.py
+### Shared engine: pzt_force_engine.integration.hpf_overlay
 
 GUI-independent streaming integrator: per-channel DC-bias removal (SciPy Butterworth HPF or running-mean fallback) plus rectangular moving-sum integration.
 

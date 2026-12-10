@@ -4,6 +4,7 @@ MCU Detection Mixin
 Detects MCU type and adapts GUI controls accordingly.
 """
 
+from diagnostics import diagnostic
 from config.mcu_profile import resolve_mcu_profile
 from config.mcu_state import (
     build_detected_mcu_state,
@@ -68,7 +69,7 @@ class MCUDetectorMixin:
             self.rxmax_spin.setValue(self.config['rxmax_ohms'])
             self.rxmax_spin.blockSignals(False)
 
-        self.log_status("PZT_RS tuning defaults loaded from board profile")
+        diagnostic(self, 'debug', "PZT_RS tuning defaults loaded from board profile")
 
     def _apply_mcu_state(self, state):
         previous_mcu = self.current_mcu
@@ -77,13 +78,15 @@ class MCUDetectorMixin:
         if state.device_mode is not None:
             self.device_mode = state.device_mode
         if state.log_message:
-            self.log_status(state.log_message)
+            diagnostic(self, 'info', state.log_message)
 
         # Re-arm one-time defaults when MCU identity changes.
         if previous_mcu != self.current_mcu:
             self._array_pzt_pzr1_defaults_applied = False
             if hasattr(self, 'config') and hasattr(self, 'refresh_adc_mux_timing'):
                 self.refresh_adc_mux_timing()
+            if self.current_mcu and hasattr(self, 'load_board_shear_settings'):
+                self.load_board_shear_settings(self.current_mcu)
     
     def detect_mcu(self):
         """Detect MCU type by sending 'mcu' and waiting on routed ADC text lines."""
@@ -101,7 +104,7 @@ class MCUDetectorMixin:
             self._apply_mcu_state(build_unknown_mcu_state())
             
         except Exception as e:
-            self.log_status(f"MCU detection failed: {e}")
+            diagnostic(self, 'error', f"MCU detection failed: {e}")
             self._apply_mcu_state(build_unknown_mcu_state())
 
     def _apply_mcu_view_state(self, view_state):
@@ -264,7 +267,7 @@ class MCUDetectorMixin:
         self.sample_rate_label.setVisible(view_state.show_teensy_controls)
         self.sample_rate_spin.setVisible(view_state.show_teensy_controls)
 
-        self.log_status(f"Device mode: {view_state.device_mode_log_label}")
+        diagnostic(self, 'debug', f"Device mode: {view_state.device_mode_log_label}")
         if hasattr(self, "apply_array_controls"):
             self.apply_array_controls(view_state.show_testboard_scan_controls)
 

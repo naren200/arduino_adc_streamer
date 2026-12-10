@@ -4,6 +4,7 @@ Serial Reader Threads
 Background threads for reading serial data without blocking the GUI.
 """
 
+from diagnostics import diagnostic
 import re
 import time
 import struct
@@ -137,6 +138,7 @@ class SerialReaderThread(QThread):
                 if self._batch_frames and time.perf_counter() - self._batch_started >= 0.02:
                     self._flush_batch()
             except Exception as exc:
+                diagnostic(self, 'error', 'serial_threads._decode_loop: caught exception')
                 self._reader_failed = True
                 self.batch_consumer = None
                 self._batch_frames = []
@@ -272,6 +274,7 @@ class SerialReaderThread(QThread):
                     set_buffer_size(rx_size=SERIAL_DRIVER_RX_BUFFER_BYTES, tx_size=SERIAL_DRIVER_TX_BUFFER_BYTES)
                     self._driver_rx_buffer_requested_bytes = SERIAL_DRIVER_RX_BUFFER_BYTES
                 except Exception as exc:
+                    diagnostic(self, 'error', 'serial_threads.run: caught exception')
                     self._driver_rx_buffer_request_error = str(exc)
                     self.error_occurred.emit(f'Serial buffer warning: {exc}')
             # A bounded one-byte read wakes on actual USB arrival, rather than
@@ -281,6 +284,7 @@ class SerialReaderThread(QThread):
                 timeout_changed = True
             self._read_loop()
         except Exception as exc:
+            diagnostic(self, 'error', 'serial_threads.run: caught exception')
             self.error_occurred.emit(f'Serial read error: {exc}')
         finally:
             self.running = False
@@ -291,11 +295,13 @@ class SerialReaderThread(QThread):
             try:
                 self._flush_batch()
             except Exception as exc:
+                diagnostic(self, 'error', 'serial_threads.run: caught exception')
                 self.error_occurred.emit(f"Acquisition pipeline error: {exc}")
             if timeout_changed and port.is_open:
                 try:
                     port.timeout = original_timeout
                 except Exception:
+                    diagnostic(self, 'error', 'serial_threads.run: caught exception')
                     pass  # Device removal may invalidate the port during stop.
 
     def _read_loop(self):
@@ -306,6 +312,7 @@ class SerialReaderThread(QThread):
                         try:
                             self._isolated_reader = IsolatedRawReader(self.serial_port)
                         except Exception as exc:
+                            diagnostic(self, 'warning', 'serial_threads._read_loop: caught exception')
                             self._isolation_error = exc
                             raise
                         finally:
@@ -345,6 +352,7 @@ class SerialReaderThread(QThread):
                     time.sleep(SERIAL_READER_IDLE_MS / 1000.0)
 
             except Exception as e:
+                diagnostic(self, 'warning', 'serial_threads._read_loop: caught exception')
                 prefix = "Acquisition pipeline error:" if isinstance(e, AcquisitionOverrun) else "Serial read error:"
                 self.error_occurred.emit(f"{prefix} raw reader: {e}" if isinstance(e, AcquisitionOverrun) else f"{prefix} {e}")
                 break
@@ -506,6 +514,7 @@ class SerialReaderThread(QThread):
                     buf_start += 1
                     continue
                 except Exception:
+                    diagnostic(self, 'warning', 'serial_threads.process_binary_data: caught exception')
                     buf_start += 1
                     continue
 
@@ -637,6 +646,7 @@ class ForceReaderThread(QThread):
                 self.msleep(FORCE_READER_IDLE_MS)  # Small delay to prevent CPU spinning
 
             except Exception as e:
+                diagnostic(self, 'error', 'serial_threads.run: caught exception')
                 self.error_occurred.emit(f"Force sensor read error: {e}")
                 break
 

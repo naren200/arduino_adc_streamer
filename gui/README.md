@@ -9,6 +9,15 @@ Tab construction and UI panels for the Arduino ADC streamer desktop application.
 
 ## Files
 
+The Status panel contains basic state and short operation outcomes. Its
+**Open Logs Folder** button opens the active diagnostics directory; the startup
+status also identifies the active file. Use `log_status()` only for basic GUI
+status. Diagnostic detail belongs in `diagnostics.diagnostic(owner, severity,
+message)` or a module logger from `diagnostics.get_logger(__name__)`.
+The optional `status=` argument supplies a separate short GUI outcome.
+Warnings and exceptions are never forwarded from file handlers to the widget.
+See [diagnostic logging](../README.md#diagnostic-logs) for DEBUG launch and bug reports.
+
 ### `__init__.py`
 
 Package init that re-exports all GUI mixins/widgets used by the main window (`ControlPanelsMixin`, `DisplayPanelsMixin`, `FilePanelsMixin`, `HeatmapPanelMixin`, `AnalysisPanelMixin`, `PressureMapPanelMixin`, `PressureMapWidget`, `SensorPanelMixin`, `SignalIntegrationPanelMixin`, `SpectrumPanelMixin`, `StatusLoggingMixin`).
@@ -38,7 +47,7 @@ Mixin for the data-export ("Data Export") and status-message GUI sections: outpu
 - `FilePanelsMixin`
   - `browse_directory()` — opens a directory picker and sets the chosen path into the directory input.
   - `create_file_management_section()` — builds the "Data Export" group box (directory, filename, notes, save-range controls, Save Data/Save Plot Image buttons).
-  - `create_status_section()` — builds the "Status & Messages" group box containing the read-only status text widget.
+  - `create_status_section()` — builds the "Status" group box with basic status text and the Open Logs Folder action.
 
 ### `control_panels.py`
 

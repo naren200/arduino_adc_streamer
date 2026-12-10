@@ -16,6 +16,15 @@ python -m pytest
 
 ## Files
 
+### Diagnostic logging
+
+`test_diagnostic_logging.py` covers file rotation/retention, active-process
+ownership, severity/context, queue saturation, repeated-event summaries, disk
+and fallback failures, hook restoration, connection tracebacks, reader-process
+stderr, and bounded shutdown. `test_logging_gui_smoke.py` exercises real offscreen
+GUI composition and an asynchronous failed connection from a different working
+directory, with mocked ports and temporary user settings.
+
 ### test_adc_config_state.py
 
 Tests the `ADCConfigurationState` dataclass-like mapping and its defaults.

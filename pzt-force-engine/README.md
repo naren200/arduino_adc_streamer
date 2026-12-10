@@ -125,6 +125,27 @@ To add a backend, implement `create_stage(config, calibration)` and a prepared
 stage returning `ElectricalResult` arrays. Register its explicit identity and
 version. Shared decomposition and accumulation operate on those results.
 
+### Board settings
+
+Each backend may contain Pressure Map presets in
+`boards/<board_id>/<version>/settings/`. Use the same JSON format as the
+Pressure Map **Save Settings** action. Presets other than `default.json` can be
+loaded manually using **Load Settings**.
+
+On first detection, the GUI starts with the built-in Pressure Map defaults and
+applies that backend's `default.json` if present. Changes are saved separately
+for each board/backend version and restored on subsequent connections. The
+**Load Default** button restores the board's `default.json`, or the built-in
+defaults when no file exists, and saves the restored settings for that board.
+An invalid default is reported in the status log.
+
+Board settings are stored under
+`~/.adc_streamer/shear/boards/<board_id>/<version>/`. The old shared settings
+file is not assigned to a board automatically; use **Load Settings** to import
+it for the desired board. Defaults apply to the GUI, not when constructing the
+engine's numerical API configuration. Include preset JSON files in distributions
+when building the engine package.
+
 ## Verification and resource limits
 
 Run `uv run --no-sync python -m pytest` for the main app and engine tests.

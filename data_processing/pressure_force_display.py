@@ -9,12 +9,12 @@ from typing import Hashable
 
 import numpy as np
 
-from constants.pzt_force import PZT_FORCE_DEFAULT_SETTINGS
+from pzt_force_engine.profiles import PZT_FORCE_DEFAULT_SETTINGS
 from constants.shear import SHEAR_SENSOR_POSITIONS
-from data_processing.normal_force_calculator import NormalForceCalculator
+from pzt_force_engine.decomposition.normal import NormalForceCalculator
 from data_processing.pressure_map_array_generator import PressureMapArrayForcePackage, PressureMapArrayGenerator
 from data_processing.pressure_map_geometry import PressureMapGeometry
-from data_processing.shear_detector import ShearDetector, ShearResult
+from pzt_force_engine.decomposition.shear import ShearDetector, ShearResult
 from pzt_force_engine import create_engine, EngineConfig, ForceSettings, TimingPolicy, ObservationBatch, RouteIdentity
 from pzt_force_engine.spatial.force_layers import ForceLayer, reconcile_layers, clear_layers
 

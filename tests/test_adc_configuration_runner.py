@@ -53,6 +53,23 @@ class ADCConfigurationRunnerTests(unittest.TestCase):
         self.assertEqual(serial_port.input_reset_count, 1)
         self.assertEqual(serial_port.output_reset_count, 1)
 
+    def test_runner_reports_configuration_transport_error(self):
+        class FailingService:
+            def send_config_with_verification(self, request):
+                raise RuntimeError("Serial command 'mode PZT' failed: device write failed")
+
+        runner = ADCConfigurationRunner(FailingService())
+        self.assertTrue(runner.start(FakeSerialPort(), request={}))
+        deadline = time.time() + 1.0
+        outcome = None
+        while time.time() < deadline and outcome is None:
+            outcome = runner.take_outcome()
+            time.sleep(0.01)
+        self.assertIsNotNone(outcome)
+        self.assertFalse(outcome.success)
+        self.assertIn("mode PZT", outcome.error_message)
+        self.assertIn("device write failed", outcome.error_message)
+
 
 if __name__ == "__main__":
     unittest.main()

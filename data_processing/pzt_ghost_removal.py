@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import numpy as np
 
 from constants.pzt_ghost import (
@@ -205,8 +207,7 @@ class PztGhostRemovalMixin:
             if baselines is not None:
                 noise = np.zeros(self.samples_per_sweep, dtype=np.float32)
         if baselines is None:
-            if hasattr(self, 'log_status'):
-                self.log_status('WARNING: PZT ghost removal is waiting for complete channel baselines')
+            diagnostic(self, 'warning', 'WARNING: PZT ghost removal is waiting for complete channel baselines')
             return
 
         was_pending = self._pzt_ghost_calibration_pending
@@ -218,8 +219,7 @@ class PztGhostRemovalMixin:
             worker.request_baselines(baselines, noise)
         if was_pending and worker is None:
             self._replace_retained_pzt_data_with_clean_signal()
-            if hasattr(self, 'log_status'):
-                self.log_status('PZT ghost-removal baseline calibrated from the startup Zero Signals window')
+            diagnostic(self, 'debug', 'PZT ghost-removal baseline calibrated from the startup Zero Signals window')
 
     def maybe_finalize_pzt_ghost_calibration(self) -> bool:
         """Use the established automatic baseline window once it is available."""

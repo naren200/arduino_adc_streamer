@@ -51,17 +51,18 @@ class ForceProcessorHarness(ForceProcessorMixin):
 
 class ForceProcessorTests(unittest.TestCase):
     def test_force_calibration_logs_ready_status_when_offsets_complete(self):
-        harness = ForceProcessorHarness()
-        harness.calibrate_force_sensors()
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = ForceProcessorHarness()
+            harness.calibrate_force_sensors()
 
-        for value in range(FORCE_CALIBRATION_SAMPLES):
-            harness.process_force_data(float(value), float(value + 100.0))
+            for value in range(FORCE_CALIBRATION_SAMPLES):
+                harness.process_force_data(float(value), float(value + 100.0))
 
-        self.assertFalse(harness.force_calibrating)
-        self.assertIn("Force sensors ready (calibrated to zero)", harness.logged)
-        self.assertTrue(
-            any(message.startswith("Force calibration complete:") for message in harness.logged)
-        )
+            self.assertFalse(harness.force_calibrating)
+            self.assertIn("Force sensors ready (calibrated to zero)", harness.logged)
+            self.assertTrue(
+                any("Force calibration complete:" in message for message in diagnostic_logs.output)
+            )
 
     def test_force_samples_do_not_buffer_before_capture_starts(self):
         harness = ForceProcessorHarness()

@@ -12,11 +12,13 @@ before reintroducing HPF processing and then moving-sum integration.
 
 Dependencies:
     numpy, config channel utilities, constants modules, and
-    data_processing.signal_integrator.
+    pzt_force_engine.integration.hpf_overlay.
 """
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import time
 import math
 from collections import deque
@@ -46,7 +48,7 @@ from constants.pressure_map import (
     SIGNAL_INTEGRATION_PLOT_UPDATE_INTERVAL_SEC,
     SIGNAL_INTEGRATION_POSITION_ORDER,
 )
-from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
 
 
 class SignalIntegrationProcessorMixin:
@@ -208,8 +210,7 @@ class SignalIntegrationProcessorMixin:
             message = f"Signal integration unavailable: {exc}"
             if message != self._signal_integration_last_error:
                 self._signal_integration_last_error = message
-                if hasattr(self, "log_status"):
-                    self.log_status(message)
+                diagnostic(self, 'warning', message)
 
     def get_signal_integration_display_snapshot(
         self,

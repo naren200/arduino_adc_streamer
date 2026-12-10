@@ -14,8 +14,8 @@ from PyQt6.QtCore import QSettings, QTimer, QUrl, Qt
 from PyQt6.QtGui import QDesktopServices
 import pyqtgraph as pg
 
-from data_processing.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
-from data_processing.pzt_timing_context import PztDecayTimingContext
+from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
+from pzt_force_engine.boards.pcb17.v1.timing_context import PztDecayTimingContext
 from Legacy.config_constants import PZT_DECAY_TAB_NAME
 from Legacy.data_processing.pzt_decay import (
     PztDecayAnalyzer, PztDecaySettings, PztDecayState, PztDecayTimestampBasis,

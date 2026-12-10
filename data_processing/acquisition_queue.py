@@ -3,13 +3,20 @@ from collections import deque
 import threading
 import time
 
+from constants.acquisition import (
+    ACQUISITION_QUEUE_DEFAULT_MAX_BYTES,
+    ACQUISITION_QUEUE_DEFAULT_MAX_ITEMS,
+    ACQUISITION_QUEUE_WAIT_TIMEOUT_SEC,
+)
+
 
 class AcquisitionOverrun(RuntimeError):
     pass
 
 
 class AcquisitionQueue:
-    def __init__(self, max_bytes=16 * 1024 * 1024, max_items=2048):
+    def __init__(self, max_bytes=ACQUISITION_QUEUE_DEFAULT_MAX_BYTES,
+                 max_items=ACQUISITION_QUEUE_DEFAULT_MAX_ITEMS):
         self.max_bytes, self.max_items = max_bytes, max_items
         self._items = deque()
         self._bytes = self._sweeps = 0
@@ -26,7 +33,7 @@ class AcquisitionQueue:
             self._sweeps += sweeps
             self._condition.notify()
 
-    def get(self, timeout=0.02):
+    def get(self, timeout=ACQUISITION_QUEUE_WAIT_TIMEOUT_SEC):
         with self._condition:
             if not self._items:
                 self._condition.wait_for(lambda: bool(self._items), timeout)

@@ -4,6 +4,8 @@ Force Data Processor Mixin
 Handles force sensor data processing and calibration.
 """
 
+
+from diagnostics import diagnostic
 import time
 
 from constants.force import FORCE_CALIBRATION_SAMPLES
@@ -31,10 +33,8 @@ class ForceProcessorMixin:
         state = get_force_runtime_state(self)
         recent_samples = list(state.recent_raw_samples)
         if len(recent_samples) < FORCE_CALIBRATION_SAMPLES:
-            self.log_status(
-                "WARNING: Need at least "
-                f"{FORCE_CALIBRATION_SAMPLES} recent force samples before resetting load cell"
-            )
+            diagnostic(self, 'warning', "WARNING: Need at least "
+                f"{FORCE_CALIBRATION_SAMPLES} recent force samples before resetting load cell", device_role='force')
             return False
 
         baseline_window = recent_samples[-FORCE_CALIBRATION_SAMPLES:]

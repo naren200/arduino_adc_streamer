@@ -21,7 +21,7 @@ class AcquisitionRuntimeMixin(LegacyArrayAPI):
             return None
         config = parameter_values(self.config)
         config["scan_order"] = self.get_array_scan_order()
-        from data_processing.acquisition_adapters import acquisition_adapter
+        from config.boards.acquisition_adapters import acquisition_adapter
         context = context_for(self)
         return acquisition_adapter(context).descriptor(context, config, layout, getattr(self, 'arduino_status', None))
 

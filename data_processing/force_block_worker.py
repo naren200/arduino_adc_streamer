@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import queue
 import copy
 from dataclasses import dataclass, field
@@ -174,6 +175,7 @@ class ForceBlockWorker(QThread):
             if hasattr(self._engine,"prepare"):
                 self._engine.prepare()
         except Exception as exc:
+            diagnostic(self, 'error', 'force_block_worker.run: caught exception')
             self._state = WorkerState.STOPPING
             self.worker_error.emit(f"Force kernel preparation failed: {exc}")
             return
@@ -217,6 +219,7 @@ class ForceBlockWorker(QThread):
             self._engine.reset()
             return True
         except Exception as exc:  # noqa: BLE001 - must never kill the thread silently
+            diagnostic(self, 'warning', 'force_block_worker._safe_reset: caught exception')
             self._state = WorkerState.STOPPING
             self.worker_error.emit(f"Force display halted: engine reset failed - {exc}")
             return False
@@ -240,6 +243,7 @@ class ForceBlockWorker(QThread):
             self._safe_reset()
             self.worker_error.emit(f"Force segment interrupted: {exc}")
         except Exception as exc:
+            diagnostic(self, 'warning', 'force_block_worker._process_batch: caught exception')
             self._state = WorkerState.STOPPING
             self.worker_error.emit(f"Force worker halted: {exc}")
 
@@ -276,7 +280,7 @@ class ForceBlockWorker(QThread):
                 key = spec.get("key")
                 adc_input = key[4] if isinstance(key,tuple) and len(key) >= 5 else None
                 if batch.mux_timing is not None and adc_input in (1,2):
-                    from data_processing.pzt_timing_context import PztDecayTimingContext
+                    from pzt_force_engine.boards.pcb17.v1.timing_context import PztDecayTimingContext
                     context = PztDecayTimingContext.from_adc_mux_timing(batch.mux_timing,adc_input)
                     offsets = np.array([context.observation_offset_s(r)-context.observation_offset_s(0) for r in range(batch.repeat_slots)])
                     route_times = batch.timestamps[:,None]+indices[0]*intervals[:,None]+offsets

@@ -3,7 +3,7 @@
 import unittest
 import numpy as np
 
-from data_processing.normal_force_calculator import NormalForceCalculator
+from pzt_force_engine.decomposition.normal import NormalForceCalculator
 from data_processing.pressure_map_array_generator import (
     PressureMapArrayGenerator,
     PressureMapArrayPackage,

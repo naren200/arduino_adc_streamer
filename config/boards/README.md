@@ -5,6 +5,15 @@ channel order, PZT-to-ADC routes and array-to-ADC associations have one owner:
 `sensors_library/sensor_configurations.json` (or the user's saved sensor library).
 Python holds the shared algorithms, registered adapters and existing GUI layout.
 
+`adc_mux_timing.py` selects the registered board's timing adapter and supplies its
+timing profile to the shared `pzt_force_engine` calculator. Capture, export,
+configuration refresh and Analysis import this adapter directly from
+`config.boards.adc_mux_timing`; numerical timing code remains in the engine.
+
+`acquisition_adapters.py` selects the board-defined acquisition adapter for
+descriptor creation and channel-spec capture. The acquisition runtime and capture
+context import it directly from `config.boards.acquisition_adapters`.
+
 Acquisition and rendering use the shared `acquisition_runtime`,
 `array_acquisition`, `array_scan`, `acquisition_worker`, `live_acquisition` and
 `array_panel` modules. ADC counts and physical array IDs derive from the selected

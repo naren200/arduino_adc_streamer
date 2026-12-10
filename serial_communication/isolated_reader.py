@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+from diagnostics import diagnostic, get_logger, object_context
 
 from data_processing.acquisition_queue import AcquisitionQueue, AcquisitionOverrun
 from constants.serial import (SERIAL_READER_READ_MAX_BYTES, SERIAL_ISOLATED_QUEUE_BYTES,
@@ -136,6 +138,8 @@ class _RawChunkCoalescer:
 
 class IsolatedRawReader:
     def __init__(self, port=None, *, replay=None, max_pending_bytes=_BUDGET):
+        self._diagnostic_role = 'adc'
+        self._diagnostic_port = getattr(port, 'port', '-')
         self.queue = AcquisitionQueue(max_bytes=max_pending_bytes)
         self.child_budget_bytes = max_pending_bytes
         self._ready = threading.Event()
@@ -151,11 +155,13 @@ class IsolatedRawReader:
         self.native_read_count = self.received_chunks = 0
         self.last_native_read_interval_max_s = 0.0
         root = str(Path(__file__).resolve().parents[1])
-        options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        cwd=root, bufsize=0)
         if os.name == 'nt':
             options['creationflags'] = subprocess.CREATE_NO_WINDOW
         self.process = subprocess.Popen([sys.executable, '-m', 'serial_communication.isolated_reader'], **options)
+        self._stderr_bridge = threading.Thread(target=self._drain_stderr, name='RawReaderDiagnostics', daemon=True)
+        self._stderr_bridge.start()
         self._bridge = threading.Thread(target=self._receive, name='RawReaderPipe', daemon=True)
         self._bridge.start()
         try:
@@ -180,6 +186,19 @@ class IsolatedRawReader:
         except Exception:
             self.stop()
             raise
+
+    def _drain_stderr(self):
+        """Drain independently of raw delivery; bound even unterminated lines."""
+        try:
+            while True:
+                chunk = self.process.stderr.readline(2048)
+                if not chunk:
+                    break
+                get_logger(__name__).error('Reader child pid=%s: %s', self.worker_pid or self.process.pid,
+                                          chunk.decode('utf-8', errors='replace').rstrip(), extra=object_context(self))
+        except (OSError, ValueError):
+            if not self._stopping:
+                diagnostic(self, 'warning', 'Reader diagnostic pipe failed')
 
     def _send(self, message):
         data = (json.dumps(message) + '\n').encode()
@@ -227,7 +246,9 @@ class IsolatedRawReader:
         except EOFError as exc:
             if not self._stopping and self._fault is None:
                 self._fault = ('io', str(exc))
+                diagnostic(self, 'error', f'Reader pipe closed unexpectedly; pid={self.worker_pid} exit={self.process.poll()}')
         except Exception as exc:
+            diagnostic(self, 'error', 'Reader bridge failed')
             self._fault = ('overrun' if isinstance(exc, AcquisitionOverrun) else 'io', str(exc))
         finally:
             self._booted.set()
@@ -291,7 +312,10 @@ class IsolatedRawReader:
                     self.process.terminate()
                     self.process.wait(timeout=2)
             self._bridge.join(1)
-            for stream in (self.process.stdin, self.process.stdout):
+            self._stderr_bridge.join(1)
+            if self.process.returncode not in (None, 0):
+                diagnostic(self, 'warning', f'Reader process exited with code {self.process.returncode}; pid={self.worker_pid}')
+            for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 try:
                     stream.close()
                 except Exception:
@@ -326,6 +350,8 @@ def _worker():
                 if message.get('stop'):
                     break
                 commands.put(message, size=len(line))
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
         finally:
             stop.set()
     def output():
@@ -337,6 +363,7 @@ def _worker():
             if failure:
                 send(b'E', json.dumps(failure[0]).encode())
         except Exception:
+            traceback.print_exc(file=sys.stderr)
             stop.set()
     writer = None
     try:
@@ -374,6 +401,7 @@ def _worker():
                 if settings.get('replay') is not None or device.timeout == 0:
                     time.sleep(.0005 if settings.get('replay') is not None else SERIAL_READER_IDLE_MS / 1000)
     except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
         failure.append(dict(kind='overrun' if isinstance(exc, AcquisitionOverrun) else 'io',
                             message=f'{type(exc).__name__}: {exc}'))
         if writer is None:
@@ -384,6 +412,7 @@ def _worker():
             # Retain that owned prefix whenever the bounded FIFO still fits it.
             chunks.flush()
         except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
             if not failure:
                 failure.append(dict(kind='overrun' if isinstance(exc, AcquisitionOverrun) else 'io',
                                     message=f'{type(exc).__name__}: {exc}'))

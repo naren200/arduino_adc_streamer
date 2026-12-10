@@ -6,6 +6,8 @@ Owns capture timing state, timing calculations, and 555 timing readouts.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 from dataclasses import dataclass, field
 import math
 
@@ -187,7 +189,7 @@ class TimingDisplayMixin:
                 self.block_gap_label.setText("- ms")
 
         except Exception as e:
-            self.log_status(f"ERROR: Failed to update timing display - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to update timing display - {e}")
 
     def get_measured_sweep_rate_hz(self) -> float:
         """Return the measured sweep rate in Hz.

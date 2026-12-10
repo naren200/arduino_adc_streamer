@@ -19,6 +19,8 @@ from pzt_force_engine.boards.testboard_7953.v1.sensor_params import (
     parse_sensor_params,
     load_sensor_params,
 )
+from pzt_force_engine.boards.base import BackendError
+from pzt_force_engine.registry import board_settings_directory
 
 POSITIONS = tuple("CLRTB")
 ROUTES = tuple(
@@ -27,6 +29,14 @@ ROUTES = tuple(
 CONFIG = EngineConfig(
     timing=TimingPolicy("continuous"), smoothing_window_samples=1, event_policy="raw"
 )
+
+def test_board_settings_directory_resolves_aliases_and_versions():
+    assert board_settings_directory("PCB1.7_SPI", "v1") == board_settings_directory("pcb17", "v1")
+    assert board_settings_directory("TestBoard_7953", "v1").name == "settings"
+    with pytest.raises(BackendError):
+        board_settings_directory("../pcb17", "v1")
+    with pytest.raises(BackendError):
+        board_settings_directory("pcb17", "v2")
 
 
 @pytest.mark.parametrize(

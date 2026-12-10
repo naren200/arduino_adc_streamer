@@ -1,7 +1,11 @@
 """PZT force reconstruction defaults and unit constants the piezo engine needs.
 
-Single definition: the app-side ``constants/pzt_force.py`` re-exports these.
+Consumers import defaults, unit constants, and supported settings choices
+directly from this module.
 """
+
+PZT_FORCE_CAPACITANCE_UNITS = ("pF", "nF", "F")
+PZT_FORCE_MUX_TIMING_MODES = ("Auto", "Manual", "Infer from total sample rate", "Continuous")
 
 PZT_FORCE_DEFAULT_SETTINGS = {
     "enabled": False,
@@ -36,7 +40,9 @@ PZT_FORCE_DEFAULT_SETTINGS = {
     "quiet_duration_s": 2.0,
     "noise_sigma_multiplier": 5.0,
     "mux_timing_mode": "auto",
-    "mux_connected_time_s": 0.030,
+    # No board-independent physical duration. Auto resolves capture timing;
+    # Manual requires an explicitly supplied positive connected interval.
+    "mux_connected_time_s": None,
     "mux_connected_time_source": "",
     "off_mux_leak_enabled": False,
     "off_mux_rleak_ohm": None,

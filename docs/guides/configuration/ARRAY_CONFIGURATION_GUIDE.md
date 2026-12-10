@@ -125,6 +125,18 @@ Edit that JSON value to use `array` or `interleaved` and restart; there is no GU
 scan-order setting. Invalid values prevent configuration. Configure sends the
 board-specific commands and requires a complete matching firmware status reply.
 
+Pressure Map board presets and last-used settings only affect the Pressure Map
+tab; they do not configure the MCU. Configuration starts by sending `mode PZT*`;
+the current TestBoard_7953 firmware responds with `#OK PZT`. If this command
+fails, check the status log for acknowledgement or serial error details. The
+separate TestBoard_7953 CapTest firmware reports the same MCU name but rejects
+`mode PZT` with `#NOT_OK PZT`. To distinguish it, disconnect the GUI and send
+`status*` using a serial terminal: CapTest reports
+`# capstatus firmware=TestBoard_7953_CapTest ...`. If it is installed, restore
+production firmware as described in the [CapTest firmware README](../../../Arduino_Sketches/TestBoard_7953_CapTest/README.md),
+then reconnect and retry Configure. A rejection alone does not prove which
+firmware is installed.
+
 The shared **Display Array** selector defaults to 1 for both-array captures.
 It remains enabled during acquisition and changes the Time Series, Spectrum,
 Heatmap, Pressure Map and decay preview without restarting the scan. Single-array

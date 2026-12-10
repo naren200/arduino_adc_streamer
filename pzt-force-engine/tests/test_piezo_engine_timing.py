@@ -6,6 +6,7 @@ import pytest
 
 import data_processing.analysis_workbench as analysis
 from pzt_force_engine.config import TimingMode
+from pzt_force_engine.profiles import PZT_FORCE_DEFAULT_SETTINGS
 from pzt_force_engine.boards.pcb17.v1.reference_timing import (
     TimingEdgeInputs,
     auto_mux_connected_time_s,
@@ -52,11 +53,14 @@ def _snapshot(metadata: dict) -> analysis.AnalysisSourceSnapshot:
     [
         {"mux_timing_mode": "manual"},
         {"mux_timing_mode": "manual", "mux_connected_time_s": 0},
+        {**PZT_FORCE_DEFAULT_SETTINGS, "mux_timing_mode": "manual"},
     ],
 )
 def test_manual_without_positive_time_raises(settings):
     with pytest.raises(ValueError):
         resolve_mux_leak_dt_s({}, settings)
+    with pytest.raises(ValueError):
+        analysis.resolve_analysis_timing(_snapshot({}), settings)
 
 
 DECAY_WITH_RATE_METADATA = {
