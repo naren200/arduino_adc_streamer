@@ -14,7 +14,7 @@ GROUP = tuple((4, ch) for ch in range(5, 10))  # A2_PZT3 in the full-board scan
 
 
 def rig(version="1.7.0"):
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version=version, seed=7, noise_lsb=.3),
                              clock=VirtualClock(), r_bias_table=settings.bias)
     return CapTestClient(SimLink(device)), device

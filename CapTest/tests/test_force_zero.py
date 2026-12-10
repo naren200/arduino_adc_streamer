@@ -99,9 +99,9 @@ def test_controller_unloaded_stage_preserves_plan_raw_evidence_and_replay(tmp_pa
     assert sidecar.with_suffix(".json").exists()
     rig[1].scan.force = lambda t: 0.
     ctl.start_trial()
-    advance_to(ctl, .5)
+    advance_to(ctl, 33.)
     view = ctl.live_view()
-    assert np.all(np.isfinite(view.force_n))  # already corrected from the beginning
+    assert np.all(np.isfinite(view.force_n))  # force follows qualification at the saved sweep
     assert ctl._live_bias(ctl.session.assembler.live_samples()[0], {}) == zero.bias_values(correction)
     ctl.cancel_trial()
     assert ctl.unloaded_correction == correction
@@ -160,7 +160,7 @@ def test_startup_plot_waits_for_a_bias_estimate_instead_of_showing_raw_drift(tmp
     ctl.start_trial()
     advance_to(ctl, .5)
     assert np.all(np.isnan(ctl.live_view().force_n))
-    advance_to(ctl, 3.)
+    advance_to(ctl, 33.)
     assert np.all(np.isfinite(ctl.live_view().force_n))
     ctl.cancel_trial()
 
@@ -314,8 +314,14 @@ def test_unstable_continuous_pretest_times_out_without_fitting_the_transient(tmp
     measure(ctl)
     previous = copy.deepcopy(ctl.unloaded_correction)
     monkeypatch.setattr(fs, "LINEAR_SETTLE_TIMEOUT_S", 8.)
-    monkeypatch.setattr(zero, "analyse_linear", lambda *a, **kw: {
-        "status": "rejected", "reasons": ["slope changing"], "routes": {}})
+    from captest.force_startup import ForceStartup
+    original = ForceStartup._statistics
+    def changing(self, *args, **kwargs):
+        record = original(self, *args, **kwargs)
+        record['qualified'] = False
+        record['checks_passed']['S1'] = False
+        return record
+    monkeypatch.setattr(ForceStartup, '_statistics', changing)
     ctl.start_trial(unloaded_duration_s=30, linear_pretest=continuous)
     assert "Waiting for enough quiet samples" in ctl.drift_precheck_message()
     assert "Waiting for enough quiet samples" in ctl.drift_precheck_message()
@@ -334,13 +340,15 @@ def test_standalone_training_keeps_waiting_and_preserves_previous_until_later_wi
     ctl = make_controller(gm, make_rig(gm,noise=0), tmp_path)
     measure(ctl)
     previous = copy.deepcopy(ctl.unloaded_correction)
-    original = zero.analyse_linear
-    def settling(*args, **kwargs):
-        record = original(*args, **kwargs)
-        if kwargs['end_s'] < 35:
-            record.update(status="rejected", reasons=["startup still changing"])
+    from captest.force_startup import ForceStartup
+    original = ForceStartup._statistics
+    def settling(self, start, middle, end, *args, **kwargs):
+        record = original(self, start, middle, end, *args, **kwargs)
+        if end < 35:
+            record['qualified'] = False
+            record['checks_passed']['S1'] = False
         return record
-    monkeypatch.setattr(zero,"analyse_linear",settling)
+    monkeypatch.setattr(ForceStartup, '_statistics', settling)
     ctl.start_trial(unloaded_duration_s=30)
     session = ctl.session
     advance_to(ctl,31.)
@@ -394,14 +402,15 @@ def test_new_stable_slope_must_not_replace_the_frozen_drift_during_later_trials(
             break
     ctl.cancel_trial()
     frozen = copy.deepcopy(ctl.unloaded_correction)
-    original = zero.analyse_linear
-    def different_stable_line(*args, **kwargs):
-        record = original(*args, **kwargs)
+    from captest.force_startup import ForceStartup
+    original = ForceStartup._statistics
+    def different_stable_line(self, *args, **kwargs):
+        record = original(self, *args, **kwargs)
         for row in record["routes"].values():
             row["q_rate_c_per_s"] += 1e-9
             row["check_q_rate_c_per_s"] += 1e-9
         return record
-    monkeypatch.setattr(zero, "analyse_linear", different_stable_line)
+    monkeypatch.setattr(ForceStartup, "_statistics", different_stable_line)
     monkeypatch.setattr(fs, "LINEAR_SETTLE_TIMEOUT_S", 8.)
     ctl.start_trial()
     for _ in range(100000):

@@ -24,6 +24,8 @@ are separate; a proposed or failed model is never applied automatically.
 
 from __future__ import annotations
 
+from . import array_labels as arrays
+
 import base64
 import hashlib
 import json
@@ -37,7 +39,7 @@ import numpy as np
 from . import force_model as fm
 from . import protocol
 
-SCHEMA = "captest-offstate-1"
+SCHEMA = "captest-offstate-2"
 
 KIND_ZERO_TARGET = "zero_target_exponential"
 KIND_EFFECTIVE = "effective_observation"
@@ -269,7 +271,8 @@ def condition_from_burst(off: protocol.OffStateBurst, vref: float, *, order: int
     the frames around them; the span between the phases (which can wrap the counter many
     times) comes from the firmware's 64-bit ``gap_cycles``. Every timing convention is the
     capalt one of ``capfit.analyze_alternate``: the sensor commanded in frame j is connected
-    during frame j+1 and released during frame j+S+1, whose CS fall samples it just before."""
+    delta after the CS fall of frame j+1 (the MUX closes at the 2nd falling SCLK edge,
+    ``protocol.mux_select_delay_s``) and released at the CS fall of frame j+S+1, which samples it."""
     b = off.burst
     S, V, L = off.sensor_run, off.vmid_run, off.cycle
     lsb = vref / 4096.0
@@ -327,14 +330,15 @@ def condition_from_burst(off: protocol.OffStateBurst, vref: float, *, order: int
         flags.append(TIMING_INCONSISTENT)
     toff_cycles = (gap + _wrap32(stamps[P + 1] - stamps[P])
                    - _wrap32(stamps[P - 1] - stamps[release_frame]))
-    cond.toff_s = toff_cycles / float(b.cpu_hz)
+    delta = protocol.mux_select_delay_s(b.first_clock_delay_ns, b.spi_clock_hz)
+    cond.toff_s = toff_cycles / float(b.cpu_hz) + delta
     if cond.toff_s < off.wait_requested_us * 1e-6 * 0.999:
         flags.append(WAIT_SHORT)
 
     # First probe cycle.
     u_idx = P + 2 + S - 1
     cond.v_probe_v = float(volts[u_idx])
-    cond.tc_s = _wrap32(stamps[P + S + 1] - stamps[P + 1]) / float(b.cpu_hz)
+    cond.tc_s = _wrap32(stamps[P + S + 1] - stamps[P + 1]) / float(b.cpu_hz) - delta
     codes = (words & 0x0FFF).astype(np.int64)
     if codes[u_idx] <= CLIP_CODES or codes[u_idx] >= 4095 - CLIP_CODES or \
             codes[2 + last_start + S - 1] >= 4095 - CLIP_CODES:
@@ -980,6 +984,8 @@ class OffStateRecord:
     def model(self) -> Optional[OffStateModel]:
         return self.fit.model() if self.fit and self.acquisition_complete else None
 
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
+
     def runtime(self) -> dict:
         """Compact companion data: runtime parameters, scope, revisions and statuses only."""
         model = self.model()
@@ -998,7 +1004,9 @@ class OffStateRecord:
         return _clean(out)
 
     def to_json(self) -> dict:
-        return _clean({"format": SCHEMA, "ref": list(self.ref), "seed": self.seed,
+        if self.fit and self.fit.comparison:
+            arrays.stamp(self.fit.comparison, self.array_labels, arrays.connector_for_adc(self.ref[0]))
+        return arrays.stamp(_clean({"format": SCHEMA, "ref": list(self.ref), "seed": self.seed,
                        "settings": self.settings, "read_map": self.read_map, "plan": self.plan,
                        "conditions": [c.to_json() for c in self.conditions],
                        "failures": self.failures,
@@ -1007,12 +1015,13 @@ class OffStateRecord:
                        "qualification_status": self.qualification_status,
                        "application_status": self.application_status,
                        "applied_revision": self.applied_revision,
-                       "measured_at": self.measured_at, "firmware": self.firmware})
+                       "measured_at": self.measured_at, "firmware": self.firmware}), self.array_labels)
 
     @classmethod
     def from_json(cls, data: dict) -> "OffStateRecord":
-        if data.get("format") != SCHEMA:
-            raise OffStateError("not a %s record" % SCHEMA)
+        arrays.reject_obsolete_tree(data, error=OffStateError)
+        arrays.check_format(data, SCHEMA, error=OffStateError)
+        arrays.labels(data.get("array_labels"))
         rec = cls(tuple(int(x) for x in data["ref"]),
                   [OffCondition.from_json(c) for c in data.get("conditions", [])],
                   data.get("plan", []), int(data.get("seed", 0)), data.get("settings", {}),
@@ -1022,6 +1031,7 @@ class OffStateRecord:
                   data.get("application_status", APPLY_NOT_APPLIED),
                   data.get("applied_revision", ""), data.get("measured_at", ""),
                   data.get("firmware", ""), data.get("failures", []))
+        rec.array_labels = arrays.labels(data["array_labels"])
         if rec.fit and rec.fit.status in (QUAL_QUALIFIED, QUAL_BOUNDED) and not rec.acquisition_complete:
             # Older files could label a failed partial acquisition as qualified.
             # Preserve the original file; refuse its candidate when loading it.
@@ -1049,6 +1059,7 @@ def manifest_entry(record: OffStateRecord, evidence=None) -> dict:
 
 def record_from_manifest(entry: dict) -> OffStateRecord:
     """Restore measured results for review/explicit application, never auto-apply."""
+    arrays.check_format(entry, SCHEMA, error=OffStateError)
     body = {**entry, "format": SCHEMA,
             "measured_at": entry.get("measured_at") or entry.get("runtime", {}).get("measured_at", "")}
     record = OffStateRecord.from_json(body)

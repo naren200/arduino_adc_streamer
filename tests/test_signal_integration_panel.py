@@ -363,6 +363,27 @@ class SignalIntegrationPanelTests(unittest.TestCase):
                     harness.shutdown_force_worker()
                     tab.close()
 
+    def test_testboard_v1_packaged_default_loads_force_and_jerk_display_settings(self):
+        with tempfile.TemporaryDirectory() as home_dir:
+            harness = BoardSettingsHarness()
+            harness.current_mcu = None
+            with patch("pathlib.Path.home", return_value=Path(home_dir)), \
+                 patch.object(harness, "_rebuild_pressure_force_engine"):
+                tab = harness.create_signal_integration_tab()
+                try:
+                    harness.current_mcu = "TestBoard_7953"
+                    harness.load_board_shear_settings(harness.current_mcu)
+                    settings = harness.get_shear_settings()
+
+                    self.assertEqual(settings["pzt_force"]["shear_reference"], "center_reference")
+                    self.assertEqual(settings["pzt_force"]["d33_pc_per_n"], 600.0)
+                    self.assertEqual(settings["pzt_force"]["display_max_force_n"], 0.25)
+                    self.assertEqual(settings["visualization"]["arrow_gain"], 10.0)
+                    self.assertEqual(settings["visualization"]["arrow_min_threshold"], 0.003)
+                    self.assertEqual(settings["pressure_map"]["legend_max_value"], 10.0)
+                finally:
+                    tab.close()
+
     def _stub_shear_setting_refresh(self, harness):
         for name in (
             "on_signal_integration_settings_changed",

@@ -69,6 +69,8 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.lag_spin.setSingleStep(0.1)
         self.lag_spin.setSuffix(" us")
         self.lag_spin.setValue(0.2)
+        self.fcd_spin = QtWidgets.QSpinBox()
+        self.fcd_spin.setRange(0, 1000);self.fcd_spin.setValue(25);self.fcd_spin.setSuffix(" ns")
         self.length_spin = QtWidgets.QDoubleSpinBox()
         self.length_spin.setDecimals(3)
         self.length_unit = QtWidgets.QComboBox()
@@ -97,7 +99,8 @@ class ScopeTestPanel(QtWidgets.QWidget):
         form.addRow("ADC", self.adc_combo)
         form.addRow("Channel", self.channel_combo)
         form.addRow("SPI clock", spi_row)
-        form.addRow("Lag between samples", self.lag_spin)
+        form.addRow("Gap between samples", self.lag_spin)
+        form.addRow("First-clock delay", self.fcd_spin)
         form.addRow("Burst length", length_row)
         form.addRow("V_inf time", self.vinf_spin)
         form.addRow("Park on Vmid before", self.park_spin)
@@ -105,8 +108,7 @@ class ScopeTestPanel(QtWidgets.QWidget):
         form.addRow("V_inf samples", self.vinf_samples_spin)
         tips = {
             self.spi_spin: "Requested SPI clock for the test (100 kHz - 20 MHz). The board runs 240 MHz / d "
-                           "(shown next to it); below 933.85 kHz it runs at 933.85 kHz. The Settings value is "
-                           "restored afterwards.",
+                           "(shown next to it); below 933.85 kHz it runs at 933.85 kHz. Each tab sets its own clock.",
             self.lag_spin: "Extra time between frames (firmware gap_ns, 0-1000 us). Frame period = 16 / SPI clock "
                            "+ lag (+ about 0.58 us of overhead, measured). Above 100 us the firmware runs in "
                            "long-lag mode: interrupts are enabled during each lag wait, so the 20 ms "
@@ -189,8 +191,10 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.adc_combo.currentIndexChanged.connect(self._adc_changed)
         self.length_unit.currentIndexChanged.connect(self._unit_changed)
         for spin in (self.spi_spin, self.lag_spin, self.length_spin, self.vinf_spin, self.park_spin,
-                     self.vinf_samples_spin, self.warmup_spin):
+                     self.vinf_samples_spin, self.warmup_spin, self.fcd_spin):
             spin.valueChanged.connect(self.update_plan)
+        for spin in (self.spi_spin, self.lag_spin, self.park_spin, self.fcd_spin):
+            spin.valueChanged.connect(self._remember_timing)
         self.channel_combo.currentIndexChanged.connect(self.update_plan)
         self.adc_combo.setCurrentIndex(1)
         self._adc_changed()
@@ -332,14 +336,24 @@ class ScopeTestPanel(QtWidgets.QWidget):
             spi_hz=int(round(self.spi_spin.value() * 1000)), lag_us=float(self.lag_spin.value()),
             length=float(self.length_spin.value()), length_unit=self.length_unit.currentData(),
             vinf_s=float(self.vinf_spin.value()), park_us=int(self.park_spin.value()),
-            vinf_samples=int(self.vinf_samples_spin.value()), warmup_frames=int(self.warmup_spin.value()))
+            vinf_samples=int(self.vinf_samples_spin.value()), warmup_frames=int(self.warmup_spin.value()),
+            first_clock_delay_ns=int(self.fcd_spin.value()))
 
     def selected_modes(self) -> List[int]:
         return [mode for mode, check in self.scenario_checks.items() if check.isChecked()]
 
     def apply_settings(self, settings) -> None:
-        """Default SPI clock from the board settings (the value restored after the test)."""
-        self.spi_spin.setValue(max(min(settings.spi_clock_hz, st.MAX_SPI_HZ), st.MIN_SPI_HZ) / 1000.0)
+        saved = settings.acquisition_timing.get('scope_test', {})
+        for widget, key, default, scale in ((self.spi_spin, 'spi_clock_hz', 20_000_000, 1000),
+                (self.lag_spin, 'gap_ns', 200, 1000), (self.park_spin, 'park_us', 1000, 1),
+                (self.fcd_spin, 'first_clock_delay_ns', 25, 1)):
+            widget.blockSignals(True);widget.setValue(saved.get(key, default) / scale if scale != 1 else int(saved.get(key, default)));widget.blockSignals(False)
+        self.update_plan()
+
+    def _remember_timing(self, *_):
+        setup = self.setup()
+        self.window.settings.acquisition_timing['scope_test'] = dict(spi_clock_hz=setup.spi_hz,
+            gap_ns=setup.gap_ns, park_us=setup.park_us, first_clock_delay_ns=setup.first_clock_delay_ns)
 
     def update_plan(self) -> None:
         if self.channel_combo.currentData() is None:
@@ -385,8 +399,9 @@ class ScopeTestPanel(QtWidgets.QWidget):
         self.stop_button.setEnabled(active)
         for widget in (self.adc_combo, self.channel_combo, self.spi_spin, self.lag_spin, self.length_spin,
                        self.length_unit, self.vinf_spin, self.park_spin, self.vinf_samples_spin,
-                       self.warmup_spin, *self.scenario_checks.values(), self.open_run_button):
-            widget.setEnabled(not active)
+                       self.warmup_spin, self.fcd_spin, *self.scenario_checks.values(), self.open_run_button):
+            widget.setEnabled(not active and not (self.window.worker is not None and self.window.worker.isRunning())
+                              and not self.window.is_force_busy())
         run = self.current_run()
         self.import_button.setEnabled(run is not None)
         self.image_button.setEnabled(run is not None)
@@ -397,6 +412,9 @@ class ScopeTestPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------------------- run
     def start(self) -> bool:
+        if self.window.driver.id == "TestBoard_7953" and not self.window.connected_arrays.ready(
+                [(self.setup().adc, self.setup().channel)]):
+            return False
         if self.is_active() or not self._board_ready():
             return False
         modes = self.selected_modes()
@@ -438,7 +456,6 @@ class ScopeTestPanel(QtWidgets.QWidget):
         w = self.window
         board_id = w.driver.id
         vref = float(w.settings.vref)
-        restore = int(w.settings.spi_clock_hz)
         try:
             r_bias = float(w.settings.r_bias(setup.adc, setup.channel))
         except (KeyError, ValueError, TypeError):
@@ -446,15 +463,16 @@ class ScopeTestPanel(QtWidgets.QWidget):
 
         def job(session):
             run = st.run_scenario(session.client, setup, mode, board_id=board_id, vref=vref,
-                                  r_bias_ohm=r_bias, restore_spi_hz=restore, should_stop=session.should_stop,
+                                  r_bias_ohm=r_bias, should_stop=session.should_stop,
                                   log=session.on_log)
+            run.array_labels = dict(w.settings.array_labels)
             st.save_run(run)
             return run
 
         self.running_mode = mode
         self.countdown_label.setText("Running %s (burst, then the same pattern for %g s and the V_inf samples) ..."
                                      % (st.SCENARIOS[mode].title, setup.vinf_s))
-        if not w.start_job(job):
+        if not w.start_job(job, acquisition='scope_test'):
             self.running_mode = None
             self.queue = []
             self.countdown_label.setText("Could not start: the board is busy or not ready.")

@@ -15,7 +15,7 @@ PROFILE = "TestBoard_7953"
 
 def make_session(**config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version="1.3.0", **config), clock=clock,
                              r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock, simulated=True)
@@ -299,13 +299,13 @@ def test_d33_eff_embedding_and_csv(tmp_path, gm, measured):
         forces.set_d33_eff("PZT1", 1e-9, {})
     csv_path = forces.write_csv(tmp_path / "f.csv")
     lines = csv_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 6 and lines[0].startswith("group,revision")
+    assert len(lines) == 6 and lines[0].startswith("connector,array_label,group,revision")
     path = forces.save(tmp_path / "f.json")
     assert fx.ForceInputs.load(path).data["force_inputs"]["d33_eff_c_per_n"]["A1_PZT1"]["value"] == 7.5e-9
 
 
 def test_acquisition_signature_tracks_timing_settings():
-    base = Settings()
+    base = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     sig = fx.acquisition_signature(base)
     other = Settings.from_dict(json.loads(base.to_json()))
     other.gap_ns = 300

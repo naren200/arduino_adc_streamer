@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 
-FORMAT = "captest-offstate-comparison-2"
+FORMAT = "captest-offstate-comparison-3"
 CHARGE_BASIS = "sensor_capacitance_estimate"
 
 
@@ -161,7 +161,8 @@ def compare(conditions, model, sensor_capacitance=None):
 
 def export_csv(path, records, group_map, evidence):
     """One row per attempted channel, including rejected/partial diagnostic fits."""
-    fields = ["adc", "input", "package", "measured_at", "extra_preparation_ms", "acquisition_status",
+    fields = ["connector", "array_label", "array_1_label", "array_2_label",
+              "adc", "input", "package", "measured_at", "extra_preparation_ms", "acquisition_status",
               "qualification_status", "application_status", "comparison_status", "best_model",
               "exp_tau_off_ms_diagnostic", "exp_amplitude_v", "exp_rms_mv", "exp_parameter_at_bound",
               "linear_intercept_v", "linear_slope_v_per_s", "linear_charge_loss_c_per_s_estimate", "linear_rms_mv",
@@ -178,7 +179,10 @@ def export_csv(path, records, group_map, evidence):
             exp, lin = comparison.get("exponential", {}), comparison.get("linear", {})
             group = group_map.group_of(ref)
             decisions = record.settings.get("adaptive_decisions", [])
-            writer.writerow({"adc": ref[0], "input": ref[1], "package": group.group_id if group else "",
+            from .array_labels import route_identity
+            writer.writerow({**route_identity(record.array_labels, ref),
+                "array_1_label": record.array_labels["1"], "array_2_label": record.array_labels["2"],
+                "adc": ref[0], "input": ref[1], "package": group.group_id if group else "",
                 "measured_at": record.measured_at, "extra_preparation_ms": record.settings.get("prep_hold_us", 0) / 1000,
                 "acquisition_status": record.acquisition_status, "qualification_status": record.qualification_status,
                 "application_status": record.application_status, "comparison_status": comparison.get("status"),

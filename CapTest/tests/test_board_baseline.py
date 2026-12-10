@@ -27,7 +27,7 @@ def settings_folder(tmp_path, monkeypatch):
 
 def make_session(overrides, subtract=False):
     clock = VirtualClock()
-    settings = Settings(subtract_baseline=subtract)
+    settings = Settings(subtract_baseline=subtract, array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(c_pzt_spread=0.0, c_pzt_overrides=overrides), clock=clock,
                              r_bias_table=settings.bias)
     return runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock, simulated=True)
@@ -130,16 +130,16 @@ def test_file_round_trip_keeps_values_method_and_settings():
     assert set(loaded.entries) == {(2, 5), (2, 6)} and loaded.methods() == [capfit.C_TOTAL_VMID_CYCLES]
     assert loaded.entry((2, 5)).c_total_pf == pytest.approx(session.results[(2, 5)].row()["c_total_pf"])
     assert loaded.mismatches(session.settings) == []
-    other = Settings(vmid_frames=2)
+    other = Settings(vmid_frames=2, array_labels={"1": "TEST-1", "2": "TEST-2"})
     assert any("vmid_frames" in note for note in loaded.mismatches(other))
     with pytest.raises(baseline_module.BaselineError):
         baseline_module.load("TestBoard_ADC124", path)          # the file belongs to another board
 
 
 def test_settings_json_is_unchanged_unless_the_option_is_on():
-    assert "subtract_baseline" not in json.loads(Settings().to_json())
-    assert json.loads(Settings(subtract_baseline=True).to_json())["subtract_baseline"] is True
-    assert Settings.from_dict(json.loads(Settings(subtract_baseline=True).to_json())).subtract_baseline
+    assert "subtract_baseline" not in json.loads(Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}).to_json())
+    assert json.loads(Settings(subtract_baseline=True, array_labels={"1": "TEST-1", "2": "TEST-2"}).to_json())["subtract_baseline"] is True
+    assert Settings.from_dict(json.loads(Settings(subtract_baseline=True, array_labels={"1": "TEST-1", "2": "TEST-2"}).to_json())).subtract_baseline
 
 
 def test_cli_makes_a_baseline_from_a_results_file_and_uses_it(tmp_path, capsys):

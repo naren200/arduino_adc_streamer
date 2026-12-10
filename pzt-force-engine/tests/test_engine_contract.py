@@ -184,7 +184,7 @@ def test_batch_ownership_and_duplicate_sequences():
 def compact(schema=3, gain=-2e-10):
     channels = [
         dict(
-            position=p,
+            position=p, connector=1, array_label="TEST-1",
             adc=1,
             input=i,
             r_bias_ohm=1e6,
@@ -211,7 +211,8 @@ def compact(schema=3, gain=-2e-10):
         for i, p in enumerate(POSITIONS)
     ]
     return dict(
-        format="captest-sensor-params-1",
+        format="captest-sensor-params-2",
+        array_labels={"1": "TEST-1", "2": "TEST-2"},
         schema_version=schema,
         board=dict(board_type="TestBoard_7953", origin="hardware", board_instance=""),
         charge_conversion_model="capacitance_proxy_v1",
@@ -222,7 +223,7 @@ def compact(schema=3, gain=-2e-10):
         common_polarity=-1,
         groups={
             "A1_PZT1": dict(
-                array=1,
+                array=1, connector=1, array_label="TEST-1",
                 pzt="PZT1",
                 d33_eff_c_per_n=gain,
                 force_ready=gain is not None,
@@ -234,7 +235,7 @@ def compact(schema=3, gain=-2e-10):
     )
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3])
+@pytest.mark.parametrize("schema", [3])
 def test_testboard_predictor_charge_and_force_hand_calculation(schema):
     calibration = parse_sensor_params(compact(schema))
     config = replace(CONFIG, board_id="testboard_7953")

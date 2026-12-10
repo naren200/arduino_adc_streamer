@@ -16,7 +16,7 @@ REAL_RAW = (Path(__file__).resolve().parents[2] / "docs" / "testing" / "results"
 
 
 def two_component_burst(fast_fraction=0.4, c_pzt=30.0, noise=1.0, adc=3, channel=0, seed=11, **cfg):
-    settings = Settings(method="burst")
+    settings = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})
     clock = VirtualClock()
     device = SimulatedDevice(
         SimConfig(c_pzt_pf=c_pzt, c_pzt_spread=0.0, noise_lsb=noise, r_bias_tolerance=0.0, seed=seed,
@@ -28,7 +28,7 @@ def two_component_burst(fast_fraction=0.4, c_pzt=30.0, noise=1.0, adc=3, channel
 
 
 def analyze(burst, model, settings=None):
-    settings = settings or Settings(method="burst")
+    settings = settings or Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})
     settings.fit_model = model
     return capfit.analyze_burst(burst, settings.r_bias(burst.adc, burst.channel), settings.analysis())
 
@@ -75,7 +75,7 @@ def test_two_exponential_falls_back_when_one_is_enough():
 
 
 def test_fit_model_setting_round_trip_and_cli_option(tmp_path, capsys):
-    settings = Settings(method="burst")
+    settings = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})
     assert settings.fit_model == capfit.FIT_TWO
     settings.fit_model = capfit.FIT_ONE
     settings.save(tmp_path / "s.json")
@@ -89,7 +89,7 @@ def test_fit_model_setting_round_trip_and_cli_option(tmp_path, capsys):
 
 def make_session(**config):
     clock = VirtualClock()
-    settings = Settings(method="burst")
+    settings = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(**config), clock=clock, r_bias_table=settings.bias)
     return runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock,
                                      simulated=True), device, settings
@@ -169,32 +169,11 @@ def test_exports_carry_the_new_columns(tmp_path):
 
 
 @pytest.mark.skipif(not REAL_RAW.exists(), reason="recorded sensor data not available")
-def test_recorded_sensor_data_needs_and_gets_two_exponentials():
-    """50 channels recorded on TestBoard_7953 with PZT strips attached (2026-10-23)."""
-    two = {(r.adc, r.channel): r for r in runner.reanalyze(REAL_RAW, _settings(capfit.FIT_TWO))}
-    one = {(r.adc, r.channel): r for r in runner.reanalyze(REAL_RAW, _settings(capfit.FIT_ONE))}
-    assert len(two) == 50
-    assert all(r.fit_used == capfit.FIT_TWO for r in two.values())
-    rms2 = [r.aggregate.mean["residual_rms_lsb"] for r in two.values()]
-    rms1 = [r.aggregate.mean["residual_rms_lsb"] for r in one.values()]
-    assert np.median(rms2) < 1.5 and np.median(rms1) > 6
-    # Same time constants on all four ADCs (not tied to R_bias), slow about 2-3x the fast one.
-    for adc in (1, 2, 3, 4):
-        slow = np.median([r.aggregate.mean["tau_slow"] for c, r in two.items() if c[0] == adc])
-        fast = np.median([r.aggregate.mean["tau_fast"] for c, r in two.items() if c[0] == adc])
-        assert 18e-6 < slow < 27e-6 and 6e-6 < fast < 12e-6
-    shift = np.median([r.aggregate.mean["c_total_shift_pct"] for r in two.values()])
-    assert 15 < shift < 35
-    # Single connections: the step values and the start-voltage check are not exported.
-    assert not any(capfit.VS0_HIGH in r.flags for r in two.values())
-    assert all(capfit.FRAME_DEPENDENT in r.flags for r in two.values())
-    assert all(np.isnan(r.aggregate.mean["ratio"]) for r in two.values())
-
-
-def _settings(model):
-    settings = runner.load_raw(REAL_RAW)[0]
-    settings.fit_model = model
-    return settings
+def test_earlier_recorded_sensor_data_is_obsolete():
+    before = REAL_RAW.read_bytes()
+    with pytest.raises(ValueError, match="Obsolete"):
+        runner.reanalyze(REAL_RAW)
+    assert REAL_RAW.read_bytes() == before
 
 
 def test_switching_the_fit_model_reanalyses_without_new_measurements():

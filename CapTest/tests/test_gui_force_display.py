@@ -35,12 +35,25 @@ def pump(app,predicate,timeout=20):
     return False
 
 
+def calculate_vinf(window,app):
+    # These existing GUI scenarios test acquisition/plots, not the provisional
+    # seconds thresholds; test_display_remaining covers default settling physics.
+    panel=window.force_display
+    for key,value in dict(window_s=.2,averaging_s=.2,timeout_s=5,
+            minimum_change_lsb=1,maximum_slope_lsb_per_s=20,consistency_lsb=2).items():
+        panel.settling_spins[key].setValue(value)
+    assert panel.start(mode='calc_vinf')
+    assert pump(app,lambda:not panel.worker.isRunning(),timeout=30);app.processEvents()
+    assert panel.parameters.vinf,panel.status_label.text()
+
+
 def measured(window,app,tmp_path):
     cal=window.force_panel
     assert cal.measure_package() and window.wait_idle()
     assert cal.add_results_to_file(str(tmp_path/"inputs.json"))
     window.tabs.setCurrentWidget(window.force_display)
     app.processEvents();window.force_display.refresh_state()
+    calculate_vinf(window,app)
     return cal
 
 
@@ -63,12 +76,12 @@ def test_start_stop_save_and_reopen_preserve_raw_and_all_six_curves(window,app,t
     cal=measured(window,app,tmp_path)
     panel=window.force_display
     assert panel.start_button.isEnabled()
-    assert "off" in panel.correction_label.text()
-    # No unloaded measurement: even configured 150 pC/s must not be used.
+    assert "none" in panel.correction_label.text()
+    # Off-state parameters remain in parameter force even without a drift fit.
     assert cal.forces.off_leakage_pc_per_s(panel.group_id())==150
     assert panel.start()
     assert pump(app,lambda:panel.frame is not None and len(panel.frame.t)>20)
-    assert not panel.run_session.parameters.leakage and panel.run_session.parameters.drift is None
+    assert len(panel.run_session.parameters.leakage)==5 and panel.run_session.parameters.drift is None
     assert not window.run_auto_button.isEnabled() and not window.flash_test_button.isEnabled()
     assert not cal.start_trial() and not window.tau_results.run_selected(False)
     assert not window.start_job(lambda session:None)
@@ -95,7 +108,7 @@ def test_start_stop_save_and_reopen_preserve_raw_and_all_six_curves(window,app,t
     assert "saved parameters" in panel.status_label.text()
 
 
-def test_display_reuses_active_package_drift_and_sensitivity_without_new_baseline(window,app,tmp_path):
+def test_display_reuses_gain_and_off_state_but_measures_new_baselines(window,app,tmp_path):
     cal=measured(window,app,tmp_path)
     assert cal.prepare()
     ctl=cal.controller
@@ -105,7 +118,7 @@ def test_display_reuses_active_package_drift_and_sensitivity_without_new_baselin
         "model_basis":ctl.base_model_revision(),"correction_kind":"charge_rate",
         "routes":{"%d:%d"%ref:{"bias_v":0.,"q_rate_c_per_s":0.} for ref in ctl.models}}
     panel=window.force_display;panel.refresh_state()
-    assert "included" in panel.correction_label.text() and "150" in panel.correction_label.text()
+    assert "none" in panel.correction_label.text() and not panel.drift_check.isEnabled()
     assert "-250.000" in panel.gain_label.text()
     assert panel.start()
     assert pump(app,lambda:panel.frame is not None and len(panel.frame.t)>0)
@@ -166,7 +179,7 @@ def test_hardware_worker_does_not_sleep_and_coalesces_queued_frames(window, app,
 def test_hidden_display_does_not_rebuild_models_during_calibration(window, monkeypatch):
     panel, cal = window.force_display, window.force_panel
     calls = []
-    monkeypatch.setattr(panel, "_resolve", lambda: calls.append(True))
+    monkeypatch.setattr(panel, "_resolve", lambda **kwargs: calls.append(True))
     monkeypatch.setattr(cal, "is_busy", lambda: True)
     panel.refresh_state()
     assert not calls and not panel.start_button.isEnabled()

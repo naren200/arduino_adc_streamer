@@ -22,6 +22,10 @@ class ScopeCancelled(CommandCancelled):
     """A capscope settling run was cancelled by the host (the converters were parked)."""
 
 
+class V2Cancelled(CommandCancelled):
+    """A capv2 transient was cancelled by the host (the converters were parked, no record)."""
+
+
 @dataclass
 class FirmwareInfo:
     kind: str                       # "captest" | "production" | "diagnostic" | "unknown"
@@ -88,7 +92,9 @@ class CapTestClient:
             return FirmwareInfo("unknown", detail=str(exc))
         if ok:
             for line in comments:
-                if "firmware=" in line:
+                # Only the capstatus reply: the boot banner '# firmware=...' can still be waiting
+                # in the reply stream right after a reboot (e.g. just after flashing).
+                if line.startswith("# capstatus ") and "firmware=" in line:
                     try:
                         status = protocol.parse_status_line(line)
                     except protocol.ProtocolError:
@@ -126,7 +132,7 @@ class CapTestClient:
         if not ok:
             raise protocol.NotOkError("capstatus rejected")
         for line in comments:
-            if "firmware=" in line:
+            if line.startswith("# capstatus ") and "firmware=" in line:
                 return protocol.parse_status_line(line)
         raise protocol.FormatError("capstatus reply has no status line")
 
@@ -273,6 +279,69 @@ class CapTestClient:
         if not info:
             raise protocol.FormatError("capscope reply has no info line")
         return protocol.scope_burst_from(packet, info), packet, info
+
+    # ------------------------------------------------------------- v2 test (capv2, 1.11.0)
+    def v2_caps(self) -> Optional[dict]:
+        """The capv2 capability line as a dict, or None when the firmware has no capv2
+        (older firmware answers #NOT_OK)."""
+        from . import v2_protocol
+
+        ok, comments = self.command("capv2caps*")
+        if not ok:
+            return None
+        for line in comments:
+            if line.startswith("# capv2caps"):
+                return v2_protocol.parse_v2_caps(line)
+        return None
+
+    def v2_timing(self, adc: int, frames: int = 32) -> Optional[dict]:
+        """Software characterisation of the frame start (``capv2timing``, firmware 1.12.0), or None
+        when the firmware does not have it."""
+        from . import v2_protocol
+
+        ok, comments = self.command(v2_protocol.format_v2_timing_command(adc, frames))
+        line = next((c for c in comments if c.startswith("# capv2timing")), None)
+        if not ok or line is None:
+            return None
+        values = v2_protocol.parse_v2_timing(line)
+        values["line"] = line
+        return values
+
+    def v2_record(self, adc: int, channel: int, park_frames: int, pattern_frames: int, lag_m_ns: int,
+                  lag_l_ns: int, first_clock_delay_ns: Optional[int] = None, expected_s: float = 1.0,
+                  should_cancel=None, poll_s: float = 0.25):
+        """Run one capv2 transient and return (V2Record, chunks, info line). Cancelling raises
+        V2Cancelled (the board parks, no record is sent). A failed transfer is acknowledged
+        #NOT_OK but still returns the frames recorded so far (flag INCOMPLETE)."""
+        from . import v2_protocol
+
+        text = v2_protocol.format_v2_command(adc, channel, park_frames, pattern_frames, lag_m_ns, lag_l_ns,
+                                             first_clock_delay_ns)
+        ok, comments = self._await_long_reply(text, expected_s, should_cancel, poll_s, "capv2",
+                                              V2Cancelled, "v2 measurement cancelled")
+        size = v2_protocol.CHUNK_HEADER_BYTES
+        head = self.link.read(size, self.burst_timeout if ok else 0.5)
+        if len(head) < size:
+            if not ok:
+                raise protocol.NotOkError("capv2 rejected: %s" % text.rstrip("*"))
+            raise protocol.TruncatedPacketError("capv2 run header incomplete (%d bytes)" % len(head))
+        chunks = []
+        total = v2_protocol.chunk_length_from_header(head)
+        first = head + self.link.read(total - size, self.burst_timeout)
+        chunks.append(first)
+        if len(first) < total:
+            raise protocol.TruncatedPacketError("capv2 run header truncated")
+        n_chunks = int.from_bytes(first[size + 44:size + 46], "little")
+        for _ in range(n_chunks):
+            head = self.link.read(size, self.burst_timeout)
+            if len(head) < size:
+                raise protocol.TruncatedPacketError("capv2 frame chunk header incomplete")
+            total = v2_protocol.chunk_length_from_header(head)
+            chunks.append(head + self.link.read(total - size, self.burst_timeout))
+        info = next((c for c in comments if c.startswith("# capv2")), "")
+        if not info:
+            raise protocol.FormatError("capv2 reply has no info line")
+        return v2_protocol.decode_record(chunks), chunks, info
 
     def _drain_acks(self, count: int, timeout: float = 1.0) -> None:
         seen = 0

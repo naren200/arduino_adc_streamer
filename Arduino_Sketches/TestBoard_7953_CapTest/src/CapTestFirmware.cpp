@@ -11,6 +11,7 @@
 #include "ScanEngine.h"
 #include "SpiController.h"
 #include "UsbSerialController.h"
+#include "V2Engine.h"
 
 #ifndef CAPTEST_GIT_HASH
 #define CAPTEST_GIT_HASH "unknown"
@@ -38,6 +39,8 @@ Ads7953Adc g_adc4(g_spi2, testboard_config::kAdc4CsPin);
 Ads7953Adc *g_adcs[] = {&g_adc1, &g_adc2, &g_adc3, &g_adc4};
 
 BurstEngine g_engine;
+V2Engine g_v2;
+uint32_t g_v2_counter = 0;
 ScanEngine g_scan;
 ScanSetup g_scan_staging;
 ScanSetup g_scan_setup;
@@ -157,7 +160,9 @@ void printStatus() {
   Serial.print(F(" max_samples="));
   Serial.print(kMaxSamples);
   Serial.print(F(" min_period_ns="));
-  Serial.println(kMinFramePeriodNs);
+  Serial.print(kMinFramePeriodNs);
+  Serial.print(F(" v2_layout="));
+  Serial.println(kV2Layout);
 }
 
 void printHelp() {
@@ -167,6 +172,7 @@ void printHelp() {
   Serial.println(F("# capalt <adc 1-4> <channel> <frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<gap_long_ns>]]"));
   Serial.println(F("# capoff <adc 1-4> <channel> <prep_frames> <wait_us <= 60000000> <probe_frames> <park_us> <gap_ns> <sensor_run 1-8> <vmid_run 1-8> [<first_clock_delay_ns> [<prep_hold_us <= 10000000>]] (frame counts are whole cycles)"));
   Serial.println(F("# capscope <adc 1-4> <mode 0 vmid|1 channel|2 channel+vmid> <channel (15 in mode 0)> <commands> <park_us> <gap_ns> <settle_us <= 60000000> <tail_frames> [<first_clock_delay_ns> [<warmup_frames 4-2000>]] (gap_ns <= 1000000; above 100000 interrupts run during the lag)"));
+  Serial.println(F("# capv2 <adc 1-4> <channel> <park_frames 16-1024> <pattern_frames even> <lag_m_ns> <lag_l_ns> [<first_clock_delay_ns>] (lags <= 1000000000, added to the mandatory guard), capv2caps, capv2timing <adc 1-4> [<frames 1-64>]"));
   Serial.println(F("# capcaps, capcfg begin <gap_ns> <fcd_ns> <lag_us> 1 | route <adc> <ch> | commit, capstart [max_sweeps], capstop, capstat (continuous capture)"));
   Serial.println(F("# Binary burst reply follows '#OK' as documented in TESTBOARD_7953_CAPTEST.md"));
 }
@@ -474,6 +480,255 @@ bool handleScope(const String &arguments) {
   packet_request.gap_ns = gap_ns;
   packet_request.first_clock_delay_ns = fcd_ns;
   sendPacket(packet_request, result.burst);
+  return true;  // ack already written
+}
+
+// ------------------------------------------------------------------------- capv2 (1.11.0)
+void handleV2Caps() {
+  Serial.print(F("# capv2caps layout="));
+  Serial.print(kV2Layout);
+  Serial.print(F(" max_frames="));
+  Serial.print(kV2MaxFrames);
+  Serial.print(F(" frames_per_chunk="));
+  Serial.print(kV2FramesPerChunk);
+  Serial.print(F(" min_park="));
+  Serial.print(kV2MinParkFrames);
+  Serial.print(F(" max_park="));
+  Serial.print(kV2MaxParkFrames);
+  Serial.print(F(" max_lag_ns="));
+  Serial.print(kV2MaxLagNs);
+  Serial.print(F(" long_wait_ns="));
+  Serial.print(kMaxGapNs);
+  Serial.print(F(" block_us="));
+  Serial.print(kV2BlockUs);
+  Serial.print(F(" max_run_s="));
+  Serial.print(static_cast<uint32_t>(kV2MaxRunUs / 1000000ULL));
+  Serial.println(F(" lags=independent switch_edge=second_falling spi_mode=0 timing=1 batch=1"));
+}
+
+IMXRT_LPSPI_t &lpspiFor(Ads7953Adc &adc) {
+  return &adc.spiController() == &g_spi1 ? IMXRT_LPSPI4_S : IMXRT_LPSPI3_S;
+}
+
+uint32_t lpspiSourceHzNow() {
+  static const uint32_t clk_sel[4] = {664615384, 720000000, 528000000, 396000000};
+  const uint32_t cbcmr = CCM_CBCMR;
+  return clk_sel[(cbcmr >> 4) & 0x03] / (((cbcmr >> 26) & 0x07) + 1);
+}
+
+// capv2timing <adc> [<frames>]: software characterisation of the frame start (cycle counts).
+bool handleV2Timing(const String &arguments) {
+  const Tokens tokens = tokenize(arguments);
+  if (tokens.count < 1 || tokens.count > 2) return false;
+  uint32_t adc_number = 0, frames = 32;
+  if (!parseUnsigned(tokens.item[0], adc_number)) return false;
+  if (tokens.count == 2 && !parseUnsigned(tokens.item[1], frames)) return false;
+  if (frames == 0 || frames > kV2TimingMaxFrames) return false;
+  Ads7953Adc *adc = adcFor(adc_number);
+  if (adc == nullptr) return false;
+  V2Timing timing;
+  if (!g_v2.measureTiming(*adc, lpspiFor(*adc), static_cast<uint16_t>(frames), timing)) return false;
+  g_last_adc = static_cast<uint8_t>(adc_number);
+  Serial.print(F("# capv2timing layout="));
+  Serial.print(kV2Layout);
+  Serial.print(F(" adc="));
+  Serial.print(adc_number);
+  Serial.print(F(" cpu_hz="));
+  Serial.print(timing.cpu_hz);
+  Serial.print(F(" spi_clock_hz="));
+  Serial.print(timing.spi_clock_hz);
+  Serial.print(F(" lpspi_src_hz="));
+  Serial.print(timing.lpspi_src_hz);
+  Serial.print(F(" ccr=0x"));
+  Serial.print(timing.ccr, HEX);
+  Serial.print(F(" frames="));
+  Serial.print(timing.frames);
+  Serial.print(F(" counter_overhead_cycles="));
+  Serial.print(timing.counter_overhead);
+  Serial.print(F(" poll_cycles="));
+  Serial.print(timing.poll);
+  Serial.print(F(" cs_to_tdr_min="));
+  Serial.print(timing.cs_to_tdr_min);
+  Serial.print(F(" cs_to_tdr_med="));
+  Serial.print(timing.cs_to_tdr_med);
+  Serial.print(F(" cs_to_tdr_max="));
+  Serial.print(timing.cs_to_tdr_max);
+  Serial.print(F(" launch_min="));
+  Serial.print(timing.launch_min);
+  Serial.print(F(" launch_med="));
+  Serial.print(timing.launch_med);
+  Serial.print(F(" launch_max="));
+  Serial.print(timing.launch_max);
+  Serial.print(F(" start_min="));
+  Serial.print(timing.start_min);
+  Serial.print(F(" start_med="));
+  Serial.print(timing.start_med);
+  Serial.print(F(" start_max="));
+  Serial.println(timing.start_max);
+  return true;
+}
+
+void putV2ChunkHeader(uint8_t *p, uint8_t kind, uint16_t total, uint16_t sequence, uint32_t run_id,
+                      uint32_t extra) {
+  p[0] = kV2Magic1;
+  p[1] = kV2Magic2;
+  p[2] = kV2Layout;
+  p[3] = kind;
+  put16(p + 4, total);
+  put16(p + 6, sequence);
+  put32(p + 8, run_id);
+  put32(p + 12, extra);
+}
+
+void sendV2(const V2Request &request, const V2Result &result, uint32_t run_id) {
+  const uint32_t n_frames = result.n_frames;
+  const uint16_t chunks =
+      static_cast<uint16_t>((n_frames + kV2FramesPerChunk - 1) / kV2FramesPerChunk);
+  uint8_t *p = g_packet;
+  const uint16_t header_total = kV2ChunkHeaderBytes + kV2RunHeaderPayloadBytes + 2;
+  memset(p, 0, header_total);
+  putV2ChunkHeader(p, kV2KindRunHeader, header_total, 0, run_id, n_frames);
+  uint8_t *h = p + kV2ChunkHeaderBytes;
+  h[0] = request.adc_number;
+  h[1] = request.channel;
+  put16(h + 2, result.flags);
+  put32(h + 4, result.cpu_hz);
+  put32(h + 8, result.spi_clock_hz);
+  put32(h + 12, request.first_clock_delay_ns);
+  put32(h + 16, result.guard_ns);
+  put32(h + 20, request.lag_m_ns);
+  put32(h + 24, request.lag_l_ns);
+  put32(h + 28, bootId());
+  put16(h + 32, request.park_frames);
+  put16(h + 34, kV2FramesPerChunk);
+  put32(h + 36, request.pattern_frames);
+  put32(h + 40, n_frames);
+  put16(h + 44, chunks);
+  put16(h + 46, result.timeout_errors);
+  put32(h + 48, result.tag_errors);
+  put32(h + 52, result.l_min_cycles);
+  put32(h + 56, result.l_max_cycles);
+  put32(h + 60, result.m_min_cycles);
+  put32(h + 64, result.m_max_cycles);
+  put32(h + 68, result.max_pause_cycles);
+  put32(h + 72, kV2BlockUs);
+  put32(h + 76, result.long_wait_frames);
+  put16(p + header_total - 2, crc16(p, header_total - 2));
+  g_usb.writeBinaryBlock(p, header_total);
+  for (uint16_t chunk = 0; chunk < chunks; ++chunk) {
+    const uint32_t first = static_cast<uint32_t>(chunk) * kV2FramesPerChunk;
+    const uint32_t count = n_frames - first < kV2FramesPerChunk ? n_frames - first : kV2FramesPerChunk;
+    const uint16_t total = static_cast<uint16_t>(kV2ChunkHeaderBytes + 6u * count + 2u);
+    putV2ChunkHeader(p, kV2KindFrames, total, static_cast<uint16_t>(chunk + 1), run_id, first);
+    size_t offset = kV2ChunkHeaderBytes;
+    for (uint32_t i = 0; i < count; ++i, offset += 2) put16(p + offset, g_v2.words()[first + i]);
+    for (uint32_t i = 0; i < count; ++i, offset += 4) put32(p + offset, g_v2.timestamps()[first + i]);
+    put16(p + offset, crc16(p, offset));
+    g_usb.writeBinaryBlock(p, total);
+  }
+}
+
+// capv2 <adc> <channel> <park_frames> <pattern_frames> <lag_m_ns> <lag_l_ns> [<fcd_ns>]
+// The reply is one info line, the acknowledgement and then (unless cancelled or rejected) the
+// run header chunk and the frame chunks. A transfer failure is acknowledged #NOT_OK but still
+// sends the frames recorded so far with V2_FLAG_INCOMPLETE.
+bool handleV2(const String &arguments) {
+  const Tokens tokens = tokenize(arguments);
+  if (tokens.count < 6 || tokens.count > 7) return false;
+  uint32_t adc_number = 0, channel = 0, park = 0, pattern = 0, lag_m = 0, lag_l = 0, fcd_ns = 25;
+  if (!parseUnsigned(tokens.item[0], adc_number) || !parseUnsigned(tokens.item[1], channel) ||
+      !parseUnsigned(tokens.item[2], park) || !parseUnsigned(tokens.item[3], pattern) ||
+      !parseUnsigned(tokens.item[4], lag_m) || !parseUnsigned(tokens.item[5], lag_l)) {
+    return false;
+  }
+  if (tokens.count == 7 && !parseUnsigned(tokens.item[6], fcd_ns)) return false;
+  if (channel > 15 || !channelRouted(adc_number, channel)) return false;
+  Ads7953Adc *adc = adcFor(adc_number);
+  if (adc == nullptr) return false;
+  if (park < kV2MinParkFrames || park > kV2MaxParkFrames) return false;
+  if (pattern < kV2MinPatternFrames || (pattern & 1u) || park + pattern > kV2MaxFrames) return false;
+  if (lag_m > kV2MaxLagNs || lag_l > kV2MaxLagNs || fcd_ns > kMaxFirstClockDelayNs) return false;
+  const uint32_t clock_hz = adc->spiController().clockHz();
+  if (clock_hz == 0 || clock_hz > kMaxSpiClockHz) return false;
+  const uint32_t guard_ns = v2MandatoryGuardNs(clock_hz, fcd_ns);
+  const uint32_t base_ns = nominalFramePeriodNs(clock_hz, guard_ns);
+  const uint32_t clock_period_ns = 1000000000UL / clock_hz;
+  // Satisfied by construction of the guard; checked like every other command.
+  if (base_ns < kMinFramePeriodNs || base_ns < fcd_ns + 13u * clock_period_ns + kMinAcquisitionNs) {
+    return false;
+  }
+  const uint64_t run_ns = static_cast<uint64_t>(park) * base_ns +
+                          static_cast<uint64_t>(pattern / 2u) * (2ull * base_ns + lag_m + lag_l);
+  if (run_ns / 1000ULL > kV2MaxRunUs) return false;
+
+  V2Request request;
+  request.adc_number = static_cast<uint8_t>(adc_number);
+  request.channel = static_cast<uint8_t>(channel);
+  request.park_frames = static_cast<uint16_t>(park);
+  request.pattern_frames = pattern;
+  request.lag_m_ns = lag_m;
+  request.lag_l_ns = lag_l;
+  request.first_clock_delay_ns = fcd_ns;
+  V2Result result;
+  g_last_adc = request.adc_number;
+  ++g_v2_counter;
+  uint32_t run_id = (bootId() * 2654435761u) ^ (g_v2_counter * 40503u) ^ micros();
+  if (run_id == 0) run_id = 1;
+  const bool complete = g_v2.run(*adc, request, result, cancelWaitRequested);
+  if (!complete) {
+    // Leave every converter parked after a cancelled or failed run.
+    for (Ads7953Adc *each : g_adcs) g_engine.park(*each, 4, nullptr);
+  }
+  const uint16_t chunks =
+      static_cast<uint16_t>((result.n_frames + kV2FramesPerChunk - 1) / kV2FramesPerChunk);
+  Serial.print(F("# capv2 layout="));
+  Serial.print(kV2Layout);
+  Serial.print(F(" run=0x"));
+  Serial.print(run_id, HEX);
+  Serial.print(F(" adc="));
+  Serial.print(adc_number);
+  Serial.print(F(" channel="));
+  Serial.print(channel);
+  Serial.print(F(" park="));
+  Serial.print(park);
+  Serial.print(F(" pattern="));
+  Serial.print(pattern);
+  Serial.print(F(" lag_m_ns="));
+  Serial.print(lag_m);
+  Serial.print(F(" lag_l_ns="));
+  Serial.print(lag_l);
+  Serial.print(F(" guard_ns="));
+  Serial.print(result.guard_ns);
+  Serial.print(F(" fcd_ns="));
+  Serial.print(fcd_ns);
+  Serial.print(F(" spi_clock_hz="));
+  Serial.print(result.spi_clock_hz);
+  Serial.print(F(" frames="));
+  Serial.print(result.n_frames);
+  Serial.print(F(" chunks="));
+  Serial.print(chunks);
+  Serial.print(F(" frames_per_chunk="));
+  Serial.print(kV2FramesPerChunk);
+  Serial.print(F(" max_pause_cycles="));
+  Serial.print(result.max_pause_cycles);
+  Serial.print(F(" long_waits="));
+  Serial.print(result.long_wait_frames);
+  Serial.print(F(" ccr=0x"));
+  Serial.print(lpspiFor(*adc).CCR, HEX);
+  Serial.print(F(" lpspi_src_hz="));
+  Serial.print(lpspiSourceHzNow());
+  Serial.print(F(" pattern_cycles_hi="));
+  Serial.print(static_cast<uint32_t>(result.pattern_cycles >> 32));
+  Serial.print(F(" pattern_cycles_lo="));
+  Serial.print(static_cast<uint32_t>(result.pattern_cycles & 0xFFFFFFFFu));
+  Serial.print(F(" pattern_intervals="));
+  Serial.print(result.pattern_intervals);
+  Serial.print(F(" release_ts="));
+  Serial.print(result.release_timestamp);
+  Serial.println(result.cancelled ? F(" cancelled=1") : F(""));
+  g_usb.writeAck(complete, arguments);
+  if (result.cancelled) return true;  // no record: the host asked to stop
+  sendV2(request, result, run_id);
   return true;  // ack already written
 }
 
@@ -801,6 +1056,13 @@ void handleLine(const String &raw_line) {
     if (!handleOffState(arguments)) g_usb.writeAck(false, arguments);
   } else if (command == "capscope") {
     if (!handleScope(arguments)) g_usb.writeAck(false, arguments);
+  } else if (command == "capv2") {
+    if (!handleV2(arguments)) g_usb.writeAck(false, arguments);
+  } else if (command == "capv2caps") {
+    handleV2Caps();
+    g_usb.writeAck(true, arguments);
+  } else if (command == "capv2timing") {
+    g_usb.writeAck(handleV2Timing(arguments), arguments);
   } else if (command == "capcaps") {
     handleCapCaps();
     g_usb.writeAck(true, arguments);

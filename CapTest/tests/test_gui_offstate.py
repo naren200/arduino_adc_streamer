@@ -240,8 +240,9 @@ def test_rejected_model_still_shows_tau_current_rms_and_both_residual_curves(win
     record.read_map = off.read_map_json(MODEL)
     record.fit.comparison["format"] = "captest-offstate-comparison-1"
     window.tau_results.display_results(run.BatchResult({(2, 0): record}, {(2, 0): {"file": "old.json"}}))
-    assert float(table.item(0, 3).text()) == pytest.approx(-2.5)
-    assert table.item(0, 8).text() == ""
+    assert "Obsolete" in window.tau_results.summary.text()
+    assert table.rowCount() == 0
+    assert window.tau_results.exp_residuals.getData()[0] is None
 
 
 def test_loaded_board_baseline_supplies_cs_for_sensor_charge_conversion(window, tmp_path):

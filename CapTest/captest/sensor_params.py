@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import force_export as fx
 
-FORMAT = "captest-sensor-params-1"
+FORMAT = "captest-sensor-params-2"
 SCHEMA_VERSION = 3        # 3: assumed constant-current off leakage and capacitance basis
 
 
@@ -81,10 +81,12 @@ def _captest_status(route):
 
 
 def build(inputs):
+    from .array_labels import entry_identity
     data = inputs.data
-    electrical = inputs.electrical_hash()
+    manifest_electrical = inputs.electrical_hash()
     groups = {}
     for gid, mapping in data["mapping"]["groups"].items():
+        electrical = inputs.electrical_hash(gid)
         revision = inputs.latest(gid)
         routes = {tuple(r["ref"]): r for r in revision["routes"]} if revision else {}
         state = data.get("sensor_params_state", {}).get(gid, {})
@@ -133,7 +135,8 @@ def build(inputs):
                     correction = {"kind": "residual_bias", "bias_v": dz["bias_v"]}
             drift_status = ("included" if correction else "stale" if drift else
                             "rejected" if state.get("last_drift_status") == "rejected" else "not_measured")
-            channel = {"position": mapped["position"], "adc": ref[0], "input": ref[1],
+            channel = {**entry_identity(data["array_labels"], mapping["array"]),
+                       "position": mapped["position"], "adc": ref[0], "input": ref[1],
                        "off_state": _off_state_block(inputs, gid, key),
                        "captest_status": cap_status, "captest_issues": issues,
                        "parameter_source": row.get("provenance") if route else None,
@@ -158,7 +161,8 @@ def build(inputs):
             if gain is not None and domain:
                 channel["validated_voltage_range_v"] = [domain["v_min"], domain["v_max"]]
             channels.append(channel)
-        groups[gid] = {"array": mapping["array"], "pzt": mapping["pzt"],
+        groups[gid] = {**entry_identity(data["array_labels"], mapping["array"]),
+                       "array": mapping["array"], "pzt": mapping["pzt"],
                        "captest_at": revision.get("measured_at") if revision else None,
                        "force_tested_at": state.get("tested_at"),
                        "force_calibrated_at": state.get("calibrated_at") if gain is not None else None,
@@ -174,11 +178,12 @@ def build(inputs):
             groups[gid]["validated_force_range_n"] = state.get("validated_force_range_n")
     link = data.get("sensor_params_export", {})
     return fx.sanitize({"format": FORMAT, "schema_version": SCHEMA_VERSION,
+        "array_labels": data["array_labels"],
         "created": link.get("created", fx._now()), "updated": fx._now(),
         "board": {k: data["provenance"].get(k) for k in ("board_type", "board_instance", "origin")},
         "firmware": data["provenance"].get("firmware", {}),
         "source_file": inputs.source_path.name if inputs.source_path else None,
-        "electrical_manifest_sha256": electrical,
+        "electrical_manifest_sha256": manifest_electrical,
         "charge_conversion_model": data["charge_conversion_model"],
         "adc_bits": data["acquisition"]["adc_bits"], "voltage_span_v": data["acquisition"]["voltage_span_v"],
         "electrical_acquisition_signature": data["acquisition"]["signature"],
@@ -190,6 +195,8 @@ def build(inputs):
 def write(inputs, path):
     """Replace one small consumer file atomically; never emit NaN or raw evidence."""
     path = Path(path)
+    from .array_labels import protect_obsolete
+    protect_obsolete(path, FORMAT)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(build(inputs), indent=1, allow_nan=False) + "\n"
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))

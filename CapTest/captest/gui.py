@@ -7,7 +7,10 @@ is generated from the board's descriptor and driver (boards.json).
 
 from __future__ import annotations
 
+from .result_files import open_result_file
+
 import sys
+import copy
 import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
@@ -17,7 +20,8 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from . import __version__, baseline as baseline_module, capfit, flasher, runner
 from .help_content import COLUMN_HELP, build_help_html
-from . import protocol
+from . import protocol, acquisition_timing
+from .acquisition_timing_panel import AcquisitionTimingPanel
 from . import settings as settings_module
 from .boards import DEFAULT_BOARD_ID, BoardDriver, get_registry, load_driver
 from .client import CapTestClient, FirmwareInfo
@@ -281,6 +285,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.force_panel = None
         self.force_display = None
         self.scope_panel = None
+        self.v2_panel = None
         self._build_ui()
         self.populate_board()
         self.refresh_ports()
@@ -291,6 +296,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------- UI
     def _build_ui(self) -> None:
+        from .array_labels_panel import ConnectedArrays
+        self.connected_arrays = ConnectedArrays(self)
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
         root = QtWidgets.QVBoxLayout(central)
@@ -439,6 +446,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def populate_board(self) -> None:
         """(Re)build everything that depends on the selected board."""
         driver = self.driver
+        self.connected_arrays.reset()
         self.setWindowTitle("CapTest - %s" % self.entry.name)
         self.board_combo.blockSignals(True)
         self.board_combo.setCurrentIndex(max(self.board_combo.findData(self.entry.id), 0))
@@ -455,9 +463,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tau_results.table.setRowCount(0)
         self.tau_results.summary.setText("tau_off: not measured. Measurements are not applied automatically.")
         self.tabs.clear()
-        self.tabs.addTab(self._build_auto_tab(), "Automatic")
-        self.tabs.addTab(self._build_manual_tab(), "Manual")
-        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.acquisition_controls = {}
+        self.tabs.addTab(self._build_auto_tab(), "V1 Fit - Auto" if driver.id=="TestBoard_7953" else "Automatic")
+        self.tabs.addTab(self._build_manual_tab(), "V1 Fit - Manual" if driver.id=="TestBoard_7953" else "Manual")
+        settings_tab=self._build_settings_tab()
+        self.tabs.addTab(settings_tab, "Settings")
         if self.force_display is not None:
             self.force_display.shutdown()
             self.right_stack.removeWidget(self.force_display.workspace)
@@ -476,6 +486,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scope_panel.workspace.deleteLater()
             self.scope_panel.deleteLater()
             self.scope_panel = None
+        if self.v2_panel is not None:
+            self.v2_panel.shutdown()
+            self.right_stack.removeWidget(self.v2_panel.workspace)
+            self.v2_panel.workspace.deleteLater()
+            self.v2_panel.deleteLater()
+            self.v2_panel = None
         self.right_stack.setCurrentIndex(0)
         if driver.supports_force_calibration:
             from .force_calibration_panel import ForceCalibrationPanel
@@ -493,7 +509,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scope_panel.apply_settings(self.settings)
             self.tabs.addTab(self.scope_panel, "Scope Test")
             self.right_stack.addWidget(self.scope_panel.workspace)
+        if driver.supports_v2_test:
+            from .v2_test_panel import TAB_TITLE, V2TestPanel
+            self.v2_panel = V2TestPanel(self)
+            self.tabs.addTab(self.v2_panel, TAB_TITLE)
+            self.right_stack.addWidget(self.v2_panel.workspace)
         self.tabs.addTab(self._build_help_tab(), "Help")
+        if driver.id == "TestBoard_7953":
+            if self.v2_panel is not None:
+                self.tabs.removeTab(self.tabs.indexOf(self.v2_panel))
+                self.tabs.insertTab(2,self.v2_panel,"V2 Fit")
+            self.tabs.removeTab(self.tabs.indexOf(settings_tab))
+            self.tabs.insertTab(self.tabs.count()-1,settings_tab,"Settings")
+        if driver.id == "TestBoard_7953":
+            for panel in (self.tabs.widget(0), self.tabs.widget(1), self.force_panel,
+                          self.force_display, self.scope_panel, self.v2_panel):
+                if panel is not None:
+                    panel.layout().insertWidget(0, self.connected_arrays.box())
         targets = driver.descriptor["vmid_read"]
         self.vmid_adc.clear()
         for target in targets["targets"]:
@@ -511,7 +543,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _tab_changed(self, _index: int) -> None:
         """Force tabs use the right-hand area for their own plot workspace."""
         panel = next((p for p in (getattr(self, "force_panel", None), getattr(self, "force_display", None),
-                                  getattr(self, "scope_panel", None))
+                                  getattr(self, "scope_panel", None), getattr(self, "v2_panel", None))
                       if p is not None and self.tabs.currentWidget() is p), None)
         if panel is not None:
             self.right_stack.setCurrentWidget(panel.workspace)
@@ -539,6 +571,26 @@ class MainWindow(QtWidgets.QMainWindow):
         # right-hand workspace instead of leaving the unrelated burst plots above.
         self.electrical_plots.setVisible(self.bottom_tabs.currentWidget() is not self.tau_results)
 
+    def acquisition_settings(self, name):
+        return acquisition_timing.snapshot(self.settings, name)
+
+    def _acquisition_form(self, layout, name, *, park=True, changed=None):
+        controls=AcquisitionTimingPanel(self,name,park=park,changed=changed)
+        self.acquisition_controls[name]=controls
+        if layout is not None:layout.addWidget(controls)
+        return controls
+
+    def _acquisition_tab(self, tab):
+        if self.driver.id != 'TestBoard_7953':return tab
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(tab)
+        wrapper = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(wrapper);layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
+        return wrapper
+
     def _build_auto_tab(self) -> QtWidgets.QWidget:
         driver = self.driver
         tab = QtWidgets.QWidget()
@@ -562,6 +614,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.auto_per_address.toggled.connect(self.on_per_address_toggled)
         form.addRow(self.auto_per_address)
         layout.addWidget(box)
+        if driver.id=='TestBoard_7953':self._acquisition_form(layout,'capacitance_auto')
         buttons = QtWidgets.QHBoxLayout()
         self.run_auto_button = QtWidgets.QPushButton("Run automatic")
         self.run_auto_button.clicked.connect(self.run_auto)
@@ -597,7 +650,7 @@ class MainWindow(QtWidgets.QMainWindow):
             button.clicked.connect(slot)
             grid.addWidget(button, index // 2, index % 2)
         layout.addWidget(exports)
-        return tab
+        return self._acquisition_tab(tab)
 
     def _build_manual_tab(self) -> QtWidgets.QWidget:
         driver = self.driver
@@ -659,6 +712,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.measure_selected_button = QtWidgets.QPushButton("Measure selected")
         self.measure_selected_button.clicked.connect(self.measure_selected)
         layout.addWidget(self.measure_selected_button)
+        if driver.id=='TestBoard_7953':self._acquisition_form(layout,'capacitance_manual')
         self.vinf_button = QtWidgets.QPushButton("Measure Vinf of selected (separate mode)")
         self.vinf_button.setToolTip(
             "Vinf mode: per channel, a Vmid-between-samples burst (calculated Vinf), a long burst "
@@ -676,7 +730,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addStretch(1)
-        return tab
+        return self._acquisition_tab(tab)
 
     def _labelled_groups(self):
         """Groups whose grid rows carry a label (the ADC124's mux rows)."""
@@ -687,10 +741,13 @@ class MainWindow(QtWidgets.QMainWindow):
         driver = self.driver
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
+        if driver.id == "TestBoard_7953":
+            layout.addWidget(self.connected_arrays.box(editable=True))
         form = QtWidgets.QFormLayout()
         min_hz, max_hz, _ = driver.spi_range
         self._field_names: List[str] = []
         for name in driver.settings_fields:
+            if driver.id=='TestBoard_7953' and name in acquisition_timing.DEFAULTS:continue
             spec = FIELD_SPECS[name]
             if spec.kind == "fit":
                 widget = QtWidgets.QComboBox()
@@ -1029,7 +1086,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m = int(self.manual_bursts.value())
         self.vinf_shown.clear()
         self.refresh_vinf_view()
-        return self.start_job(lambda s: s.run_vinf(channels, m))
+        return self.start_job(lambda s: s.run_vinf(channels, m), acquisition='capacitance_manual')
 
     def export_vinf_csv(self) -> None:
         readings = [self.vinf_shown[c] for c in sorted(self.vinf_shown)]
@@ -1038,7 +1095,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         path = self._ask_save("Export Vinf CSV", "captest_vinf.csv", "CSV (*.csv)")
         if path:
-            runner.write_vinf_csv(readings, self.driver, path)
+            runner.write_vinf_csv(readings, self.driver, path, array_labels=self.settings.array_labels)
 
     def _build_results_page(self) -> QtWidgets.QWidget:
         """Toolbar (fit model, re-analyse) above the results table."""
@@ -1119,6 +1176,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bias_table.setItem(row, 0, item)
             self.bias_table.setItem(row, 1, QtWidgets.QTableWidgetItem("%g" % s.r_bias(*channel)))
 
+        for controls in getattr(self,'acquisition_controls',{}).values():controls.apply_settings(s)
+        if self.scope_panel is not None:self.scope_panel.apply_settings(s)
+        if self.v2_panel is not None and hasattr(self.v2_panel,'apply_settings'):self.v2_panel.apply_settings(s)
+
     def collect_settings(self) -> Settings:
         s = self.settings
         for name in self._field_names:
@@ -1153,6 +1214,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.collect_settings().save(path)
 
     def load_settings(self) -> None:
+        if self.connected_arrays.is_busy():
+            self.append_log("Finish the capture or fit before loading settings.")
+            return
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load settings", "", "JSON (*.json)")
         if not path:
             return
@@ -1161,7 +1225,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if not self.select_board(loaded.board_id, ask=True):
                 self.append_log("Settings file is for %s, not for %s." % (loaded.board_id, self.driver.id))
                 return
+        if self.driver.id == "TestBoard_7953":
+            self.connected_arrays.apply(loaded.array_labels)
         self.apply_settings(loaded)
+        self.connected_arrays.refresh()
 
     def on_per_address_toggled(self, checked: bool) -> None:
         self.settings.per_address = bool(checked)
@@ -1260,6 +1327,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.connect_device()
 
     def connect_device(self) -> None:
+        self.connected_arrays.confirmed = False
         self.collect_settings()
         try:
             if self.sim_check.isChecked():
@@ -1284,6 +1352,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                                  simulated=self.sim_device is not None,
                                                  driver=self.driver)
         self.identify()
+        if self.driver.id == "TestBoard_7953":
+            self.connected_arrays.confirm()
 
     def identify(self) -> None:
         if self.session is None:
@@ -1329,6 +1399,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return bool(fw is not None and fw.kind == "captest" and fw.board_id in ("", self.driver.id))
 
     def disconnect_device(self) -> None:
+        if self.force_display is not None:self.force_display.drift_fits.clear()
         if self.force_display is not None and not self.force_display.stop_capture():
             self.append_log("Wait for Force Display to finish saving before disconnecting.")
             return
@@ -1343,6 +1414,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.session = None
         self.sim_device = None
         self.firmware = None
+        self.connected_arrays.confirmed = False
         self.firmware_label.setText("not connected")
         self.set_connected(False)
 
@@ -1351,6 +1423,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_connected(self, connected: bool) -> None:
         captest = connected and self.firmware_is_ready()
+        if self.driver.id == "TestBoard_7953" and not self.connected_arrays.confirmed:
+            captest = False
         busy = self.worker is not None and self.worker.isRunning()
         force_busy = self.is_force_busy()
         script_busy = self.script_worker is not None and self.script_worker.isRunning()
@@ -1365,6 +1439,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vinf_button.setEnabled(captest and not busy and not force_busy and self.driver.supports_vinf)
         self.stop_button.setEnabled(busy)
         self.tau_results.refresh(captest and not busy and not force_busy and not script_busy)
+        for controls in getattr(self,'acquisition_controls',{}).values():
+            controls.setEnabled(not busy and not force_busy and not script_busy)
         has_results = self.session is not None and bool(self.session.results)
         self.fit_combo.setEnabled(not busy)
         self.reanalyze_button.setEnabled(has_results and not busy)
@@ -1382,7 +1458,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.force_display.refresh_state()
         if self.scope_panel is not None:
             self.scope_panel.refresh_state()
+        if self.v2_panel is not None:
+            self.v2_panel.refresh_state()
         self.update_reason(connected, captest, busy, script_busy)
+        self.connected_arrays.refresh()
 
     def update_reason(self, connected: bool, captest: bool, busy: bool, script_busy: bool) -> None:
         """Say in words why the measure buttons are (not) usable."""
@@ -1406,7 +1485,9 @@ class MainWindow(QtWidgets.QMainWindow):
             style = warn
         elif not captest:
             detail = fw.detail if fw else ""
-            text = ("No answer from the capacitance-test firmware (%s). Check the port, "
+            text = ("Confirm Connected arrays in Settings before starting measurements."
+                    if self.driver.id == "TestBoard_7953" and not self.connected_arrays.confirmed else
+                    "No answer from the capacitance-test firmware (%s). Check the port, "
                     "disconnect and connect again, or press 'Flash test firmware'." % (detail or "no reply"))
             style = warn
         elif busy:
@@ -1414,7 +1495,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.force_display is not None and self.force_display.is_busy():
             text, style = "Force Display is recording or saving. Use Stop in the Force Display tab.", ok
         else:
-            text, style = "Ready: use 'Run automatic' (Automatic tab) or 'Measure selected' (Manual tab).", ok
+            text, style = "Ready: use Run automatic (%s tab) or Measure selected (%s tab)." % (self.tabs.tabText(0),self.tabs.tabText(1)), ok
         self.reason_label.setText(text)
         self.reason_label.setStyleSheet(style)
         for button in (self.run_auto_button, self.measure_selected_button, self.discharge_button,
@@ -1422,7 +1503,9 @@ class MainWindow(QtWidgets.QMainWindow):
             button.setToolTip("" if button.isEnabled() else text)
 
     # -------------------------------------------------------------------- jobs
-    def start_job(self, job: Callable) -> bool:
+    def start_job(self, job: Callable, *, acquisition=None) -> bool:
+        if not self.connected_arrays.ready():
+            return False
         if self.session is None or (self.worker is not None and self.worker.isRunning()):
             return False
         if self.is_force_busy():
@@ -1432,14 +1515,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.append_log("The capacitance-test firmware of %s is not running." % self.driver.id)
             return False
         self.collect_settings()
-        self.session.settings = self.settings
+        context=acquisition or ('capacitance_auto' if self.tabs.currentIndex()==0 else 'capacitance_manual')
+        self.session.settings = self.acquisition_settings(context)
+        if context in acquisition_timing.CAPACITANCE:
+            self._capacitance_settings = copy.deepcopy(self.session.settings)
         self._electrical_raw_before = len(self.session.raw)
         self._electrical_results_before = dict(self.session.results)
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setValue(0)
         self.warnings.clear()
         self.warning_label.setText("")
-        worker = Worker(self.session, job, self)
+        driver = self.driver
+        def configured_job(session):
+            if context in (*acquisition_timing.CAPACITANCE, 'offstate_auto', 'offstate_manual'):
+                if driver.setup_device(session.client, session.settings) is False:
+                    raise RuntimeError('Board rejected the acquisition tab SPI clock')
+            return job(session)
+        worker = Worker(self.session, configured_job, self)
         worker.log.connect(self.append_log)
         worker.warning.connect(self.on_warning)
         worker.progress.connect(self.on_progress)
@@ -1454,6 +1546,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def run_auto(self) -> bool:
         groups = [a for a, c in self.auto_adc_checks.items() if c.isChecked()]
+        if self.driver.id == "TestBoard_7953":
+            from .array_labels import connector_for_adc
+            groups = [a for a in groups if self.settings.array_labels[str(connector_for_adc(a))] is not None]
         if not groups:
             self.append_log("Select at least one %s." % self.driver.descriptor["channels"]["group_noun"])
             return False
@@ -1462,22 +1557,26 @@ class MainWindow(QtWidgets.QMainWindow):
             self.s_bursts.setValue(self.settings.bursts)
         per_address = self.auto_per_address.isChecked()
         self.settings.per_address = per_address
-        return self.start_job(lambda s: s.run_auto(groups, self.auto_bursts.value(), per_address))
+        return self.start_job(lambda s: s.run_auto(groups, self.auto_bursts.value(), per_address), acquisition='capacitance_auto')
 
     def selected_channels(self) -> List[Channel]:
         return [c for c, b in self.channel_boxes.items() if b.isChecked()]
 
     def measure_selected(self) -> bool:
         channels = self.selected_channels()
+        if not self.connected_arrays.ready(channels):
+            return False
         if not channels:
             self.append_log("No channel selected.")
             return False
         m = int(self.manual_bursts.value())
-        return self.start_job(lambda s: s.run_manual(channels, m))
+        return self.start_job(lambda s: s.run_manual(channels, m), acquisition='capacitance_manual')
 
     def measure_one(self, channel: Channel) -> bool:
+        if not self.connected_arrays.ready([channel]):
+            return False
         m = int(self.manual_bursts.value())
-        return self.start_job(lambda s: s.run_manual([channel], m, False))
+        return self.start_job(lambda s: s.run_manual([channel], m, False), acquisition='capacitance_manual')
 
     def remeasure_failed(self) -> bool:
         return self.start_job(lambda s: s.remeasure_failed())
@@ -1502,6 +1601,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_job_finished(self, value, error: str) -> None:
         from .offstate_run import BatchResult
         scope_job = self.scope_panel is not None and self.scope_panel.owns_job()
+        v2_job = self.v2_panel is not None and self.v2_panel.owns_job()
         if self.force_panel is not None and self.session is not None:
             # Only new acquisitions count: a VMID read, a repaint or offline
             # reanalysis must not supersede an explicitly loaded force file.
@@ -1536,6 +1636,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_label.setText(completion_message or ("idle" if not error else "error"))
         if scope_job:
             self.scope_panel.job_finished(value, error)
+        if v2_job:
+            self.v2_panel.job_finished(value, error)
         self.set_connected(self.session is not None)
         self.update_channel_status()
 
@@ -1876,11 +1978,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return path or None
 
     def export_csv(self) -> None:
+        if self.firmware_is_ready() and not self.connected_arrays.ready():
+            return
         path = self._ask_save("Export CSV", "captest_results.csv", "CSV (*.csv)")
         if path and self.session:
             self.session.save_csv(path)
 
     def export_json(self) -> None:
+        if self.firmware_is_ready() and not self.connected_arrays.ready():
+            return
         path = self._ask_save("Export JSON", "captest_results.json", "JSON (*.json)")
         if path and self.session:
             self.session.save_results(path)
@@ -1894,13 +2000,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.force_panel.add_results_to_file()
 
     def save_raw(self) -> None:
+        if self.firmware_is_ready() and not self.connected_arrays.ready():
+            return
         path = self._ask_save("Save raw bursts", "captest_raw.json", "JSON (*.json)")
         if path and self.session:
             self.session.save_raw(path)
 
     def load_raw(self) -> None:
         start = str(settings_module.results_dir(self.driver.id))
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load raw bursts", start, "JSON (*.json)")
+        path, _ = open_result_file(self, "Load raw bursts", start, "JSON (*.json)")
         if path:
             self.load_raw_file(path)
 

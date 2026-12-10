@@ -15,7 +15,7 @@ from captest.sim import SimConfig, SimLink, SimulatedDevice
 G = fm.STANDARD_GRAVITY
 GID = "A1_PZT1"                       # ADC2 inputs 0-4
 D33_TRUE = 60e-12
-T_PLACE, T_CLEAR, HOLD = 3.0, 3.7, 10.0
+T_PLACE, T_CLEAR, HOLD = 33.0, 33.7, 10.0
 T_REMOVE = T_CLEAR + HOLD + 0.4
 T_REMOVE_CLEAR = T_REMOVE + 0.7
 
@@ -27,7 +27,7 @@ def gm():
 
 def make_rig(gm, noise=0.3, tmp_path=None, measure=True, **sim):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     sim.setdefault("firmware_version", "1.4.0")
     device = SimulatedDevice(SimConfig(leak_tau_s=1e6, noise_lsb=noise,
                                        **sim), clock=clock, r_bias_table=settings.bias)
@@ -155,7 +155,7 @@ def test_full_guided_trial_gives_events_and_files(gm, tmp_path):
     again = fc.Capture.load(tmp_path / trial.companion, trial.companion_sha256)
     assert again.routes() == list(ctl.group.refs)
     json.dumps(trial.to_json(), allow_nan=False)
-    assert trial.marks.baseline[0] == pytest.approx(fs.BASELINE_SKIP_S)
+    assert trial.marks.baseline[0] == pytest.approx(ctl.startup.record["t0"]+fs.BASELINE_SKIP_S)
 
 
 def test_guided_flow_uses_filtered_telemetry_with_full_scan_and_saved_replay(gm, tmp_path):
@@ -166,11 +166,11 @@ def test_guided_flow_uses_filtered_telemetry_with_full_scan_and_saved_replay(gm,
     trial = ctl.trials[-1]
     assert trial.accepted, trial.reasons
     assert len(ctl.scan.routes) == 50 and len(ctl.last_result.config.routes) == 50
-    assert ctl.last_result.config.wire_routes == tuple(ctl.group.refs)
-    assert len(ctl.last_result.vd_by_adc) == 1  # only the package ADC is transmitted
+    assert ctl.last_result.config.wire_routes == tuple(ctl.group.refs)+(ctl.scan.routes[-1],)
+    assert len(ctl.last_result.vd_by_adc) == 2  # only the package ADC is transmitted
     assert ctl.scan.signature() == ctl.last_result.config.signature()
     body, result, replayed, _ = replay_trial(trial.sidecar)
-    assert len(body["stream_config"]["record_routes"]) == 5
+    assert len(body["stream_config"]["record_routes"]) == 6
     assert replayed.accepted and replayed.events[0].delta_q == pytest.approx(trial.events[0].delta_q)
     assert result.config.record_routes == ctl.last_result.config.record_routes
 
@@ -210,7 +210,7 @@ def test_live_view_is_available_while_capturing_and_does_not_change_the_capture(
     ctl.start_trial()
     advance_to(ctl, 1.0)
     view = ctl.live_view()
-    assert view is not None and view.phase == fc.BASELINE and len(view.t) > 100
+    assert view is not None and view.phase == "unloaded_drift" and len(view.t) > 100
     assert set(view.residuals) == set(ctl.group.refs) and not view.problems
     assert all(not h["clipped"] for h in view.headroom.values())
     n_before = ctl.session.assembler.sweeps
@@ -280,7 +280,7 @@ def test_hardware_unloaded_capture_at_100us_uses_filtered_packets_and_publishes_
             ctl.cancel_trial()
     result = ctl.last_unloaded_result
     assert result.valid, result.reasons()
-    assert result.sweeps == client.count and len(result.config.wire_routes) == 5
+    assert result.sweeps == client.count and len(result.config.wire_routes) == 6
     assert result.config.lag_us == 100
     assert client.producer_error is None and not client.readers
     assert ctl.last_unloaded["status"] == "qualified", ctl.last_unloaded
@@ -300,8 +300,8 @@ def test_capture_problem_rejects_the_trial_and_allows_retry(gm, tmp_path):
         phase = ctl.tick()
         if ctl.session is None:
             break
-    trial = ctl.trials[-1]
-    assert not trial.accepted and any("GAP" in r for r in trial.reasons)
+    assert not ctl.trials[-1].accepted and ctl.last_unloaded["status"]=="rejected"
+    assert any("GAP" in r for r in ctl.last_unloaded["reasons"])
     assert ctl.wizard.steps[0].status == fc.FAILED_STEP
     assert not rig[1].scan.streaming and rig[1].parked
     rig[1].scan.faults.drop_chunk_seq = None
@@ -362,12 +362,12 @@ def test_two_masses_two_repeats_fit_validate_and_save(gm, tmp_path):
     assert len(rec["trials"]) == 4
     assert fc.compatibility(rec, board_instance="b1", layout_hash=gm.layout_hash,
                             capture_signature=ctl.signature(),
-                            manifest_sha256=ctl.forces.electrical_hash()) == []
+                            manifest_sha256=ctl.forces.electrical_hash(GID)) == []
     # embedding the fitted sensitivity in the bundle keeps the record's link valid
     ctl.forces.set_d33_eff(GID, fit.d33_eff, {"record": path.name})
     assert fc.compatibility(rec, board_instance="b1", layout_hash=gm.layout_hash,
                             capture_signature=ctl.signature(),
-                            manifest_sha256=ctl.forces.electrical_hash()) == []
+                            manifest_sha256=ctl.forces.electrical_hash(GID)) == []
     # saving again produces a new revision of the same record, nothing else
     ctl.save(store)
     assert store.load(ctl.key)["revision"] == 2 and len(store.list()) == 1

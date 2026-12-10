@@ -14,7 +14,7 @@ from captest.sim import SimConfig, SimLink, SimulatedDevice
 
 def make_session(version="1.3.0", **config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version=version, **config), clock=clock,
                              r_bias_table=settings.bias)
     session = runner.MeasurementSession(CapTestClient(SimLink(device)), settings, clock, simulated=True)
@@ -23,12 +23,13 @@ def make_session(version="1.3.0", **config):
 
 def test_default_method_is_vmid_between_samples_with_one_vmid_frame():
     settings = Settings.for_board("TestBoard_7953")
+    settings.array_labels = {"1": "TEST-1", "2": "TEST-2"}
     assert settings.method == "alternate" and settings.vmid_frames == 1 and settings.gap_long_ns == 0
     assert Settings.from_dict({"gap_ns": 200}).method == "alternate"     # files saved before the setting
 
 
 def test_automatic_long_gap_follows_the_guessed_tau():
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     assert settings.long_gap_ns(4, 0) == 7500           # 249 kOhm x 100 pF x 0.3
     assert settings.long_gap_ns(1, 0) == 30000          # 1 MOhm
     settings.c_guess_pf = 1000.0
@@ -64,7 +65,7 @@ def test_pattern_is_read_from_the_tags_and_reanalysis_follows_the_packet(tmp_pat
     assert burst.flags & protocol.FLAG_ALTERNATE and protocol.alternate_pattern(burst) == (1, 2)
     before = session.results[(2, 0)].aggregate.mean["c_total"]
     session.save_raw(tmp_path / "raw.json")
-    other = Settings(method="burst")                     # the setting does not change saved data
+    other = Settings(method="burst", array_labels={"1": "TEST-1", "2": "TEST-2"})                     # the setting does not change saved data
     again = runner.reanalyze(tmp_path / "raw.json", other)
     assert again[0].fit_used == capfit.FIT_ALT
     assert again[0].aggregate.mean["c_total"] == pytest.approx(before)
@@ -126,13 +127,11 @@ RAW_ALTERNATE = Path(__file__).resolve().parents[1] / "Results" / "TestBoard_795
 
 
 @pytest.mark.skipif(not RAW_ALTERNATE.exists(), reason="recorded board data not available")
-def test_vinf_on_a_recorded_burst_follows_the_fitted_model():
-    results = {r.ref: r for r in runner.reanalyze(RAW_ALTERNATE)}
-    m = results[(2, 5)].measurements[0]
-    # Iterating the burst's own fitted model gives about 1.2421 V after a short and 1.2436 V
-    # after a long cycle; the constant-short-cycle formula gave 1.2320 V.
-    assert m.vinf == pytest.approx(1.2421, abs=0.001)
-    assert m.connect_info["vinf_long_v"] == pytest.approx(1.2436, abs=0.001)
+def test_old_recorded_alternation_is_obsolete():
+    before = RAW_ALTERNATE.read_bytes()
+    with pytest.raises(ValueError, match="Obsolete"):
+        runner.reanalyze(RAW_ALTERNATE)
+    assert RAW_ALTERNATE.read_bytes() == before
 
 
 def shifted_packet(raw, offset_v, every=1, first=0):

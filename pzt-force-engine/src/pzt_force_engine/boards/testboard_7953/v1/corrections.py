@@ -1,7 +1,12 @@
 """Frozen correction decoding and signed charge conversion."""
 
 
+from ..identity import reject_obsolete_tree
+
+
 def bias_values(record):
+    if record:
+        reject_obsolete_tree(record)
     if record and record.get("correction_kind") == "charge_rate":
         return {tuple(map(int, key.split(":"))): 0.0 for key in record["routes"]}
     return (
@@ -15,6 +20,8 @@ def bias_values(record):
 
 
 def drift_values(record):
+    if record:
+        reject_obsolete_tree(record)
     return (
         {
             tuple(map(int, key.split(":"))): row["q_rate_c_per_s"]

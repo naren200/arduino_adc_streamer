@@ -444,6 +444,10 @@ Sum increments directly: **no additional multiplication by sample time**.
 Timing already affects the circuit prediction/gain. No event-driven resets,
 release-tail suppression, adaptive force zeroing, raw-voltage deadband or
 stuck-force decay may alter calibration data. Display smoothing is separate.
+*(Superseded in part, 2026-12-03: an explicit, user-set noise gate (0–5 LSB, default 0 in
+Force Calibration), recorded in every trial and drift snapshot, may gate calibration data.
+See [plan-captest-v2-force-display.md](plan-captest-v2-force-display.md), sections 6 and 6.5.
+The other prohibitions in this sentence stay in force. Initial testing runs with the gate off.)*
 Keep raw and corrected residuals and record any explicit bias correction.
 
 **Bias sensitivity and drift budget.** Any constant bias in `e` becomes a linear
@@ -1244,6 +1248,68 @@ replay, portable export, fault-prefix preservation, device ownership and all six
 plots. Hardware acceptance: select a measured/calibrated package, record press/release
 with and without qualified drift, Stop/Save/Open and compare all channel contributions
 and their sum against the frozen recording. Hardware acceptance remains pending.
+
+**Method selection, combined start-up, noise gate and array labels (proposed 3 December 2026, last revised 4 December 2026 after a second review):**
+the follow-on plan [V2 force, shared Force Calibration and Force Display method selection](plan-captest-v2-force-display.md)
+makes Force Calibration and Force Display common to V1 and V2, with these changes:
+
+- **Method selector.** Both tabs get a **Calculation method** selector and the control
+  order method, then source, then Array, then PZT package. Only packages that passed the
+  fit can be selected.
+- **Charge backend.** It covers residuals, the per-visit charge factor, retained fraction,
+  bias, noise, headroom, leakage and start-up. Trial analysis, the polarity check and
+  drift therefore work for V2, where the residual-to-charge factor varies per visit. Every
+  noise member returns a standard deviation in coulombs. V1 moves onto the backend first,
+  with bit-identical numbers.
+- **Per-method gain.** d33_eff is fitted with the same procedure for both methods and
+  stored per method. Positive limits use `abs(d33_eff)`.
+- **One start-up and drift procedure.** The adaptive unloaded-drift workflow of this plan
+  (`_check_linear_pretest` with `analyse_linear`: 10 s settle, 30 s minimum, a check every
+  second, 120 s timeout) becomes the start-up of the unloaded step and the trial
+  pretests, for V1 and V2. It settles, measures the per-route
+  baseline (V2 `V_inf`, a clipped mean), fits the drift, verifies the frozen correction
+  on a later interval, then freezes both and sets a common `t0`. Qualification is
+  statistical, per check: change-detection tests per route (99 %) and on the summed,
+  already signed package stream (95 %), a resolution requirement, and the precision of
+  the frozen correction. A pass means no significant drift change was detected; the
+  demonstrated bound is recorded separately. The 0.02 N budget limits the drift
+  correction's error, not the total force at rest. The fit window grows up to 80 s
+  when precision is not reached. The
+  separate slope-based start-up test is withdrawn.
+- **Force Display start (user decision, 4 December 2026).** Force Display does not run
+  that procedure. Start settles for 3 s, takes the baselines from the last 2 s and shows
+  force. A **Fit drift** button with a user-set duration (10–600 s, default 30 s) fits
+  the drift beforehand and reports its uncertainty without blocking. A **Drift
+  correction** check box shows the force with or without that fit; in V2 the fit is
+  rebased to each Start's baseline.
+- **Drift per capture.** Each capture fits and verifies its own correction against its own
+  frozen baseline. Force Display no longer reuses the calibration's unloaded snapshot,
+  which is a deliberate V1 change; its drift comes only from a **Fit drift** run in the
+  same session. V1 calibration trials keep their existing
+  frozen-correction verification. V2 trials fit their own, because `V_inf` is re-measured
+  per capture.
+- **Noise gate.** It is user-set from 0 to 5 LSB, and both tabs default to 0 (off) for
+  initial testing. A step whose two samples both lie within the threshold of the frozen
+  baseline adds zero force; the integrator keeps running. This both-samples form replaced
+  a form that tested only the earlier sample, which broke noise cancellation at rest. The
+  threshold is also shown as an **Equivalent 1-channel loading rate**: it assumes one
+  channel carries the package's whole response, so it is not the package minimum.
+- **Drift fit under the gate.** At threshold 0, the existing `analyse_linear` path is used
+  unchanged. Above 0, drift is fitted through the deployed operation
+  `sum(gate*(dQ_raw - rate*Delta_t))`, with exposure, block-count and rank checks. Too
+  little evidence turns the correction off rather than qualifying an arbitrary rate.
+- **Recordings.** Recording format 2 adds the start record (including `t0` and each
+  route's seed sample), any attached drift fit with its correction kept separately, the gate and the array labels, for V1 and V2.
+- **Array labels.** Every fit, calibration and force file records the printed label of
+  the array on each of the two flex connectors. Results are kept in branches per
+  (connector, label). Changing a label keeps the other branch, and returning the array
+  recovers it; moving it to the other connector needs a new fit and calibration.
+- **No backward compatibility.** The formats are bumped and enumerated with their
+  readers and writers in the follow-on plan, section 8.5. Formats shared with
+  TestBoard_ADC124 change only for TestBoard_7953. Earlier files are kept on disk,
+  shown as obsolete and refused, and the measurements are repeated.
+- **Tab titles on TestBoard_7953 (approved):** **V1 Fit - Auto** (Automatic),
+  **V1 Fit - Manual** (Manual) and **V2 Fit** (v2_test).
 
 ### 6.8 Fresh electrical source selection and timestamps (12 November 2026)
 

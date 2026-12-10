@@ -575,18 +575,25 @@ def analyze_alternate(burst: protocol.BurstData, r_bias: float,
     volts = code_to_volts(words & 0x0FFF, settings.vref)
     t_all = protocol.timestamps_to_seconds(burst.timestamps, burst.cpu_hz, origin_index=1)
 
-    # Cycle j: commands j*L .. j*L+S-1 select the sensor; the mux connects it in frame
-    # j*L+1 and releases it in frame j*L+S+1, whose CS fall samples U_j just before.
+    # Cycle j: commands j*L .. j*L+S-1 select the sensor; the mux connects it delta after the
+    # CS fall of frame j*L+1 (2nd falling SCLK edge) and releases it at the CS fall of frame
+    # j*L+S+1, which samples U_j. The MUX also opens for delta at every CS fall in between,
+    # but R_bias keeps charging the drain, which shares with the sensor again at reclose:
+    # to first order (delta << R_bias*C_d) the same charge as staying connected, so only the
+    # opening before the connection is subtracted (the convention of continuous capture).
     cycles = n // length
     starts = np.arange(cycles) * length
     last = starts + sensor_run - 1
     u = volts[last]
     t_u = t_all[last + protocol.LEAD_FRAMES]
-    connected = t_all[starts + sensor_run + 1] - t_all[starts + 1]
+    fcd_ns = (settings.first_clock_delay_ns if settings.first_clock_delay_ns is not None
+              else burst.first_clock_delay_ns)
+    delta = protocol.mux_select_delay_s(fcd_ns, burst.spi_clock_hz)
+    connected = t_all[starts + sensor_run + 1] - t_all[starts + 1] - delta
     # Disconnected time before cycle j: its connection minus the previous cycle's release.
     toff = np.full(cycles, np.nan)
     if cycles > 1:
-        toff[1:] = t_all[starts[1:] + 1] - t_all[starts[:-1] + sensor_run + 1]
+        toff[1:] = t_all[starts[1:] + 1] + delta - t_all[starts[:-1] + sensor_run + 1]
     valid = tags[last] == burst.channel
     m.t, m.v = t_u[valid], u[valid]
     # The model starts every cycle from V_D, so the reading that closes a cycle (its last Vmid

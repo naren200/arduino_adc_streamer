@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 from .forward import RouteModel, LeakageModel, NO_LEAKAGE, ModelError
+from ..identity import check_format, labels, check_entry
 
 
 @dataclass(frozen=True)
@@ -85,11 +86,13 @@ def parse_sensor_params(record, *, source_path=None):
 def _parse_sensor_params(record, *, source_path=None):
     # Round-trip makes an owned snapshot; callers cannot mutate accepted calibration.
     data = json.loads(json.dumps(record, allow_nan=False))
+    check_format(data, "captest-sensor-params-2", source_path or "SensorParams", error=ModelError)
+    array_labels = labels(data.get("array_labels"))
     if type(data.get("schema_version")) is not int:
         raise ModelError("SensorParams schema_version must be an integer")
-    if data.get("format") != "captest-sensor-params-1" or data.get(
+    if data.get("format") != "captest-sensor-params-2" or data.get(
         "schema_version"
-    ) not in (1, 2, 3):
+    ) != 3:
         raise ModelError("unsupported compact SensorParams format/schema")
     schema = data["schema_version"]
     if data.get("board_backend_version", "v1") != "v1":
@@ -110,6 +113,7 @@ def _parse_sensor_params(record, *, source_path=None):
     packages, seen = [], set()
     for gid, group in data.get("groups", {}).items():
         array = group.get("array")
+        check_entry(group, array_labels, array)
         if (
             type(array) is not int
             or array not in (1, 2)
@@ -118,6 +122,7 @@ def _parse_sensor_params(record, *, source_path=None):
             raise ModelError(f"mismatched package identity: {gid}")
         routes, positions, reasons = [], set(), []
         for channel in group["channels"]:
+            check_entry(channel, array_labels, array)
             p, adc, inp = channel["position"], channel["adc"], channel["input"]
             identity = (array, adc, inp)
             if p not in ("C", "L", "R", "T", "B") or p in positions or identity in seen:

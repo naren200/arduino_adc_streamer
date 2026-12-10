@@ -47,6 +47,7 @@ class ScanSimulator:
         self.faults = ScanFaults()
         self.force: Callable[[float], float] = lambda t: 0.0
         self.weights: Dict[Tuple[int, int], float] = {}
+        self.force_method = "V1"
         self.d33_true = 20e-12
         self.reset()
 
@@ -195,6 +196,9 @@ class ScanSimulator:
         v_d = dev._v_d()
         self.v_s = np.array([dev.config.v_s_overrides.get(k, v_d) for k in keys])
         self.t_last = np.zeros(len(routes))
+        if self.force_method=='V2':
+            self.v2_force_previous=np.full(len(routes),float(self.force(0.)))
+            self.v2_w=np.array([self.weights.get(r,0.) if self.weights else 1./len(routes) for r in routes])
         self.first_sweep = True
         # frame slot of each route inside its ADC block (frames 2r+1 connect, 2r+2 release)
         slot = np.zeros(len(routes), dtype=np.int64)
@@ -236,19 +240,32 @@ class ScanSimulator:
         if self.first_sweep:
             self.t_last = conn.copy()
             self.first_sweep = False
-        off = np.maximum(conn - self.t_last, 0.0)
-        if cfg.leak_tau_s < 1e5:
-            keep = np.exp(-off / cfg.leak_tau_s)
-            v_s = self.v_s * keep + v_d * (1.0 - keep)
+        # The MUX closes on the sensor at the 2nd falling SCLK edge of the frame after its command
+        # and opens again at the sampling CS fall (mux_opens_at_cs; False: connected from the CS fall).
+        if self.force_method=='V2':
+            from .sim_force_v2 import step
+            u,switch=step(self,conn,rel)
+            conn=conn+switch
         else:
-            v_s = self.v_s.copy()
-        v_s = v_s + self.d33_true * self.w * d_force / self.c_s
-        c_tot = self.c_s + self.c_d
-        v0 = (self.c_d * v_d + self.c_s * v_s) / c_tot
-        tc = rel - conn
-        u = cfg.vmid - (cfg.vmid - v0) * np.exp(-tc / self.tau)
+            switch = (cfg.true_first_clock_delay_ns * 1e-9 + 1.5 * clock_t) if cfg.mux_opens_at_cs else 0.0
+            conn = conn + switch
+            off = np.maximum(conn - self.t_last, 0.0)
+            if cfg.leak_tau_s < 1e5:
+                keep = np.exp(-off / cfg.leak_tau_s)
+                v_s = self.v_s * keep + v_d * (1.0 - keep)
+            else:
+                v_s = self.v_s.copy()
+            v_s = v_s + self.d33_true * self.w * d_force / self.c_s
+            c_tot = self.c_s + self.c_d
+            v0 = (self.c_d * v_d + self.c_s * v_s) / c_tot
+            tc = rel - conn
+            u = cfg.vmid - (cfg.vmid - v0) * np.exp(-tc / self.tau)
         self.v_s, self.t_last = u, rel.copy()
-        codes_s = dev._adc_noise_code(u)
+        measured_u=u
+        if cfg.display_slow_settling_lsb:
+            if cfg.display_slow_tau_s<=0:raise ValueError('Slow settling time constant must be positive')
+            measured_u=u+cfg.display_slow_settling_lsb*cfg.vref/4096*np.exp(-rel/cfg.display_slow_tau_s)
+        codes_s = dev._adc_noise_code(measured_u)
         codes_v = dev._adc_noise_code(np.full(n, v_d))
         sensor = ((self.channels << 12) | codes_s).astype(np.uint16)
         vmid = ((15 << 12) | codes_v).astype(np.uint16)
@@ -260,7 +277,7 @@ class ScanSimulator:
             vmid[0] = (15 << 12) | min(4095, (int(vmid[0]) & 0x0FFF) + int(0.04 / cfg.vref * 4096))
         if f.clip_route in routes and float(rel.mean()) >= f.clip_from_s:
             sensor[routes.index(f.clip_route)] = (f.clip_route[1] << 12) | 4095
-        cycles = np.rint(np.stack([conn, rel], axis=-1) * cfg.cpu_hz).astype(np.int64) + self.cycles0
+        cycles = np.rint(np.stack([conn - switch, rel], axis=-1) * cfg.cpu_hz).astype(np.int64) + self.cycles0
         ts = (cycles & 0xFFFFFFFF).astype(np.uint32)
         self.t_dev = sweep_end
         return ts[:, 0], ts[:, 1], sensor, vmid

@@ -177,13 +177,14 @@ def test_all_fifty_channels_continue_after_rejected_fits_and_export_one_comparis
             fit=off.OffStateFit(off.QUAL_REJECTED, "diagnostic run", comparison=copy.deepcopy(comparison)),
             acquisition_status=off.ACQ_ACQUIRED)
     monkeypatch.setattr(run, "characterize", acquire)
-    session = SimpleNamespace(client=SimpleNamespace(status=lambda: SimpleNamespace(version="1.6.0")),
+    from captest.settings import Settings
+    session = SimpleNamespace(settings=Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}), client=SimpleNamespace(status=lambda: SimpleNamespace(version="1.6.0")),
         driver=SimpleNamespace(display=lambda ref: "%d:%d" % ref, single=lambda ref: ref),
         should_stop=lambda: False, _mark_connected=lambda ref: None, park=lambda: None,
         on_log=lambda text: None, on_warning=lambda text: None, on_progress=lambda p: None,
         off_state_records={}, off_state_evidence={})
     result = run.run_channels(session, refs, {ref: MODEL for ref in refs},
-                               run.OffStateSettings.from_settings(Settings()), tmp_path, group_map)
+                               run.OffStateSettings.from_settings(Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})), tmp_path, group_map)
     assert len(calls) == len(result.records) == 50 and result.state == "completed"
     assert all(record.model() is None for record in result.records.values())
     with open(result.comparison_file, encoding="utf-8-sig", newline="") as handle:

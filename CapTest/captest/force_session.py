@@ -9,6 +9,10 @@ GUI never moves a window. Capturing never depends on plotting: ``tick`` only rea
 
 from __future__ import annotations
 
+from . import array_labels as arrays
+from .force_method import V1Backend, V2Backend
+from .force_startup import StartupSettings
+
 import functools
 import copy
 import math
@@ -35,7 +39,7 @@ BASELINE_SKIP_S = 0.3          # first part of the baseline is settling, not use
 DEFAULT_BASELINE_S = 3.0
 DEFAULT_UNLOADED_S = 3.0
 VIEW_INTERVAL_S = 0.25        # plot snapshots are computed at most this often
-LINEAR_SETTLE_TIMEOUT_S = 120.
+LINEAR_SETTLE_TIMEOUT_S = StartupSettings.timeout_s
 
 
 def _locked(method):
@@ -78,13 +82,19 @@ class ForceCalibrationController:
                  window_s: float = fc.DEFAULT_WINDOW_S, guard_s: float = fc.DEFAULT_GUARD_S,
                  contact_position: str = "", reference_kind: str = "known_mass",
                  limits: Optional[dict] = None, excursion_guard_v: Optional[float] = None,
-                 off_leakage_pc_per_s: Optional[float] = None):
+                 off_leakage_pc_per_s: Optional[float] = None, gate_threshold=0,
+                 center_gate_threshold=None):
         if not (math.isfinite(d33_initial) and d33_initial != 0.0):
             raise SessionError("the initial d33_eff must be finite and nonzero")
         self.forces, self.group_map, self.client = forces, group_map, client
         self.settings = copy.deepcopy(settings)
         self.group = group_map.get(group_id)
         self.d33_initial = d33_initial
+        self.method = getattr(forces, "method", "V1")
+        self.timing = None
+        self.gate_threshold = gate_threshold
+        self.center_gate_threshold = center_gate_threshold
+        self._run_baselines = {}
         self.models = forces.route_models(group_id)          # raises unless the package is ready
         self.off_leakage_pc_per_s = (forces.off_leakage_pc_per_s(group_id)
                                     if off_leakage_pc_per_s is None else float(off_leakage_pc_per_s))
@@ -123,10 +133,14 @@ class ForceCalibrationController:
         self._lock = threading.RLock()
         self._view: Optional[LiveView] = None
         self._view_time = 0.0
+        # Incremental live calculations of the running capture (reset per capture).
+        self._live_charge = None
+        self._live_frame_state = None
+        self._live_lock = threading.Lock()
         self._trial_index = 0
         self._previous_record: Optional[dict] = None
         self._session_id = uuid.uuid4().hex
-        self._electrical_hash = forces.electrical_hash()
+        self._electrical_hash = forces.electrical_hash(self.group.group_id)
         self._model_provenance = forces.model_provenance(group_id)
         self._applied_leakage = None
         self.off_states: Dict[Channel, off.OffStateRecord] = {}     # per channel, never auto-applied
@@ -159,7 +173,7 @@ class ForceCalibrationController:
         self._linear_last_check_s = 0.
         self._linear_rate_budget = None
         key = fc.CalibrationKey(board_instance, group_map.layout_hash, group_id,
-                                self.signature(), mounting)
+                                self.signature(), mounting, self.group.array, forces.data["array_labels"][str(self.group.array)])
         self.key = key
 
     def _current_leakage_models(self):
@@ -208,6 +222,9 @@ class ForceCalibrationController:
     def signature(self) -> str:
         """Capture signature of this calibration: coefficient timing plus the schedule."""
         value = self.forces.data["acquisition"]["signature"] + "|" + self.scan.signature()
+        if self.method=="V2":value="V2|"+value
+        if self.gate_threshold:value+="|gate=%d"%self.gate_threshold
+        if self.backend.split_gates:value+="|center_gate=%d"%self.center_gate_threshold
         if any(v != 1 for v in self.route_polarity.values()):
             value += "|relative_polarity=" + digest(self.route_polarity_json())
         if self.off_leakage_pc_per_s:
@@ -219,8 +236,8 @@ class ForceCalibrationController:
 
     def readiness(self) -> List[str]:
         """Reasons the capture should not start (empty = ready)."""
-        problems = capture_module.schedule_mismatches(self.forces.data["acquisition"]["signature"],
-                                                      self.scan)
+        problems = (capture_module.schedule_mismatches(self.forces.data["acquisition"]["signature"],
+                                                      self.scan) if self.method=="V1" else [])
         problems.extend(self.forces.quality_issues(self.group.group_id))
         if not (self.settings.vref == self.forces.data["acquisition"]["voltage_span_v"]):
             problems.append("ADC voltage span differs from the electrical record")
@@ -243,23 +260,29 @@ class ForceCalibrationController:
 
     def model_revision(self):
         base = self.base_model_revision()
+        if self.method=="V2":return base
         return digest({"base": base, "unloaded_correction": self.unloaded_correction}) if self.unloaded_correction else base
 
+    @property
+    def backend(self):
+        factory=V2Backend if self.method=="V2" else V1Backend
+        return factory(self.models, positions={r.ref: r.position for r in self.group.routes},
+                         polarity=self.polarity, route_polarity=self.route_polarity,
+                         leakage=self.leakage_models, span_volts=self.settings.vref,
+                         inputs=self.forces, group_id=self.group.group_id, scan_signature=self.scan.signature(),
+                         gate_threshold=self.gate_threshold, center_gate_threshold=self.center_gate_threshold,
+                         baselines=self._run_baselines,
+                         metadata={**self.forces.data["provenance"], "layout_hash":self.group_map.layout_hash,
+                                   "array_labels":self.forces.data["array_labels"],"voltage_span_v":self.settings.vref} if self.method=="V2" else None)
+
     def base_model_revision(self):
-        value = {"electrical": self._electrical_hash,
-                       "models": {str(r): asdict(m) for r, m in self.models.items()},
-                       "leakage": {str(r): asdict(m) for r, m in self.leakage_models.items()},
-                       "correction_revision": self._correction_revision,
-                       "excursion_guard_v": self.excursion_guard_v}
-        if any(v != 1 for v in self.route_polarity.values()):
-            value["relative_polarity"] = self.route_polarity_json()
-        return digest(value)
+        return self.backend.basis_hash()
 
     def _basis(self):
         return digest({"model": self.model_revision(), "trials": [t.to_json() for t in self.trials],
                        "limits": self.limits, "reference": self.reference_kind,
                        "configured_relative_polarity": self.forces.relative_polarity(self.group.group_id),
-                       "electrical_current": self.forces.electrical_hash()})
+                       "electrical_current": self.forces.electrical_hash(self.group.group_id)})
 
     def invalidate(self, reason):
         had_fit = self.fit is not None or self.validation is not None
@@ -361,6 +384,8 @@ class ForceCalibrationController:
                 "model_revision": self.model_revision(), "trial": trial.to_json(),
                 "limits": self.limits.copy(), "window_s": self.window_s, "guard_s": self.guard_s,
                 "unloaded_correction": copy.deepcopy(self.unloaded_correction),
+                "baselines":{"%d:%d"%r:v for r,v in self._run_baselines.items()},
+                "startup":copy.deepcopy(getattr(self,"startup",None).record) if getattr(self,"startup",None) else None,
                 "route_polarity": self.route_polarity_json(),
                 "range_policy": fc.RANGE_POLICY,
                 "applied_correction": self._applied_leakage.to_json() if self._applied_leakage else self._leakage_snapshot()})
@@ -382,7 +407,7 @@ class ForceCalibrationController:
             raise SessionError("unloaded measurement duration must be 6-120 seconds")
         if linear_pretest and (unloaded_duration_s is None or self.wizard.current is None):
             raise SessionError("choose a drift window and a pending weight trial first")
-        if linear_pretest and self.trials:
+        if linear_pretest and self.trials and self.method=="V1":
             raise SessionError("run the continuous drift test before collecting weights; reset trials to begin a new run")
         problems = self.readiness()
         # The override is only for an exploratory timing mismatch, never corrupt inputs.
@@ -390,7 +415,7 @@ class ForceCalibrationController:
             raise SessionError("; ".join(self.forces.quality_issues(self.group.group_id)))
         if self.route_polarity != self.forces.route_polarity(self.group.group_id):
             raise SessionError("relative polarity differs from the force-input file; update the calibration")
-        if self.forces.electrical_hash() != self._electrical_hash:
+        if self.forces.electrical_hash(self.group.group_id) != self._electrical_hash:
             self.invalidate("electrical inputs changed; create a new calibration")
             raise SessionError(self._stale_reason)
         if not polarity_test:
@@ -405,14 +430,20 @@ class ForceCalibrationController:
             raise SessionError("no steps left")
         if unloaded_duration_s is None and not polarity_test:
             self.invalidate("trial collection changed")
-        self._checking_frozen_drift = (not polarity_test and unloaded_duration_s is None and
+        self._checking_frozen_drift = (self.method=="V1" and not polarity_test and unloaded_duration_s is None and
             bool(self.unloaded_correction) and self.unloaded_correction.get("correction_kind") == "charge_rate"
-            and self.unloaded_correction.get("training_mode") != "unloaded_only")
+)
         if self._checking_frozen_drift:
             measured = self.unloaded_correction
             unloaded_duration_s = min(120., measured["check_window_s"][1] - measured["fit_window_s"][0]
                                       + force_zero.UNLOADED_SETTLE_S)
             linear_pretest = True
+        if not polarity_test and unloaded_duration_s is None:
+            unloaded_duration_s=StartupSettings().minimum_s
+            linear_pretest=True
+            if self.method=='V2':
+                self.unloaded_correction=None
+                self._checking_frozen_drift=False
         if unloaded_duration_s is not None:
             # Preserve callers using the old short duration while enforcing the
             # new minimum: 10 s settling, then 10 s fit and 10 s held-out check.
@@ -420,6 +451,8 @@ class ForceCalibrationController:
         self._unloaded_duration_s = unloaded_duration_s
         self._linear_pretest = linear_pretest
         self._linear_last_check_s = 0.
+        self.startup = self.backend.startup(
+            "continuous_to_weight" if linear_pretest else "unloaded_only", gain=self.d33_initial) if unloaded_duration_s is not None else None
         error_n = self.limits["max_error_n"] or (min(self.wizard.masses) * 1e-3 * self.g * self.limits["hold_drift_fraction"])
         self._linear_rate_budget = abs(self.d33_initial) * error_n / self.wizard.hold_s
         self.capture_purpose = "polarity_test" if polarity_test else "unloaded_drift" if unloaded_duration_s is not None else "weight_trial"
@@ -427,6 +460,7 @@ class ForceCalibrationController:
             self.last_polarity_check = self.last_polarity_result = None
             self._polarity_progress = {"phase": "quiet"}
             self._polarity_last_check_s = 0.
+        self._live_charge = self._live_frame_state = None
         path = self._raw_path()
         self._sidecar = path.with_suffix(".trial.json") if path else None
         if self._sidecar is not None:
@@ -437,11 +471,13 @@ class ForceCalibrationController:
                 "purpose": self.capture_purpose,
                 "signature": self.signature(), "electrical_manifest_sha256": self._electrical_hash,
                 "model_revision": self.model_revision(), "reference_kind": "polarity_only" if polarity_test else self.reference_kind}
-        self._evidence = {"format": "captest-force-trial-1", "session_id": self._session_id,
+        self._evidence = {"format": "captest-force-trial-2", "session_id": self._session_id,
                           "created": fc._now(), "raw_file": str(path) if path else "",
                           **meta, "models": {str(r): asdict(m) for r, m in self.models.items()},
                           "electrical_package": copy.deepcopy(self.forces.latest(self.group.group_id)),
                           "polarity": self.polarity, "span_volts": self.settings.vref,
+                          "gate_threshold": self.gate_threshold, "center_gate_threshold": self.center_gate_threshold,
+                          "method": self.backend.method,
                           "route_polarity": self.route_polarity_json(),
                           "window_s": self.window_s, "guard_s": self.guard_s, "g": self.g,
                           "excursion_guard_v": self.excursion_guard_v,
@@ -455,10 +491,21 @@ class ForceCalibrationController:
                           "linear_pretest": linear_pretest,
                           "checking_frozen_drift": self._checking_frozen_drift,
                           "exploratory_reasons": list(problems)}
+        arrays.stamp(self._evidence, self.forces.data["array_labels"], self.group.array)
+        meta.update(array_labels=self.forces.data["array_labels"], **arrays.entry_identity(self.forces.data["array_labels"], self.group.array))
         self._persist("starting")
+        self._run_baselines={}
+        if self.simulated:
+            from .force_method import configure_simulated_capture
+            configure_simulated_capture(self.client,self.method)
+        if self.method=='V2':
+            from .force_timing import V2CaptureTiming
+            self.timing=V2CaptureTiming.measure(self.client,self.scan,self.models)
+            self._evidence['timing']=self.timing.block
+            if polarity_test:self.startup=self.backend.startup('polarity',gain=self.d33_initial)
         self.session = CaptureSession(self.client, self.scan, self.group.refs,
                                       record_path=path, span_volts=self.settings.vref,
-                                      meta=meta, background_read=not self.simulated, prefer_filtered=True,
+                                      meta=meta, background_read=not self.simulated, prefer_filtered=True, include_sweep_boundary=True,
                                       poll_timeout=.01, max_chunks_per_poll=32 if self.simulated else 512,
                                       poll_budget_s=.02)
         try:
@@ -477,6 +524,19 @@ class ForceCalibrationController:
             self.wizard.begin(0.0)
         self._persist("capturing")
         self._started_device_time = 0.0
+
+    def _prepare_result(self,result):
+        result.samples=self._prepare_samples(result.samples)
+        return result
+
+    def _prepare_samples(self,samples):
+        if self.timing:
+            samples=self.timing.apply(samples,strict=False)
+            warnings=self.timing.validate(self.models,samples)
+            self._evidence['timing']=copy.deepcopy(self.timing.block)
+            for warning in warnings:
+                if warning not in self.log:self.log.append(warning)
+        return samples
 
     @property
     def now(self) -> float:
@@ -574,8 +634,10 @@ class ForceCalibrationController:
             if result.raw_file:
                 companion = Path(result.raw_file).with_suffix(".npz")
                 self._evidence["companion_sha256"] = fc.Capture(
-                    result.samples, self.settings.vref, result.raw_file).save(companion)
+                    result.samples, self.settings.vref, result.raw_file, self.forces.data["array_labels"]).save(companion)
                 self._evidence["companion"] = companion.name
+            if getattr(self, "startup", None) is not None:
+                self._evidence["startup"] = copy.deepcopy(self.startup.cancel())
             self._persist("cancelled", result=result)
         if self.capture_purpose == "unloaded_drift":
             self._unloaded_duration_s = None
@@ -587,7 +649,7 @@ class ForceCalibrationController:
         """The capture failed while running (gap, overrun, disconnect...): record the rejected
         trial with its reasons and let the user retry."""
         session = self._need_session()
-        result = session.stop()
+        result = self._prepare_result(session.stop())
         self.session = None
         self.last_result = result
         self.last_weight_result = result
@@ -607,7 +669,7 @@ class ForceCalibrationController:
 
     def _finish_unloaded(self, measured_record=None):
         duration = self._unloaded_duration_s
-        result = self._need_session().stop()
+        result = self._prepare_result(self._need_session().stop())
         self.session = None
         self.last_result = result
         self.last_unloaded_result = result
@@ -621,7 +683,7 @@ class ForceCalibrationController:
                     model_basis=self.base_model_revision(), signature=self.signature(),
                     max_rate_error_c_per_s=self._linear_rate_budget,
                     leakage=self.leakage_models, polarity=self.polarity, span_volts=self.settings.vref,
-                    route_polarity=self.route_polarity, min_settle_s=force_zero.UNLOADED_SETTLE_S)
+                    route_polarity=self.route_polarity, min_settle_s=force_zero.UNLOADED_SETTLE_S, backend=self.backend)
                 # VD/reference validation is separate from the signed per-channel
                 # charge-rate fit and must still pass before applying a correction.
                 vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
@@ -639,11 +701,27 @@ class ForceCalibrationController:
             if result.raw_file:
                 companion = Path(result.raw_file).with_suffix(".npz")
                 self._evidence["companion_sha256"] = fc.Capture(
-                    result.samples, self.settings.vref, result.raw_file).save(companion)
+                    result.samples, self.settings.vref, result.raw_file, self.forces.data["array_labels"]).save(companion)
                 self._evidence["companion"] = companion.name
+            record.setdefault("format", "captest-startup-drift-1")
+            arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
             self.last_unloaded = record
+            if self.startup is not None:
+                if self.startup.record["state"]=="running":self.startup.cancel()
+                self._evidence["startup"]=copy.deepcopy(self.startup.record)
             self._evidence["unloaded_measurement"] = record
-            self._persist("unloaded_" + record["status"], result=result)
+            failed_trial=None
+            if self._linear_pretest and not result.valid and self.wizard.current is not None:
+                step=self.wizard.current
+                reasons=['CAPTURE: '+r for r in result.reasons()] if not result.valid else ['STARTUP: '+r for r in record.get('reasons',[])]
+                failed_trial=fc.TrialResult(step.mass_g,step.repeat,False,reasons,[],[],{},{},None,None,{},{},
+                    capture_file=result.raw_file,capture_sha256=result.raw_sha256,sidecar=str(self._sidecar) if self._sidecar else '')
+                failed_trial.companion=self._evidence.get("companion","")
+                failed_trial.companion_sha256=self._evidence.get("companion_sha256","")
+                self.trials.append(failed_trial)
+                self.wizard.begin(0.)
+                self.wizard.abort_trial(failed_trial)
+            self._persist("unloaded_" + record["status"],trial=failed_trial,result=result)
             self._unloaded_duration_s = None
 
     def _check_linear_pretest(self):
@@ -658,17 +736,24 @@ class ForceCalibrationController:
         fit_end_s = minimum if self._linear_last_check_s == 0 else t
         self._linear_last_check_s = t
         session = self._need_session()
-        result = session.assembler.result(str(session.recorder.path) if session.recorder else "", include_timing=False)
-        record = force_zero.analyse_linear(self.models, result.samples, end_s=fit_end_s, window_s=window,
-            model_basis=self.base_model_revision(), signature=self.signature(),
-            max_rate_error_c_per_s=self._linear_rate_budget, leakage=self.leakage_models,
-            polarity=self.polarity, span_volts=self.settings.vref, route_polarity=self.route_polarity,
-            min_settle_s=force_zero.UNLOADED_SETTLE_S)
+        # A live snapshot rather than the full capture result: the check needs only the
+        # samples and the Vmid statistics. V1 reuses the live view's incremental charge.
+        samples, vd_by_adc = session.assembler.live_snapshot()
+        samples = self._prepare_samples(samples)
+        charge = self._ungated_charge(samples) if self.method == "V1" else None
+        record = copy.deepcopy(self.startup.update(samples, charge))
+        if not record['checks']:
+            return
+        record['status'] = 'qualified' if record['qualified'] else 'rejected'
+        record.update(model_basis=self.base_model_revision(), signature=self.signature(),
+                      reasons=[] if record['status'] == 'qualified' else ['Waiting for S1, S2, R and P: ' + str(record['checks_passed'])],
+                      slope_change_bound_c_per_s=record['D_pkg_n'] * abs(self.d33_initial) / self.startup.settings.reference_s)
+        arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         record.update(training_mode="continuous_to_weight" if self._linear_pretest else "unloaded_only",
                       minimum_duration_s=minimum, minimum_settle_s=force_zero.UNLOADED_SETTLE_S,
                       rate_error_budget_n_per_s=self._linear_rate_budget/abs(self.d33_initial))
         vd_trial = fc.TrialResult(0, 0, False, [], [], [], {}, {}, None, None, {}, {})
-        self._mark_vd(vd_trial, result)
+        self._vd_flags(vd_trial, vd_by_adc)
         if vd_trial.flags:
             record["status"] = "rejected"
             record["reasons"].extend(vd_trial.flags)
@@ -684,9 +769,13 @@ class ForceCalibrationController:
                 record["status"] = "rejected"
                 record["reasons"].append("unloaded drift does not match the frozen correction; no automatic refit")
         self.last_unloaded = record
+        if record["status"] == "qualified":
+            self._run_baselines = dict(self.startup.baselines)
         if record["status"] != "qualified":
             self._evidence["linear_pretest_last_check"] = record
             if t >= max(LINEAR_SETTLE_TIMEOUT_S, minimum):
+                record["reasons"] = [self._timeout_reason(record)] + [
+                    r for r in record["reasons"] if not r.startswith("Waiting for ")]
                 self._finish_unloaded(measured_record=record)
             return
         if not self._linear_pretest:
@@ -698,17 +787,38 @@ class ForceCalibrationController:
                           capture_prefix_sha256=sha, sidecar=str(self._sidecar))
         if not self._checking_frozen_drift:
             self._set_unloaded_correction(record, allow_running=True)
-        self.last_unloaded_result = result
+        self._evidence["startup"]=copy.deepcopy(record)
+        # Built once, at qualification (same instant as the check: no new data in between).
+        self.last_unloaded_result = self._prepare_result(session.assembler.result(
+            str(session.recorder.path) if session.recorder else "", include_timing=False))
         self._evidence["frozen_drift_verification" if self._checking_frozen_drift else "unloaded_measurement"] = copy.deepcopy(record)
         self._unloaded_duration_s = None
         self.capture_purpose = "weight_trial"
         step = self.wizard.current
         self._evidence.update(purpose="weight_trial", mass_g=step.mass_g, repeat=step.repeat,
-                              pretest_end_s=t)
-        self.wizard.begin(t)
+                              pretest_end_s=record["t0"], pretest_decision_s=t)
+        self.wizard.begin(record["t0"])
         self._persist("capturing")
 
+    def _timeout_reason(self, record):
+        """Why the start-up gave up, naming what was still failing at the last check."""
+        passed, causes = record.get("checks_passed", {}), []
+        if not passed.get("S1", True):
+            causes += ["route %s drift changed" % key for key, row in record["routes"].items()
+                       if row.get("capture_problem") or not row.get("change_not_detected", True)] or [
+                           "route baseline or drift check failed"]
+        if not passed.get("S2", True):
+            causes.append("package drift changed")
+        if not passed.get("R", True):
+            causes.append("package resolution not reached")
+        if not passed.get("P", True):
+            causes.append("package precision not reached")
+        return "Start-up did not qualify within %g s%s" % (
+            self.startup.settings.timeout_s, ": " + " / ".join(causes) if causes else "")
+
     def _set_unloaded_correction(self, record, *, allow_running=False):
+        if record:
+            arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
         if self.session is not None and not allow_running:
             raise SessionError("finish capture before changing the unloaded correction")
         if record and (record["model_basis"] != self.base_model_revision() or record["signature"] != self.signature()):
@@ -717,7 +827,7 @@ class ForceCalibrationController:
         previous, trials = self.unloaded_correction, copy.deepcopy(self.trials)
         self.unloaded_correction = copy.deepcopy(record)
         try:
-            self.reanalyse_trials()
+            if self.method=="V1":self.reanalyse_trials()
         except Exception as exc:
             self.unloaded_correction, self.trials = previous, trials
             self._analysis_error = str(exc)
@@ -742,7 +852,7 @@ class ForceCalibrationController:
             raise SessionError("the press test needs baseline, press and release marks")
         report = force_polarity.check_press(self.models, self.last_weight_result.samples, trial.marks,
             span_volts=self.settings.vref, window_s=self.window_s, guard_s=self.guard_s,
-            leakage=self.leakage_models or None)
+            leakage=self.leakage_models or None, backend=self.backend)
         report.update(group_id=self.group.group_id, created=fc._now(),
                       capture_file=trial.capture_file, capture_sha256=trial.capture_sha256,
                       sidecar=trial.sidecar, model_revision=self.model_revision(), marks_s=trial.to_json()["marks_s"])
@@ -761,19 +871,31 @@ class ForceCalibrationController:
             return
         self._polarity_last_check_s = self.now
         samples, _ = self.session.assembler.live_samples()
+        if self.method=='V2':
+            samples=self.timing.apply(samples)
+            if self.startup.record['state']=='running':
+                self.startup.update(samples)
+                self._evidence['startup']=copy.deepcopy(self.startup.record)
+                if self.startup.record['state']!='completed':return
+                self._run_baselines=dict(self.startup.baselines)
+            t0=self.startup.record['t0']
+            samples={r:{k:(v[np.asarray(d['t'])>=self.startup.record['seeds']['%d:%d'%r]['timestamp_s']]-t0
+                           if k=='t' else v[np.asarray(d['t'])>=self.startup.record['seeds']['%d:%d'%r]['timestamp_s']])
+                        for k,v in d.items()} for r,d in samples.items()}
+        else:t0=0.
         try:
             self._polarity_progress = force_polarity.detect_press(self.models, samples,
-                span_volts=self.settings.vref, leakage=self.leakage_models or None)
+                span_volts=self.settings.vref, leakage=self.leakage_models or None, backend=self.backend)
         except (fm.ModelError, ValueError, ArithmeticError) as exc:
             self._finish_polarity(reason="polarity analysis: " + str(exc))
             return
         if self._polarity_progress.get("complete"):
             self._finish_polarity()
-        elif self.now >= force_polarity.AUTO_TIMEOUT_S:
+        elif self.now-t0 >= force_polarity.AUTO_TIMEOUT_S:
             self._finish_polarity(reason="no clear press/release pair detected; try another gentle press")
 
     def _finish_polarity(self, reason=""):
-        result = self._need_session().stop()
+        result = self._prepare_result(self._need_session().stop())
         self.session = None
         self.last_polarity_result = result
         report = copy.deepcopy(self._polarity_progress)
@@ -785,8 +907,9 @@ class ForceCalibrationController:
                 row = rows.setdefault("%d:%d" % ref, {"status": "unclear", "suggested_sign": None, "reasons": []})
                 row.update(status="unclear", suggested_sign=None)
                 row["reasons"].extend(reasons or ["incomplete press/release"])
-                row.setdefault("range", fm.range_report(model, result.samples.get(ref, {}).get("volts", []), span_volts=self.settings.vref))
-        report.update(format="captest-press-polarity-2", automatic=True, phase="complete",
+                row.setdefault("range", self.backend.headroom(ref, result.samples.get(ref, {}).get("volts", [])))
+        arrays.stamp(report, self.forces.data["array_labels"], self.group.array)
+        report.update(format="captest-press-polarity-3", automatic=True, phase="complete",
             group_id=self.group.group_id, created=fc._now(), model_revision=self.model_revision(),
             capture_file=result.raw_file, capture_sha256=result.raw_sha256,
             sidecar=str(self._sidecar) if self._sidecar else "", reasons=reasons)
@@ -796,7 +919,7 @@ class ForceCalibrationController:
         self._evidence["polarity_check"] = copy.deepcopy(report)
         if result.raw_file:
             companion = Path(result.raw_file).with_suffix(".npz")
-            self._evidence["companion_sha256"] = fc.Capture(result.samples, self.settings.vref, result.raw_file).save(companion)
+            self._evidence["companion_sha256"] = fc.Capture(result.samples, self.settings.vref, result.raw_file, self.forces.data["array_labels"]).save(companion)
             self._evidence["companion"] = companion.name
         self._persist("polarity_" + report["status"], result=result)
 
@@ -827,7 +950,7 @@ class ForceCalibrationController:
 
     def _finish_capture(self) -> None:
         session = self._need_session()
-        result = session.stop()
+        result = self._prepare_result(session.stop())
         self.session = None
         self.last_result = result
         self.last_weight_result = result
@@ -868,7 +991,7 @@ class ForceCalibrationController:
                                 position=self.contact_position if contact_position is None else contact_position,
                                 fixed_bias=force_zero.bias_values(self.unloaded_correction),
                                 fixed_drift=force_zero.drift_values(self.unloaded_correction),
-                                route_polarity=self.route_polarity,
+                                route_polarity=self.route_polarity, backend=self.backend,
                                 bias_source=digest(self.unloaded_correction) if self.unloaded_correction else "")
         trial.reference_kind = self.reference_kind
         trial.model_revision = self.model_revision()
@@ -881,17 +1004,21 @@ class ForceCalibrationController:
 
     def _mark_vd(self, trial: fc.TrialResult, result: CaptureResult) -> None:
         """VD stability: the capture's Vmid readings against the electrical record."""
-        for adc, stats in result.vd_by_adc.items():
+        self._vd_flags(trial, result.vd_by_adc)
+
+    def _vd_flags(self, trial: fc.TrialResult, vd_by_adc: Dict[int, dict]) -> None:
+        for adc, stats in vd_by_adc.items():
             ref = next((m for m in self.models.values() if m.ref[0] == adc), None)
             if ref is None:
                 continue
-            shift = stats["mean_v"] - ref.v_d
+            shift = stats["mean_v"] - (ref.v_d if self.method=="V1" else stats["mean_v"])
             if abs(shift) > 0.003:
                 trial.flags.append("VD_SHIFT_ADC%d_%+.1fmV" % (adc, shift * 1e3))
             if stats["std_v"] > 0.002:
                 trial.flags.append("VD_NOISY_ADC%d" % adc)
 
     def _save_companion(self, trial: fc.TrialResult, capture: fc.Capture) -> None:
+        capture.array_labels = dict(self.forces.data["array_labels"])
         if self.results_dir is None:
             return
         name = Path(trial.capture_file).with_suffix(".npz") if trial.capture_file else None
@@ -911,6 +1038,14 @@ class ForceCalibrationController:
         record = self.last_unloaded if record is None else record
         if not record:
             return "Waiting for enough quiet samples to check drift."
+        if 'checks_passed' in record:
+            message = ('%s. U_corr %.1f mN/60 s; resolution %.1f mN; demonstrated bound %.1f mN. '
+                    'Checks %s. Confidence is per check.' %
+                    (record.get('demonstrated_status', 'Checking'), record['U_corr_n'] * 1000,
+                     record['R_n'] * 1000, record['D_pkg_n'] * 1000, record['checks_passed']))
+            if 'frozen_rate_mismatch_c_per_s' in record:
+                message += ' Mismatch from saved drift %.3g pC/s.' % (record['frozen_rate_mismatch_c_per_s'] * 1e12)
+            return message + (' Waiting: ' + '; '.join(record['reasons']) if record.get('reasons') else '')
         parts = []
         if "slope_change_bound_c_per_s" in record:
             parts.append("Slope-change bound %.3g pC/s; allowed %.3g pC/s." % (
@@ -938,25 +1073,36 @@ class ForceCalibrationController:
         if session is None:
             return None
         samples, _ = session.assembler.live_samples()
+        if self.timing:samples=self.timing.apply(samples,strict=False)
         if not samples:
             return None
+        if not self._run_baselines and (self.method=="V2" or self.backend.any_gate):return None
         if self.capture_purpose == "polarity_test":
             resid, head = {}, {}
             for ref, d in samples.items():
-                resid[ref] = (d["t"], fm.residuals(self.models[ref], d["volts"], d["tc"], d.get("valid"),
-                    d.get("generation"), self.leakage_models.get(ref, fm.NO_LEAKAGE), d.get("toff")))
-                head[ref] = fm.range_report(self.models[ref], d["volts"], span_volts=self.settings.vref)
+                resid[ref] = (d["t"], self.backend.residual(ref, d)[0])
+                head[ref] = self.backend.headroom(ref, d["volts"])
             t = np.asarray(next(iter(samples.values()))["t"])
             blank = np.full(len(t), np.nan)
             return LiveView("polarity_test", self.polarity_prompt(), session.device_time_s,
                 t, blank, blank, resid, head, [str(p) for p in session.assembler.problems],
                 fc.sampling_rates(samples, last=2000))
+        measuring_linear = self._unloaded_duration_s is not None
+        # After start-up the plotted force is the seeded trial frame; the older
+        # live-bias calculation is needed only before it (it used to run as well).
+        trial_frame = (getattr(self, 'startup', None) is not None
+                       and self.startup.record.get('state') == 'completed' and not measuring_linear)
+        backend = self.backend
+        charge = frame = None
         try:
-            measuring_linear = self._unloaded_duration_s is not None
-            charge = fm.accumulate(self.models, samples, {} if measuring_linear else self._live_bias(samples, marks),
-                                   self.polarity, self.leakage_models or None,
-                                   None if measuring_linear else force_zero.drift_values(self.unloaded_correction),
-                                   self.route_polarity)
+            if trial_frame:
+                frame = self._live_frame(samples)
+            elif measuring_linear:
+                charge = self._ungated_charge(samples)
+            else:
+                charge = backend.accumulate(samples, self._live_bias(samples, marks), self.polarity,
+                                            self.leakage_models or None,
+                                            force_zero.drift_values(self.unloaded_correction), self.route_polarity)
         except fm.ModelError:
             return None
         resid = {}
@@ -966,20 +1112,78 @@ class ForceCalibrationController:
             range_start = max(force_zero.UNLOADED_SETTLE_S,
                               session.device_time_s - (self._unloaded_duration_s-force_zero.UNLOADED_SETTLE_S))
         for ref, d in samples.items():
-            e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
-            resid[ref] = (d["t"], e)
+            resid[ref] = self._recent_residual(backend, ref, d, last_s)
             _, inputs = fm.range_window(d["t"], range_start)
-            head[ref] = fm.range_report(self.models[ref], np.asarray(d["volts"])[inputs], span_volts=self.settings.vref)
+            head[ref] = backend.headroom(ref, np.asarray(d["volts"])[inputs])
+        if frame is not None:
+            return LiveView(phase,prompt,session.device_time_s,frame.t,frame.force*self.d33_initial,
+                frame.force,resid,head,frame.warnings,fc.sampling_rates(samples,last=2000),
+                {self.group_map.get(self.group.group_id).routes[i].position:frame.channels[r]
+                 for i,r in enumerate(self.models) if r in frame.channels})
         origin = marks.get("baseline_end", None)
         force = charge.force(self.d33_initial, origin_t=origin if origin is not None else None)
-        if origin is None and self.unloaded_correction is None and not self._linear_pretest:
+        if self._unloaded_duration_s is not None or (origin is None and self.unloaded_correction is None and not self._linear_pretest):
             force = np.full(force.shape, np.nan)  # baseline residuals are not yet a force estimate
         keep = charge.t >= marks.get("capture_start", 0.) if self._linear_pretest and self._unloaded_duration_s is None else np.ones(len(charge.t), dtype=bool)
         return LiveView(phase, prompt, session.device_time_s, charge.t[keep], charge.q_proxy[keep],
                         force[keep], resid, head, [str(p) for p in list(session.assembler.problems)],
                         fc.sampling_rates(samples, last=2000),
                         charge.channel_forces(self.d33_initial, origin) if phase == "unloaded_drift" else {})
+
+    @staticmethod
+    def _recent_residual(backend, ref, data, last_s):
+        """Residuals of the plotted interval only (the live plot shows the last ``last_s``
+        seconds); one earlier visit is included so the first plotted one keeps its link."""
+        t = np.asarray(data["t"])
+        first = max(int(np.searchsorted(t, t[-1] - last_s - 1.)) - 1, 0) if len(t) else 0
+        part = {k: np.asarray(v)[first:] for k, v in data.items() if k != "generation"}
+        return part["t"], backend.residual(ref, part)[0]
+
+    def _ungated_charge(self, samples):
+        """Ungated package charge of the capture so far, for start-up. V1 adds only the new
+        sweeps (shared by the live view and the start-up check); V2 needs no live start-up
+        view and its checks use their own baselines."""
+        if self.method != "V1":
+            return self.backend.accumulate_ungated(samples, {}, self.polarity, self.leakage_models or None,
+                                                   None, self.route_polarity)
+        from .live_charge import IncrementalCharge
+        key = (self.polarity, tuple(sorted(self.route_polarity.items())), id(self.leakage_models))
+        with self._live_lock:
+            if self._live_charge is None or self._live_charge[0] != key:
+                self._live_charge = (key, IncrementalCharge(self.models, polarity=self.polarity,
+                    leakage=self.leakage_models or None, route_polarity=self.route_polarity))
+            calculator = self._live_charge[1]
+        return calculator.update(samples)
+
+    def _live_frame(self, samples):
+        """The seeded trial frame, adding only new sweeps to one accumulator per capture
+        (as Force Display does); equal to ``calculate_frame`` over the whole capture."""
+        from .force_display import DisplayParameters, ForceAccumulator
+        key = (id(self.startup), self.startup.record.get('t0'), self.method, self.d33_initial, self.polarity,
+               tuple(sorted(self.route_polarity.items())), self.gate_threshold, self.center_gate_threshold, id(self.unloaded_correction),
+               id(self.leakage_models), tuple(sorted(self._run_baselines.items())))
+        with self._live_lock:
+            state = self._live_frame_state
+            if state is None or state[0] != key:
+                params=DisplayParameters(self.group.group_id,self.models,{r.ref:r.position for r in self.group.routes},
+                    self.route_polarity,self.polarity,self.scan,self.d33_initial,'initial','current initial d33',
+                    self.unloaded_correction,self.leakage_models,'included' if self.unloaded_correction else 'none',[],
+                    {'span_volts':self.settings.vref,'array_labels':self.forces.data['array_labels']},
+                    method=self.method,gate_threshold=self.gate_threshold,startup=self.startup.record,baselines=self._run_baselines,
+                    center_gate_threshold=self.center_gate_threshold)
+                state = self._live_frame_state = (key, ForceAccumulator(params), {})
+            _, accumulator, fed = state
+            new = {ref: {k: np.asarray(v)[fed.get(ref, 0):] for k, v in d.items()}
+                   for ref, d in samples.items() if len(d["t"]) > fed.get(ref, 0)}
+            try:
+                if new:
+                    accumulator.append(new)
+            except Exception:
+                self._live_frame_state = None          # never continue from a half-applied block
+                raise
+            for ref, d in samples.items():
+                fed[ref] = len(d["t"])
+            return accumulator.frame(full=True)
 
     def _live_bias(self, samples, marks) -> Dict[Channel, float]:
         """Live display bias: the mean residual of the baseline so far (display only; the
@@ -992,8 +1196,7 @@ class ForceCalibrationController:
         if end is None:
             return bias
         for ref, d in samples.items():
-            e = fm.residuals(self.models[ref], d["volts"], d["tc"], d["valid"],
-                             leakage=self.leakage_models.get(ref, fm.NO_LEAKAGE), toff=d.get("toff"))
+            e = self.backend.residual(ref, {k: v for k, v in d.items() if k != "generation"})[0]
             sel = (d["t"] >= start) & (d["t"] <= end) & np.isfinite(e)
             if sel.sum() >= 8:
                 bias[ref] = float(e[sel].mean())
@@ -1011,7 +1214,7 @@ class ForceCalibrationController:
         if self.route_polarity != self.forces.route_polarity(self.group.group_id):
             self.invalidate("relative channel polarity changed")
             raise SessionError(self._stale_reason)
-        if self.forces.electrical_hash() != self._electrical_hash:
+        if self.forces.electrical_hash(self.group.group_id) != self._electrical_hash:
             self.invalidate("electrical inputs changed")
             raise SessionError(self._stale_reason)
         self.validation = None
@@ -1025,7 +1228,7 @@ class ForceCalibrationController:
 
     def validate(self, test_repeats: Optional[Sequence[int]] = None,
                  limit_n: Optional[float] = None) -> fm.Validation:
-        if (self._analysis_error or self.forces.electrical_hash() != self._electrical_hash
+        if (self._analysis_error or self.forces.electrical_hash(self.group.group_id) != self._electrical_hash
                 or self.route_polarity != self.forces.route_polarity(self.group.group_id)):
             self.invalidate("trial reanalysis or electrical context is stale")
             raise SessionError(self._analysis_error or self._stale_reason)
@@ -1261,6 +1464,8 @@ class ForceCalibrationController:
         self.publish_sensor_params()
 
     def reanalyse_trials(self):
+        if self.method=="V2" and self.trials:
+            raise SessionError("V2 trials retain their own start-up and correction; repeat changed trials")
         revised = []
         last_weight = None
         for old in self.trials:
@@ -1336,7 +1541,7 @@ class ForceCalibrationController:
             self.key, array=self.group.array, pzt=self.group.pzt, d33_initial=self.d33_initial,
             fit=self.fit, validation=self.validation, trials=self.trials, wizard=self.wizard,
             polarity=self.polarity, g=self.g,
-            manifest_sha256=self.forces.electrical_hash(),
+            manifest_sha256=self.forces.electrical_hash(self.group.group_id),
             leakage=self._applied_leakage, simulated=self.simulated, mounting_notes=self.mounting,
             schedule=self.scan.to_json(), previous=self._previous_record, limits=self.limits)
         record.update(model_revision=self.model_revision(), model_provenance=self._model_provenance,
@@ -1396,7 +1601,11 @@ class ForceCalibrationController:
             record["tested_domain"] = record.pop("validated_domain")
             record["tested_range"] = record.pop("validated_range")
             record["tested_range"]["note"] = "Held-out tested range; force validation has not passed all acceptance checks"
-        return record
+        record["charge_conversion_model"]=self.forces.data["charge_conversion_model"]
+        record["method"]=self.method
+        record["gate_threshold"]=self.gate_threshold
+        record["center_gate_threshold"]=self.center_gate_threshold
+        return arrays.stamp(record, self.forces.data["array_labels"], self.group.array)
 
     def save(self, store: fc.CalibrationStore) -> Path:
         previous = store.load(self.key)

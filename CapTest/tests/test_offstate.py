@@ -26,7 +26,7 @@ WAITS = (0.0003, 0.001, 0.003, 0.01, 0.03, 0.1)
 def make_channel(ref=REF, **config):
     """Simulated board, its electrical capalt fit (the read map) and a client."""
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     config.setdefault("noise_lsb", 1.0)
     config.setdefault("seed", 3)
     device = SimulatedDevice(SimConfig(**config), clock=clock, r_bias_table=settings.bias)

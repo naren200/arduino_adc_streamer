@@ -15,7 +15,7 @@ GROUP = [(2, i) for i in range(5)]
 
 def make(version="1.4.0", leak=1e6, noise=1.0, **config):
     clock = VirtualClock()
-    settings = Settings()
+    settings = Settings(array_labels={"1": "TEST-1", "2": "TEST-2"})
     device = SimulatedDevice(SimConfig(firmware_version=version, leak_tau_s=leak, noise_lsb=noise,
                                        **config), clock=clock, r_bias_table=settings.bias)
     return CapTestClient(SimLink(device)), device, settings
@@ -92,7 +92,7 @@ def test_scan_config_validation_and_grouping():
 
 def test_schedule_mismatches_ignore_lag_and_routes():
     from captest import force_export as fx
-    sig = fx.acquisition_signature(Settings())
+    sig = fx.acquisition_signature(Settings(array_labels={"1": "TEST-1", "2": "TEST-2"}))
     assert cap.schedule_mismatches(sig, full_config(lag_us=900)) == []
     other = cap.ScanConfig(((2, 0),), gap_ns=300)
     msgs = cap.schedule_mismatches(sig, other)
@@ -139,7 +139,8 @@ def test_capture_records_all_routes_in_order_without_problems(tmp_path):
     assert len(d["t"]) == result.sweeps and np.all(np.diff(d["t"]) > 0)
     # connected time and revisit interval are measured from the time stamps
     frame = 16 / 20e6 + 200e-9 + 100e-9
-    assert result.tc_us[(2, 0)] == pytest.approx(frame * 1e6, rel=0.05)
+    delta = 25e-9 + 1.5 / 20e6                     # MUX open from the CS fall to the 2nd falling SCLK edge
+    assert result.tc_us[(2, 0)] == pytest.approx((frame - delta) * 1e6, rel=0.05)
     sweep_s = (2 * 50 + 2 * 4) * frame + 1500e-6
     assert result.revisit_us[(2, 0)] == pytest.approx(sweep_s * 1e6, rel=0.05)
     assert set(result.vd_by_adc) == {1, 2, 3, 4}
@@ -212,6 +213,7 @@ def test_route_association_follows_block_order():
         c_s = device.c_sensor[k]
         c_d = device.c_d(ref[0])
         v0 = (c_d * 1.25 + c_s * level) / (c_s + c_d)
+        # Tc is the real connected time: from the 2nd falling SCLK edge to the sampling CS fall.
         tc = result.samples[ref]["tc"][0]
         tau = device.r_actual[k] * (c_s + c_d)
         expected = 1.25 - (1.25 - v0) * math.exp(-tc / tau)

@@ -121,7 +121,7 @@ def test_remeasurement_invalidates_persisted_drift_and_validated_gain(window):
     cal.forces.set_d33_eff(gid, -300e-12, {"status": "validated"})
     cal.forces.save(cal.forces_path)
     before = display._resolve()
-    assert before.drift is not None and before.gain_status == "calibrated"
+    assert before.drift is None and before.gain_status == "calibrated"
     measure(window)
     after = display._resolve()
     assert after.drift is None and after.gain_status == "initial"
@@ -164,6 +164,8 @@ def test_automatic_measurement_saves_partial_groups_and_vmid_does_not_override(w
 def test_saved_recording_keeps_its_measurement_label_after_new_acquisition(window, app):
     measure(window)
     display = window.force_display
+    from test_gui_force_display import calculate_vinf
+    calculate_vinf(window,app)
     assert display.start()
     deadline = time.monotonic() + 10
     while display.frame is None and time.monotonic() < deadline:
@@ -192,9 +194,9 @@ def test_acquisition_times_survive_exports_and_legacy_time_is_not_claimed_as_ver
         from datetime import datetime
         assert datetime.fromisoformat(row["measured_at"]).timestamp() == pytest.approx(max(r.wall_time for r in raw))
     legacy = {"captest_at": "2026-11-11T12:34:56+00:00"}
-    assert "unverified" in force_sources.measurement_text(legacy)
+    assert "unavailable" in force_sources.measurement_text(legacy)
     legacy["captest_route_times"] = {position: None for position in "BLCRT"}
-    assert "unverified" in force_sources.measurement_text(legacy)
+    assert "unavailable" in force_sources.measurement_text(legacy)
     assert "unavailable" in force_sources.measurement_text({})
 
 
@@ -253,7 +255,7 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
     panel, button = ((cal, cal.load_inputs_button) if tab == "calibration"
                      else (display, display.load_button))
     window.tabs.setCurrentWidget(panel)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName",
+    monkeypatch.setattr("captest.force_%s_panel.open_result_file" % ("calibration" if tab == "calibration" else "display"),
                         lambda *a, **kw: (str(compact), ""))
     button.click(); app.processEvents()
     assert cal.forces is previous
@@ -264,7 +266,7 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
         assert "simulated test data" in text
         if keep_existing:
             assert "Current source unchanged" in text
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName",
+    monkeypatch.setattr("captest.force_%s_panel.open_result_file" % ("calibration" if tab == "calibration" else "display"),
                         lambda *a, **kw: (str(full), ""))
     button.click(); app.processEvents()
     assert cal.forces_path == full
@@ -272,4 +274,6 @@ def test_load_buttons_explain_compact_rejection_then_accept_full_inputs(
     assert cal.file_error_label.isHidden() and display.file_error_label.isHidden()
     assert "user override" in cal.source_label.text()
     assert "user override" in display.source_label.text()
+    from test_gui_force_display import calculate_vinf
+    calculate_vinf(window,app)
     assert display.start_button.isEnabled()

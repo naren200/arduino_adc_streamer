@@ -180,6 +180,10 @@ class OffStatePanel(QtWidgets.QWidget):
         actions = QtWidgets.QHBoxLayout()
         actions.addWidget(button)
         actions.addWidget(stop)
+        if self.window.driver.id=='TestBoard_7953':
+            name='offstate_auto' if automatic else 'offstate_manual'
+            timing=self.window._acquisition_form(None,name)
+            form.addRow(timing)
         form.addRow("Disconnected waits", waits)
         form.addRow("Repeats per wait", repeats)
         form.addRow("Extra preparation", preparation)
@@ -216,11 +220,13 @@ class OffStatePanel(QtWidgets.QWidget):
                          else "tau_off: select at least one channel.")
             return False
         w.collect_settings()
+        context='offstate_auto' if automatic else 'offstate_manual'
+        local=w.acquisition_settings(context)
         panel = w.force_panel
         models = {}
         capacitances = {}
         forces = panel.forces
-        if (forces is not None and not forces.mismatches(panel.group_map, w.settings, panel.instance())
+        if (forces is not None and not forces.mismatches(panel.group_map, local, panel.instance())
                 and forces.data["provenance"]["origin"] == ("simulated" if w.sim_check.isChecked() else "hardware")):
             for gid in forces.group_ids:
                 revision = forces.latest(gid)
@@ -233,9 +239,9 @@ class OffStatePanel(QtWidgets.QWidget):
             if result is not None:
                 models.pop(ref, None)
                 capacitances.pop(ref, None)
-                self._add_model(models, fx.route_record(result, "", w.settings, {}), capacitances)
+                self._add_model(models, fx.route_record(result, "", local, {}), capacitances)
         _, waits, repeats, _, _, preparation = self.controls[automatic]
-        cfg = run.OffStateSettings.from_settings(w.settings, waits_s=WAIT_SETS[waits.currentIndex()][1],
+        cfg = run.OffStateSettings.from_settings(local, waits_s=WAIT_SETS[waits.currentIndex()][1],
                                                   repeats=repeats.value(),
                                                   adaptive=waits.currentIndex() == 2,
                                                   prep_hold_us=int(round(preparation.value() * 1000)))
@@ -244,7 +250,7 @@ class OffStatePanel(QtWidgets.QWidget):
         self.summary.setText("Measuring tau_off; keep sensors unloaded and hands away. Stop cancels the batch.")
         self.running = True
         started = w.start_job(lambda session: run.run_channels(
-            session, refs, models, cfg, directory, panel.group_map, sensor_capacitances=capacitances))
+            session, refs, models, cfg, directory, panel.group_map, sensor_capacitances=capacitances), acquisition=context)
         if not started:
             self.running = False
         return started
@@ -263,6 +269,19 @@ class OffStatePanel(QtWidgets.QWidget):
 
     def display_results(self, output):
         w, panel = self.window, self.window.force_panel
+        from .array_labels import reject_obsolete_tree
+        for record in output.records.values():
+            try:
+                if record.fit:
+                    reject_obsolete_tree(record.fit.comparison)
+            except ValueError as exc:
+                self._displayed_records = []
+                self.table.setRowCount(0)
+                self.summary.setText(str(exc))
+                self.details.setText(str(exc))
+                self.exp_residuals.setData([], [])
+                self.linear_residuals.setData([], [])
+                return
         self._displayed_records = list(output.records.items())
         self.table.blockSignals(True)
         self.table.setRowCount(len(output.records))
@@ -283,7 +302,7 @@ class OffStatePanel(QtWidgets.QWidget):
                         capacitance = offstate_compare.sensor_capacitance_from_route(route)
                         record.settings["sensor_capacitance"] = capacitance
                     break
-            needs_comparison = fit and (fit.comparison.get("format") != offstate_compare.FORMAT or
+            needs_comparison = fit and (not fit.comparison or
                 fit.comparison.get("sensor_capacitance_f") != capacitance.get("value_f"))
             if needs_comparison and record.read_map:
                 try:

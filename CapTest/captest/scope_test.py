@@ -344,6 +344,8 @@ class ScopeRun:
     paths: Dict[str, str] = field(default_factory=dict)
     r_bias_ohm: Optional[float] = None   # bias resistor on the ADC's MUX output node (settings table)
 
+    array_labels: dict = field(default_factory=lambda: {"1": None, "2": None})
+
     # -- derived arrays (burst frames only unless named tail)
     @property
     def mode(self) -> int:
@@ -482,6 +484,7 @@ class ScopeRun:
         return {
             "date_time": self.started.isoformat(timespec="seconds"),
             "board": self.board_id,
+            **({"array_labels": self.array_labels} if self.board_id == "TestBoard_7953" else {}),
             "scenario": self.scenario.title,
             "scenario_slug": self.scenario.slug,
             "mode": self.mode,
@@ -644,7 +647,7 @@ def save_run(run: ScopeRun, folder: Optional[Path] = None) -> Dict[str, str]:
     stem = folder / base_name(run)
     document = {
         "kind": "captest_scope_test",
-        "version": 1,
+        "version": 2 if run.board_id == "TestBoard_7953" else 1,
         "metadata": run.metadata(),
         "setup": asdict(run.setup),
         "plan": {"commands": run.plan.commands, "channel_samples": run.plan.channel_samples,
@@ -667,6 +670,9 @@ def save_run(run: ScopeRun, folder: Optional[Path] = None) -> Dict[str, str]:
     }
     json_path = stem.with_suffix(".json")
     csv_path = stem.with_suffix(".csv")
+    if run.board_id == "TestBoard_7953":
+        from .array_labels import stamp
+        stamp(document, run.array_labels, 1 if run.setup.adc <= 2 else 2)
     json_path.write_text(json.dumps(document, indent=1), encoding="utf-8")
     csv_path.write_text(samples_csv_text(run), encoding="utf-8")
     run.paths = {"json": str(json_path), "csv": str(csv_path), "folder": str(folder), "stem": str(stem)}
@@ -680,6 +686,9 @@ def load_run(path) -> ScopeRun:
     if document.get("kind") != "captest_scope_test":
         raise ScopeTestError("%s is not a CapTest scope-test file" % path.name)
     md = document["metadata"]
+    if md.get("board", "TestBoard_7953") == "TestBoard_7953":
+        if document.get("version") != 2 or "array_labels" not in document:
+            raise ScopeTestError("Obsolete: %s has no array labels. Repeat the measurement." % path.name)
     fields = dict(document["setup"])
     fields.pop("tail_frames", None)                   # 1.8.0 files: a short tail, not a group size
     fields.setdefault("warmup_frames", MIN_WARMUP_FRAMES)   # before 1.10.0 the park had at least 4 frames
@@ -694,6 +703,7 @@ def load_run(path) -> ScopeRun:
                    datetime.fromisoformat(md["date_time"]), md.get("board", "TestBoard_7953"),
                    float(md.get("vref_v", 2.5)), md.get("firmware_version", ""),
                    r_bias_ohm=md.get("r_bias_ohm"))
+    run.array_labels = md.get("array_labels", {"1": None, "2": None})
     stem = path.with_suffix("")
     run.paths = {"json": str(path), "csv": str(stem.with_suffix(".csv")), "folder": str(path.parent),
                  "stem": str(stem)}
