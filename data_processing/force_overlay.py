@@ -19,6 +19,7 @@ from constants.force import (
 )
 from constants.plotting import MAX_PLOT_SWEEPS
 from constants.ui import ROSETTE_TAB_NAME
+from data_processing.channel_selection import FORCE_X_KEY, FORCE_Z_KEY
 from data_processing.force_state import get_force_runtime_state
 
 
@@ -28,6 +29,10 @@ def apply_force_plot_zero_threshold(force_values_newtons):
     if threshold_newtons <= 0:
         return force_values_newtons
     return np.where(np.abs(force_values_newtons) <= threshold_newtons, 0.0, force_values_newtons)
+
+
+def _is_checked(checkbox) -> bool:
+    return bool(checkbox and checkbox.isChecked())
 
 
 class ForcePlotTarget(Enum):
@@ -41,8 +46,8 @@ class ForceOverlayTarget:
     viewbox: object
     x_curve_attr: str
     z_curve_attr: str
-    x_checkbox: object          # QCheckBox or None
-    z_checkbox: object          # QCheckBox or None
+    show_x_force: bool
+    show_z_force: bool
     source_widget: object       # PlotWidget to read current view range from
     update_viewbox_fn: object   # callable or None
 
@@ -65,19 +70,20 @@ class ForceOverlayMixin:
                 viewbox=self.rosette_force_viewbox,
                 x_curve_attr="_rosette_force_x_curve",
                 z_curve_attr="_rosette_force_z_curve",
-                x_checkbox=getattr(self, "rosette_force_x_checkbox", None),
-                z_checkbox=getattr(self, "rosette_force_z_checkbox", None),
+                show_x_force=_is_checked(getattr(self, "rosette_force_x_checkbox", None)),
+                show_z_force=_is_checked(getattr(self, "rosette_force_z_checkbox", None)),
                 source_widget=getattr(self, "rosette_plot_widget", None),
                 update_viewbox_fn=getattr(self, "update_rosette_force_viewbox", None),
             )
 
+        shown_keys = self.channel_selection.selected_keys()
         return ForceOverlayTarget(
             kind=ForcePlotTarget.MAIN,
             viewbox=getattr(self, "force_viewbox", None),
             x_curve_attr="_force_x_curve",
             z_curve_attr="_force_z_curve",
-            x_checkbox=getattr(self, "force_x_checkbox", None),
-            z_checkbox=getattr(self, "force_z_checkbox", None),
+            show_x_force=FORCE_X_KEY in shown_keys,
+            show_z_force=FORCE_Z_KEY in shown_keys,
             source_widget=getattr(self, "plot_widget", None),
             update_viewbox_fn=getattr(self, "update_force_viewbox", None),
         )
@@ -167,10 +173,8 @@ class ForceOverlayMixin:
         if viewbox is None:
             return
 
-        x_checkbox = target.x_checkbox
-        z_checkbox = target.z_checkbox
-        show_x_force = x_checkbox and x_checkbox.isChecked()
-        show_z_force = z_checkbox and z_checkbox.isChecked()
+        show_x_force = target.show_x_force
+        show_z_force = target.show_z_force
         x_curve_attr = target.x_curve_attr
         z_curve_attr = target.z_curve_attr
         x_curve = getattr(self, x_curve_attr, None)

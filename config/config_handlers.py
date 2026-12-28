@@ -40,10 +40,17 @@ from constants.pzt_rs import (
     PZT_RS_RS_VALUES_PER_SENSOR,
 )
 from constants.ui import MAX_PLOT_COLUMNS
+from data_processing.channel_selection import (
+    FORCE_X_KEY, FORCE_Z_KEY, ChannelDescriptor, ChannelKind,
+)
 from config.buffer_utils import validate_and_limit_sweeps_per_block
 
 
 from config.acquisition_runtime import AcquisitionRuntimeMixin
+
+
+FORCE_X_LABEL = 'X Force [N]'
+FORCE_Z_LABEL = 'Z Force [N]'
 
 
 class ConfigurationMixin(AcquisitionRuntimeMixin):
@@ -599,6 +606,13 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
 
     def _get_grouped_manual_channel_labels(self, channels):
         """Return manual channel labels with sensor placement names when layout is unambiguous."""
+        labels = {}
+        for channel, placement in self._get_grouped_manual_channel_placements(channels).items():
+            labels[channel] = "Ch0" if placement is None else f"Ch{channel}-{placement}"
+        return labels
+
+    def _get_grouped_manual_channel_placements(self, channels):
+        """Map channel -> placement letter (None for the leading ground channel)."""
         unique_channels = self._get_unique_channels_in_order(channels)
         if len(unique_channels) != len(channels):
             return {}
@@ -621,15 +635,14 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
         if not grouped_channels or len(grouped_channels) % required_channels != 0:
             return {}
 
-        labels = {}
+        placements = {}
         if use_leading_ground:
-            labels[0] = "Ch0"
+            placements[0] = None
 
         for display_index, channel in enumerate(grouped_channels):
-            placement = channel_sensor_map[display_index % required_channels]
-            labels[channel] = f"Ch{channel}-{placement}"
+            placements[channel] = channel_sensor_map[display_index % required_channels]
 
-        return labels
+        return placements
 
     def _get_array_display_channel_specs(self, repeat_count: int) -> list[dict]:
         # TestBoard firmware emits exactly one sample per route and one sweep
@@ -676,6 +689,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                             'color_slot': color_slot,
                             'array_number': array_number,
                             'adc_lane': int(lane),
+                            'kind': 'sensor',
+                            'array_id': array_number,
+                            'group_id': sensor_id,
+                            'placement': placement,
                         })
                         color_slot += 1
             return specs
@@ -692,6 +709,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                 'color_slot': color_slot,
                 'array_number': array_number,
                 'adc_lane': int(lane),
+                'kind': 'adc_lane',
+                'array_id': array_number,
+                'group_id': None,
+                'placement': None,
             })
             color_slot += 1
         return specs
@@ -760,6 +781,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                         'label': f"{sensor_id}_{placement}",
                         'sample_indices': sample_indices,
                         'color_slot': color_slot,
+                        'kind': 'sensor',
+                        'array_id': mux_num if is_pzt1 else None,
+                        'group_id': str(sensor_id),
+                        'placement': placement,
                     })
                     color_slot += 1
 
@@ -778,6 +803,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                     'label': f"Ch {channel}",
                     'sample_indices': sample_indices,
                     'color_slot': display_order,
+                    'kind': 'adc_lane',
+                    'array_id': None,
+                    'group_id': None,
+                    'placement': None,
                 })
             return specs
 
@@ -799,10 +828,15 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                         'label': f"M{mux_number}_Ch{channel}",
                         'sample_indices': sample_indices,
                         'color_slot': mux_index * max(1, len(unique_channels)) + display_order,
+                        'kind': 'mux_lane',
+                        'array_id': mux_number,
+                        'group_id': None,
+                        'placement': None,
                     })
             return specs
 
         grouped_manual_labels = self._get_grouped_manual_channel_labels(channels)
+        grouped_manual_placements = self._get_grouped_manual_channel_placements(channels)
 
         for display_order, channel in enumerate(unique_channels):
             sample_indices = []
@@ -817,6 +851,10 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                 'label': grouped_manual_labels.get(channel, f"Ch {channel}"),
                 'sample_indices': sample_indices,
                 'color_slot': display_order,
+                'kind': 'adc_lane',
+                'array_id': None,
+                'group_id': None,
+                'placement': grouped_manual_placements.get(channel),
             })
 
         return specs
@@ -1513,86 +1551,30 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
     # Channel Management
     # ========================================================================
 
-    def _reset_force_channel_checkbox_refs(self):
-        """Clear force-overlay checkbox references after the layout is rebuilt."""
-        self.force_x_checkbox = None
-        self.force_z_checkbox = None
-
     def _should_show_force_channel_checkboxes(self) -> bool:
-        """Return True when the force overlay checkboxes should be present."""
+        """Return True when the force overlay channels should be offered."""
         force_port = getattr(self, 'force_serial_port', None)
         return bool(force_port and force_port.is_open)
 
-    def _add_force_channel_checkboxes(self, start_index: int):
-        """Append force overlay checkboxes after the ADC channel checkboxes."""
+    def _force_channel_descriptors(self):
+        """Force overlay descriptors; empty unless the force port is open."""
         if not self._should_show_force_channel_checkboxes():
-            return
-
-        from PyQt6.QtWidgets import QCheckBox
-
-        checkbox_specs = [
-            ("force_x_checkbox", "X Force [N]", "red"),
-            ("force_z_checkbox", "Z Force [N]", "blue"),
+            return []
+        return [
+            ChannelDescriptor(key=FORCE_X_KEY, label=FORCE_X_LABEL, kind=ChannelKind.FORCE),
+            ChannelDescriptor(key=FORCE_Z_KEY, label=FORCE_Z_LABEL, kind=ChannelKind.FORCE),
         ]
 
-        for offset, (attribute_name, label, color) in enumerate(checkbox_specs):
-            checkbox = QCheckBox(label)
-            checkbox.setChecked(True)
-            checkbox.setStyleSheet(f"QCheckBox {{ color: {color}; }}")
-            checkbox.stateChanged.connect(self.trigger_plot_update)
-
-            position = start_index + offset
-            row = position // MAX_PLOT_COLUMNS
-            col = position % MAX_PLOT_COLUMNS
-            self.channel_checkboxes_layout.addWidget(checkbox, row, col)
-            setattr(self, attribute_name, checkbox)
-
-    def _set_force_channel_checkboxes_checked(self, checked: bool):
-        """Set both force-overlay channel toggles when they exist."""
-        if self.force_x_checkbox:
-            self.force_x_checkbox.setChecked(checked)
-        if self.force_z_checkbox:
-            self.force_z_checkbox.setChecked(checked)
-
     def update_channel_list(self):
-        """Update the channel selector checkboxes based on configured channels."""
-        # Clear existing checkboxes
-        for checkbox in self.channel_checkboxes.values():
-            checkbox.deleteLater()
-        self.channel_checkboxes.clear()
-
-        # Clear layout
-        while self.channel_checkboxes_layout.count():
-            item = self.channel_checkboxes_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._reset_force_channel_checkbox_refs()
-
-        if not self.config['channels']:
-            if hasattr(self, "update_pressure_map_timeline_controls"):
-                self.update_pressure_map_timeline_controls()
-            self.update_rosette_channel_list()
-            return
-
-        display_specs = self.get_display_channel_specs()
-
-        # Create checkboxes in a compact grid
-        for idx, spec in enumerate(display_specs):
-            from PyQt6.QtWidgets import QCheckBox
-            checkbox = QCheckBox(spec['label'])
-            checkbox.setChecked(True)  # Select all by default
-            checkbox.stateChanged.connect(self.trigger_plot_update)
-
-            row = idx // MAX_PLOT_COLUMNS
-            col = idx % MAX_PLOT_COLUMNS
-            self.channel_checkboxes_layout.addWidget(checkbox, row, col)
-
-            self.channel_checkboxes[spec['key']] = checkbox
-
-        self._add_force_channel_checkboxes(start_index=len(display_specs))
+        """Refill the Time Series channel selection model from the configured channels."""
+        descriptors = []
+        if self.config['channels']:
+            descriptors = [ChannelDescriptor.from_spec(spec) for spec in self.get_all_array_channel_specs()]
+            descriptors += self._force_channel_descriptors()
+        self.channel_selection.set_channels(descriptors)
         if hasattr(self, "update_pressure_map_timeline_controls"):
             self.update_pressure_map_timeline_controls()
-        if hasattr(self, "refresh_spectrum_package_options"):
+        if descriptors and hasattr(self, "refresh_spectrum_package_options"):
             self.refresh_spectrum_package_options()
         self.update_rosette_channel_list()
 
@@ -1630,17 +1612,6 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             col = idx % MAX_PLOT_COLUMNS
             self.rosette_channel_checkboxes_layout.addWidget(checkbox, row, col)
             self.rosette_channel_checkboxes[spec['key']] = checkbox
-
-    def select_all_channels(self):
-        """Select all channel checkboxes."""
-        for checkbox in self.channel_checkboxes.values():
-            checkbox.setChecked(True)
-        self._set_force_channel_checkboxes_checked(True)
-
-    def deselect_all_channels(self):
-        """Deselect all channel checkboxes."""
-        for checkbox in self.channel_checkboxes.values():
-            checkbox.setChecked(False)
 
     def select_all_rosette_channels(self):
         """Select all Rosette channel checkboxes."""

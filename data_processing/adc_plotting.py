@@ -22,8 +22,12 @@ from constants.plotting import (
     ROSETTE_FIXED_Y_MAX_DEFAULT_OHMS,
     ROSETTE_FIXED_Y_MIN_DEFAULT_OHMS,
 )
+from data_processing.channel_selection import FORCE_X_KEY, FORCE_Z_KEY, SECONDARY_ARRAY_ID
 from data_processing.circular_buffer import recent_window_slices, take_recent
 from data_processing.acquisition_timing import peak_envelope
+FORCE_CHANNEL_KEYS = frozenset({FORCE_X_KEY, FORCE_Z_KEY})
+
+
 class ADCPlottingMixin:
     """ADC plot snapshotting and curve rendering helpers."""
 
@@ -238,7 +242,7 @@ class ADCPlottingMixin:
         """
         for curve in self._adc_curves.values():
             curve.setData([], [])
-            self.plot_widget.removeItem(curve)
+            self._remove_curve_from_plots(curve)
         self._adc_curves.clear()
 
         rosette_curves = getattr(self, '_rosette_curves', None)
@@ -264,13 +268,80 @@ class ADCPlottingMixin:
                 viewbox.removeItem(curve)
             setattr(self, curve_attr, None)
 
+    def _time_series_plot_widgets(self):
+        """Primary plot, plus the secondary one when it has been built."""
+        secondary = getattr(self, 'plot_widget_secondary', None)
+        return [self.plot_widget] if secondary is None else [self.plot_widget, secondary]
+
+    def _plot_widget_for_spec(self, spec):
+        """Stacked layout sends the second array to the secondary plot; all else is primary."""
+        secondary = getattr(self, 'plot_widget_secondary', None)
+        is_secondary = (
+            secondary is not None
+            and self.channel_selection.is_stacked
+            and spec.get('array_id') == SECONDARY_ARRAY_ID
+        )
+        return secondary if is_secondary else self.plot_widget
+
+    @staticmethod
+    def _visible_curve_time_span(plot):
+        """(min, max) time over the plot's visible curves, from their raw samples.
+
+        Raw `xData`, not `dataBounds`: clip-to-view would hide data that sits
+        outside a stale view range, which is the case this is used for."""
+        spans = []
+        for curve in plot.listDataItems():
+            x_data = curve.xData
+            if curve.isVisible() and x_data is not None and len(x_data):
+                spans.append((np.nanmin(x_data), np.nanmax(x_data)))
+        if not spans:
+            return None
+        return min(low for low, _ in spans), max(high for _, high in spans)
+
+    def _drive_linked_time_axis(self):
+        """Keep the secondary plot's time axis on its data when the primary is empty.
+
+        The secondary X is linked to the primary's auto-range. With every primary
+        channel hidden nothing drives that range, so the secondary stays on stale
+        time and shows no data. Pin X to the secondary's span meanwhile, and hand
+        control back to auto-range once the primary has data again."""
+        secondary = getattr(self, 'plot_widget_secondary', None)
+        if secondary is None or not self.channel_selection.is_stacked:
+            return
+        if self._visible_curve_time_span(self.plot_widget) is not None:
+            if getattr(self, '_is_time_axis_pinned', False):
+                self.plot_widget.enableAutoRange(axis='x')
+                self._is_time_axis_pinned = False
+            return
+        span = self._visible_curve_time_span(secondary)
+        if span is not None:
+            self.plot_widget.setXRange(*span, padding=0)
+            self._is_time_axis_pinned = True
+
+    def _sync_legend_with_visible_curves(self):
+        """List only the channels currently drawn: hidden ones drop out of each legend.
+
+        The legend is rebuilt only when the drawn set changes (never per frame);
+        hiding a row's widgets would keep its layout space and the gaps would grow."""
+        for plot in self._time_series_plot_widgets():
+            legend = plot.getPlotItem().legend
+            if legend is None:
+                continue
+            drawn = [curve for curve in plot.listDataItems() if curve.isVisible()]
+            if drawn == [sample.item for sample, _ in legend.items]:
+                continue
+            legend.clear()
+            for curve in drawn:
+                legend.addItem(curve, curve.name())
+
+    def _remove_curve_from_plots(self, curve):
+        """Remove a curve from whichever plot holds it (a no-op for plots that do not)."""
+        for widget in self._time_series_plot_widgets():
+            widget.removeItem(curve)
+
     def _get_selected_plot_channels(self):
         """Return the set of currently selected channel keys."""
-        return {
-            channel_key
-            for channel_key, checkbox in self.channel_checkboxes.items()
-            if checkbox.isChecked()
-        }
+        return set(self.channel_selection.selected_keys() - FORCE_CHANNEL_KEYS)
 
     def _get_selected_rosette_plot_channels(self):
         """Return currently selected Rosette channel keys."""
@@ -509,11 +580,19 @@ class ADCPlottingMixin:
 
         return (2.0 * midpoint) - samples
 
-    def _get_or_create_adc_curve(self, curve_key, name, pen):
-        """Fetch an existing ADC curve or create it on first use."""
+    def _get_or_create_adc_curve(self, curve_key, name, pen, target_plot=None):
+        """Fetch an existing ADC curve or create it on first use, on `target_plot`.
+
+        A curve that sits on another plot is replaced by a fresh one here: moving
+        a live item between plots makes pyqtgraph resolve its view to the plot
+        widget while it has no parent, which raises inside Qt callbacks."""
+        target_plot = target_plot or self.plot_widget
         curve = self._adc_curves.get(curve_key)
+        if curve is not None and curve not in target_plot.listDataItems():
+            self._remove_curve_from_plots(curve)
+            curve = None
         if curve is None:
-            curve = self.plot_widget.plot([], pen=pen, name=name)
+            curve = target_plot.plot([], pen=pen, name=name)
             curve.setClipToView(True)
             self._adc_curves[curve_key] = curve
         return curve
@@ -528,9 +607,9 @@ class ADCPlottingMixin:
             self._rosette_curves[curve_key] = curve
         return curve
 
-    def _set_adc_curve_data(self, curve_key, name, pen, x_data, y_data):
+    def _set_adc_curve_data(self, curve_key, name, pen, x_data, y_data, target_plot=None):
         """Apply visibility, style, and samples to a single ADC curve."""
-        curve = self._get_or_create_adc_curve(curve_key, name, pen)
+        curve = self._get_or_create_adc_curve(curve_key, name, pen, target_plot)
         curve.setVisible(True)
         if getattr(self, '_acquisition_worker', None) is not None:
             pen = pg.mkPen(pen)
@@ -553,14 +632,14 @@ class ADCPlottingMixin:
             return
         self._plot_axis_label_signature = signature
         if getattr(self, 'device_mode', 'adc') == '555':
-            self.plot_widget.setLabel('left', 'Resistance', units='Î©')
+            left_label = ('Resistance', 'Î©')
         elif self.yaxis_units_combo.currentText() == "Voltage":
-            self.plot_widget.setLabel('left', 'Voltage', units='V')
+            left_label = ('Voltage', 'V')
         else:
-            self.plot_widget.setLabel('left', 'ADC Value', units='counts')
-
-        self.plot_widget.setLabel('bottom', 'Time', units='s')
-
+            left_label = ('ADC Value', 'counts')
+        for widget in self._time_series_plot_widgets():
+            widget.setLabel('left', left_label[0], units=left_label[1])
+            widget.setLabel('bottom', 'Time', units='s')
 
     def apply_y_axis_range(self):
         """Apply Y-axis range setting to the plot."""
@@ -572,24 +651,16 @@ class ADCPlottingMixin:
         if getattr(self, '_plot_y_range_signature', None) == signature:
             return
         self._plot_y_range_signature = signature
-        if getattr(self, 'device_mode', 'adc') == '555':
-            self.plot_widget.enableAutoRange(axis='y')
-            return
+        for widget in self._time_series_plot_widgets():
+            self._apply_y_axis_range_to(widget, mode, range_text, units_text)
 
-        range_text = self.yaxis_range_combo.currentText()
-        units_text = self.yaxis_units_combo.currentText()
-
-        if range_text == "Adaptive":
-            self.plot_widget.enableAutoRange(axis='y')
-        elif range_text == "Full-Scale":
-            if units_text == "Voltage":
-                vref = self.get_vref_voltage()
-                self.plot_widget.setYRange(0, vref, padding=0.02)
-            else:
-                max_adc_value = (2 ** adc_resolution_bits(self)) - 1
-                self.plot_widget.setYRange(0, max_adc_value, padding=0.02)
+    def _apply_y_axis_range_to(self, widget, mode, range_text, units_text):
+        if mode == '555' or range_text != "Full-Scale":
+            widget.enableAutoRange(axis='y')
+        elif units_text == "Voltage":
+            widget.setYRange(0, self.get_vref_voltage(), padding=0.02)
         else:
-            self.plot_widget.enableAutoRange(axis='y')
+            widget.setYRange(0, (2 ** adc_resolution_bits(self)) - 1, padding=0.02)
 
     def _plot_repeat_series(self, spec, color, channel_data, channel_times, repeat_count, desired_curve_keys):
         """Render each repeat as its own curve without changing existing styling."""
@@ -614,7 +685,8 @@ class ADCPlottingMixin:
                 name = f"{spec['label']}.{repeat_idx}"
                 curve_key = ("repeat", spec['key'], repeat_idx)
                 desired_curve_keys.add(curve_key)
-                self._set_adc_curve_data(curve_key, name, pen, repeat_times, repeat_data)
+                self._set_adc_curve_data(
+                    curve_key, name, pen, repeat_times, repeat_data, self._plot_widget_for_spec(spec))
 
             return True
         except Exception as e:
@@ -645,7 +717,8 @@ class ADCPlottingMixin:
             curve_key = ("single", spec['key'], 0)
 
         desired_curve_keys.add(curve_key)
-        self._set_adc_curve_data(curve_key, name, pen, channel_times, channel_data)
+        self._set_adc_curve_data(
+            curve_key, name, pen, channel_times, channel_data, self._plot_widget_for_spec(spec))
         return True
 
     def _update_rosette_timeseries_plot(self, data_array, timestamps_array, avg_sample_time_sec, max_samples_per_series):
@@ -760,7 +833,7 @@ class ADCPlottingMixin:
                 self._hide_all_rosette_curves()
                 return
 
-            display_specs = self.get_display_channel_specs()
+            display_specs = self.get_plot_channel_specs()
 
             selected_channels = self._get_selected_plot_channels()
             if not selected_channels:
@@ -821,7 +894,8 @@ class ADCPlottingMixin:
             desired_curve_keys = set()
             latest_channel_values = {}
             visible_series_count = max(1, len(selected_channels))
-            pixel_budget = max(4, int(self.plot_widget.width()) * 2)
+            widest_plot = max(int(widget.width()) for widget in self._time_series_plot_widgets())
+            pixel_budget = max(4, widest_plot * 2)
             max_samples_per_series = max(4, min(pixel_budget, MAX_TOTAL_POINTS_TO_DISPLAY // visible_series_count))
             avg_sample_time_sec = getattr(self, '_cached_avg_sample_time_sec', 0.0)
 
@@ -870,6 +944,8 @@ class ADCPlottingMixin:
                 if key not in desired_curve_keys:
                     curve.setVisible(False)
 
+            self._drive_linked_time_axis()
+            self._sync_legend_with_visible_curves()
             self._update_plot_axis_labels()
             self.apply_y_axis_range()
             self.update_555_timing_readouts(latest_channel_values)

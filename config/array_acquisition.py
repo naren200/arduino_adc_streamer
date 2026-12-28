@@ -48,7 +48,8 @@ def _identity(layout, selected, arrays, scan_order):
                 specs.append(dict(key=('sensor', f'A{array}_{sensor}', placement, channel, lane),
                        label=f'A{array}_{sensor}_{placement}', sample_indices=[index],
                        color_slot=selected.index(sensor) * len(placements) + offset,
-                       array_number=array, adc_lane=lane, sensor_id=sensor, placement=placement))
+                       array_number=array, adc_lane=lane, sensor_id=sensor, placement=placement,
+                       kind='sensor', array_id=array, group_id=sensor))
                 break
     if len(specs) != len(routes):
         raise ValueError('Routes cannot be associated with selected sensor channels')
@@ -85,10 +86,32 @@ def build_descriptor(mcu, config, layout, reported=None, context=None):
                 spi_engine=protocol_adapter(context).capture_engine(reported))
 
 
+def normalize_channel_spec(spec):
+    """Fill grouping keys on a spec saved before they existed. Existing keys win; rosette specs are left alone."""
+    if spec.get('stream') == 'rs':
+        return spec
+    key = spec.get('key') or ()
+    if key and key[0] == 'sensor' or 'sensor_id' in spec:
+        spec.setdefault('kind', 'sensor')
+        spec.setdefault('array_id', spec.get('array_number'))
+        spec.setdefault('group_id', spec.get('sensor_id', key[1] if len(key) > 1 else None))
+        spec.setdefault('placement', key[2] if len(key) > 2 else None)
+    elif key and key[0] == 'mux':
+        spec.setdefault('kind', 'mux_lane')
+        spec.setdefault('array_id', key[1])
+    else:
+        spec.setdefault('kind', 'adc_lane')
+        spec.setdefault('array_id', spec.get('array_number'))
+    for field in ('array_id', 'group_id', 'placement'):
+        spec.setdefault(field, None)
+    return spec
+
+
 def descriptor_specs(descriptor, array_id=None):
     specs = deepcopy(descriptor['channel_specs'])
     for spec in specs:
         spec['key'] = tuple(spec['key'])
+        normalize_channel_spec(spec)
     return [s for s in specs if array_id is None or s['array_number'] == array_id]
 
 

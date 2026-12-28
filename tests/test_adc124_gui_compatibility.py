@@ -207,7 +207,7 @@ def test_capture_export_and_offline_reload_keep_channel_identity(gui, tmp_path):
     gui.samples_per_sweep = 50
     gui.sweep_count = gui.buffer_write_index = 2
     descriptor = copy.deepcopy(gui.array_capture_descriptor)
-    gui.display_array_combo.setCurrentText('2')
+    gui.display_array_combo.setCurrentText('Array 2')
     assert len(gui.get_display_channel_specs()) == 25
     assert len(gui.get_acquisition_channel_specs()) == 50
     gui.dir_input.setText(str(tmp_path))

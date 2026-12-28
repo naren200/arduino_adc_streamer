@@ -1,38 +1,9 @@
 import unittest
-from unittest.mock import patch
 
 from config.config_handlers import ConfigurationMixin
-from constants.ui import MAX_PLOT_COLUMNS
-
-
-class FakeSignal:
-    def __init__(self):
-        self.connected = []
-
-    def connect(self, callback):
-        self.connected.append(callback)
-
-
-class FakeCheckbox:
-    def __init__(self, label):
-        self.label = label
-        self.checked = False
-        self.style = ""
-        self.stateChanged = FakeSignal()
-
-    def setChecked(self, checked):
-        self.checked = bool(checked)
-
-    def setStyleSheet(self, style):
-        self.style = style
-
-
-class FakeLayout:
-    def __init__(self):
-        self.widgets = []
-
-    def addWidget(self, widget, row, col):
-        self.widgets.append((widget, row, col))
+from data_processing.channel_selection import (
+    FORCE_X_KEY, FORCE_Z_KEY, ChannelKind, ChannelSelectionModel,
+)
 
 
 class FakePort:
@@ -40,63 +11,62 @@ class FakePort:
         self.is_open = is_open
 
 
-class ForceCheckboxHarness(ConfigurationMixin):
+class ForceChannelHarness(ConfigurationMixin):
     def __init__(self):
-        self.channel_checkboxes_layout = FakeLayout()
+        self.channel_selection = ChannelSelectionModel()
         self.force_serial_port = None
-        self.force_x_checkbox = None
-        self.force_z_checkbox = None
-        self.triggered = 0
+        self.config = {'channels': [0]}
 
-    def trigger_plot_update(self):
-        self.triggered += 1
+    def get_all_array_channel_specs(self):
+        return [{'key': 0, 'label': 'Ch 0', 'kind': 'adc_lane'}]
 
-
-class ForceChannelCheckboxTests(unittest.TestCase):
-    def test_add_force_channel_checkboxes_only_when_force_port_is_connected(self):
-        harness = ForceCheckboxHarness()
-
-        with patch("PyQt6.QtWidgets.QCheckBox", FakeCheckbox):
-            harness._add_force_channel_checkboxes(start_index=2)
-        self.assertEqual(harness.channel_checkboxes_layout.widgets, [])
-        self.assertIsNone(harness.force_x_checkbox)
-        self.assertIsNone(harness.force_z_checkbox)
-
-        harness.force_serial_port = FakePort(is_open=True)
-        with patch("PyQt6.QtWidgets.QCheckBox", FakeCheckbox):
-            harness._add_force_channel_checkboxes(start_index=MAX_PLOT_COLUMNS - 1)
-
-        self.assertEqual(len(harness.channel_checkboxes_layout.widgets), 2)
-        self.assertEqual(harness.channel_checkboxes_layout.widgets[0][1:], (0, MAX_PLOT_COLUMNS - 1))
-        self.assertEqual(harness.channel_checkboxes_layout.widgets[1][1:], (1, 0))
-        self.assertEqual(harness.force_x_checkbox.label, "X Force [N]")
-        self.assertEqual(harness.force_z_checkbox.label, "Z Force [N]")
-        self.assertTrue(harness.force_x_checkbox.checked)
-        self.assertTrue(harness.force_z_checkbox.checked)
-
-    def test_force_checkbox_selection_helper_toggles_both_widgets(self):
-        harness = ForceCheckboxHarness()
-        harness.force_x_checkbox = FakeCheckbox("X Force [N]")
-        harness.force_z_checkbox = FakeCheckbox("Z Force [N]")
-
-        harness._set_force_channel_checkboxes_checked(True)
-        self.assertTrue(harness.force_x_checkbox.checked)
-        self.assertTrue(harness.force_z_checkbox.checked)
-
-        harness._set_force_channel_checkboxes_checked(False)
-        self.assertFalse(harness.force_x_checkbox.checked)
-        self.assertFalse(harness.force_z_checkbox.checked)
-
-    def test_force_checkbox_refs_reset_when_layout_rebuilds(self):
-        harness = ForceCheckboxHarness()
-        harness.force_x_checkbox = FakeCheckbox("X Force [N]")
-        harness.force_z_checkbox = FakeCheckbox("Z Force [N]")
-
-        harness._reset_force_channel_checkbox_refs()
-
-        self.assertIsNone(harness.force_x_checkbox)
-        self.assertIsNone(harness.force_z_checkbox)
+    def update_rosette_channel_list(self):
+        pass
 
 
-if __name__ == "__main__":
+def force_descriptors(harness):
+    return [d for d in harness.channel_selection.descriptors if d.kind is ChannelKind.FORCE]
+
+
+class ForceChannelTests(unittest.TestCase):
+    def test_force_descriptors_only_when_force_port_is_open(self):
+        harness = ForceChannelHarness()
+        harness.update_channel_list()
+        self.assertEqual(force_descriptors(harness), [])
+
+        harness.force_serial_port = FakePort(False)
+        harness.update_channel_list()
+        self.assertEqual(force_descriptors(harness), [])
+
+        harness.force_serial_port = FakePort(True)
+        harness.update_channel_list()
+        forces = force_descriptors(harness)
+        self.assertEqual([d.key for d in forces], [FORCE_X_KEY, FORCE_Z_KEY])
+        self.assertEqual([d.label for d in forces], ['X Force [N]', 'Z Force [N]'])
+
+    def test_force_starts_selected(self):
+        harness = ForceChannelHarness()
+        harness.force_serial_port = FakePort(True)
+        harness.update_channel_list()
+        self.assertTrue(harness.channel_selection.is_selected(FORCE_X_KEY))
+        self.assertTrue(harness.channel_selection.is_selected(FORCE_Z_KEY))
+
+    def test_none_leaves_force_selected_and_all_selects_it(self):
+        harness = ForceChannelHarness()
+        harness.force_serial_port = FakePort(True)
+        harness.update_channel_list()
+        model = harness.channel_selection
+
+        model.select_none()
+        self.assertFalse(model.is_selected(0))
+        self.assertTrue(model.is_selected(FORCE_X_KEY))
+        self.assertTrue(model.is_selected(FORCE_Z_KEY))
+
+        model.set_selected(FORCE_X_KEY, False)
+        model.select_all()
+        self.assertTrue(model.is_selected(FORCE_X_KEY))
+        self.assertTrue(model.is_selected(0))
+
+
+if __name__ == '__main__':
     unittest.main()

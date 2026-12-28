@@ -3,6 +3,9 @@ import unittest
 
 import numpy as np
 
+from data_processing.channel_selection import (
+    FORCE_X_KEY, FORCE_Z_KEY, ChannelDescriptor, ChannelKind, ChannelSelectionModel,
+)
 from data_processing.force_overlay import (
     ForceOverlayMixin,
     ForcePlotTarget,
@@ -44,8 +47,12 @@ class ForceOverlayHarness(ForceOverlayMixin):
         self.is_full_view = False
         self.force_data = []
         self.force_viewbox = FakeViewBox()
-        self.force_x_checkbox = FakeCheckbox(True)
-        self.force_z_checkbox = FakeCheckbox(False)
+        self.channel_selection = ChannelSelectionModel()
+        self.channel_selection.set_channels([
+            ChannelDescriptor(FORCE_X_KEY, "X Force [N]", ChannelKind.FORCE),
+            ChannelDescriptor(FORCE_Z_KEY, "Z Force [N]", ChannelKind.FORCE),
+        ])
+        self.channel_selection.set_selected(FORCE_Z_KEY, False)
         self._force_x_curve = None
         self._force_z_curve = None
 
@@ -58,7 +65,8 @@ class ForceOverlayTests(unittest.TestCase):
 
         self.assertIs(target.viewbox, harness.force_viewbox)
         self.assertEqual(target.x_curve_attr, "_force_x_curve")
-        self.assertIs(target.x_checkbox, harness.force_x_checkbox)
+        self.assertTrue(target.show_x_force)
+        self.assertFalse(target.show_z_force)
         self.assertEqual(target.kind, ForcePlotTarget.MAIN)
 
     def test_force_plot_target_uses_rosette_overlay_on_rosette_tab(self):
@@ -72,7 +80,8 @@ class ForceOverlayTests(unittest.TestCase):
 
         self.assertIs(target.viewbox, harness.rosette_force_viewbox)
         self.assertEqual(target.x_curve_attr, "_rosette_force_x_curve")
-        self.assertIs(target.z_checkbox, harness.rosette_force_z_checkbox)
+        self.assertFalse(target.show_x_force)
+        self.assertTrue(target.show_z_force)
         self.assertEqual(target.kind, ForcePlotTarget.ROSETTE)
 
     def test_time_window_uses_trailing_capture_window_before_wrap(self):

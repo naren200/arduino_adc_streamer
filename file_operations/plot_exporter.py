@@ -7,6 +7,8 @@ Handles plot image export operations.
 from datetime import datetime
 from pathlib import Path
 
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtWidgets import QMessageBox
 from pyqtgraph.exporters import ImageExporter
 
@@ -32,10 +34,7 @@ class PlotExporterMixin:
         image_path = directory / f"{filename}_{timestamp}.png"
 
         try:
-            # Export plot as image
-            exporter = ImageExporter(self.plot_widget.plotItem)
-            exporter.parameters()['width'] = PLOT_EXPORT_WIDTH  # High resolution
-            exporter.export(str(image_path))
+            self._render_time_series_image().save(str(image_path))
 
             self.log_status(f"Plot image saved to {image_path}")
             QMessageBox.information(
@@ -47,3 +46,29 @@ class PlotExporterMixin:
         except Exception as e:
             self.log_status(f"ERROR: Failed to save plot image - {e}")
             QMessageBox.critical(self, "Save Error", f"Failed to save plot image:\n{e}")
+
+    def _render_time_series_image(self) -> QImage:
+        """Render the visible Time Series plots, stacked top to bottom when two are shown."""
+        plots = [widget for widget in self._time_series_plot_widgets() if widget.isVisibleTo(self)]
+        images = [self._render_plot_image(widget) for widget in plots or [self.plot_widget]]
+        if len(images) == 1:
+            return images[0]
+        combined = QImage(
+            max(image.width() for image in images),
+            sum(image.height() for image in images),
+            QImage.Format.Format_ARGB32,
+        )
+        combined.fill(Qt.GlobalColor.white)
+        painter = QPainter(combined)
+        top = 0
+        for image in images:
+            painter.drawImage(0, top, image)
+            top += image.height()
+        painter.end()
+        return combined
+
+    @staticmethod
+    def _render_plot_image(widget) -> QImage:
+        exporter = ImageExporter(widget.plotItem)
+        exporter.parameters()['width'] = PLOT_EXPORT_WIDTH  # High resolution
+        return exporter.export(toBytes=True)

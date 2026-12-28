@@ -43,6 +43,7 @@ class CaptureCacheMixin:
 
             self.plot_widget.removeItem(self.adc_legend)
             self.adc_legend = self.plot_widget.addLegend(offset=(10, 10))
+            self._reset_secondary_plot()
 
             self.plot_widget.setXRange(0, 1, padding=0)
             self.plot_widget.setYRange(0, 1, padding=0)
@@ -69,6 +70,15 @@ class CaptureCacheMixin:
             )
             self.log_status("Data cleared - plot reset to initial state")
             self.cleanup_capture_cache(block=False)
+
+    def _reset_secondary_plot(self):
+        """Return the stacked plot for array 2 to its initial empty state."""
+        secondary = getattr(self, 'plot_widget_secondary', None)
+        if secondary is None:
+            return
+        secondary.setYRange(0, 1, padding=0)
+        secondary.enableAutoRange()
+        secondary.setLabel('left', 'ADC Value', units='counts')
 
     def _delete_capture_cache_files(self, archive_path, block_timing_path, cache_dir_path):
         """Delete cache files and remove the cache directory when empty."""
