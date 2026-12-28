@@ -4,6 +4,8 @@ Binary Data Processor Mixin
 Handles processing of binary ADC data blocks from Arduino.
 """
 
+
+from diagnostics import diagnostic
 import time
 import csv
 
@@ -100,7 +102,7 @@ class BinaryProcessorMixin:
                 samples_per_sweep = self.get_effective_samples_per_sweep()
                 
                 if samples_per_sweep == 0:
-                    self.log_status("ERROR: Invalid configuration, samples_per_sweep is 0")
+                    diagnostic(self, 'error', "ERROR: Invalid configuration, samples_per_sweep is 0")
                     return
                 
                 # Initialize numpy buffers if not done or if config changed - THREAD SAFE
@@ -112,7 +114,7 @@ class BinaryProcessorMixin:
                         self.processed_data_buffer = np.zeros((self.MAX_SWEEPS_BUFFER, samples_per_sweep), dtype=np.float32)
                         self.sweep_timestamps_buffer = np.zeros(self.MAX_SWEEPS_BUFFER, dtype=np.float64)
                         self.buffer_write_index = 0
-                        self.log_status(f"Initialized numpy buffers: {self.MAX_SWEEPS_BUFFER} sweeps × {samples_per_sweep} samples")
+                        diagnostic(self, 'debug', f"Initialized numpy buffers: {self.MAX_SWEEPS_BUFFER} sweeps × {samples_per_sweep} samples")
                     elif self.processed_data_buffer is None or self.processed_data_buffer.shape != self.raw_data_buffer.shape:
                         self.processed_data_buffer = np.zeros_like(self.raw_data_buffer, dtype=np.float32)
                 
@@ -122,7 +124,7 @@ class BinaryProcessorMixin:
                 
                 # Verify the total samples is a multiple of samples_per_sweep
                 if total_samples % samples_per_sweep != 0:
-                    self.log_status(f"WARNING: Block has {total_samples} samples, not a multiple of {samples_per_sweep}. Block may be corrupted.")
+                    diagnostic(self, 'warning', f"WARNING: Block has {total_samples} samples, not a multiple of {samples_per_sweep}. Block may be corrupted.")
                     # Process only complete sweeps, discard partial data
                     total_samples = (total_samples // samples_per_sweep) * samples_per_sweep
                 
@@ -130,7 +132,7 @@ class BinaryProcessorMixin:
                 sweeps_in_block = total_samples // samples_per_sweep
                 if self._debug_capture_blocks_seen < 10:
                     self._debug_capture_blocks_seen += 1
-                    self.log_status(
+                    diagnostic(self, 'debug',
                         f"Capture block {self._debug_capture_blocks_seen}: total_samples={total_samples}, "
                         f"samples_per_sweep={samples_per_sweep}, sweeps_in_block={sweeps_in_block}, "
                         f"avg_dt_us={avg_sample_time_us}"
@@ -197,7 +199,7 @@ class BinaryProcessorMixin:
                     with self.buffer_lock:
                         if not hasattr(self, 'first_sweep_timestamp_us'):
                             self.first_sweep_timestamp_us = int(sweep_timestamps_us[0])
-                            self.log_status(
+                            diagnostic(self, 'debug',
                                 f"First sweep timestamp initialized: {self.first_sweep_timestamp_us} µs (wrap-safe)"
                             )
 
@@ -205,6 +207,7 @@ class BinaryProcessorMixin:
                     self._device_timeline = DeviceTimeline()
                 sweep_timestamps_sec = self._device_timeline.extend(sweep_timestamps_us)
 
+                force_source_samples = block_samples_array.copy()
                 ghost_calibration_was_pending = bool(
                     hasattr(self, 'is_pzt_ghost_calibration_pending')
                     and self.is_pzt_ghost_calibration_pending()
@@ -241,23 +244,18 @@ class BinaryProcessorMixin:
                 if hasattr(self, 'process_pressure_force_block'):
                     try:
                         self.process_pressure_force_block(
-                            block_samples_array,
+                            force_source_samples,
                             sweep_timestamps_sec,
                             first_sweep_id=int(self.sweep_count) - int(sweeps_in_block),
                             avg_sample_time_us=float(avg_sample_time_us),
                         )
                     except Exception as exc:
-                        self.log_status(f"WARNING: Force Display processing unavailable: {exc}")
+                        diagnostic(self, 'warning', f"WARNING: Force Display processing unavailable: {exc}")
 
                 ghost_calibration_completed = bool(
                     hasattr(self, 'maybe_finalize_pzt_ghost_calibration')
                     and self.maybe_finalize_pzt_ghost_calibration()
                 )
-
-                # PZT_Decay_Calc receives the same canonical values as the other
-                # views once the startup ghost baseline is available.
-                if hasattr(self, 'process_pzt_decay_block') and not ghost_calibration_was_pending:
-                    self.process_pzt_decay_block(block_samples_array, sweep_timestamps_sec)
 
                 # --- Enqueue archive write (handled by background ArchiveWriterThread) ---
                 if store_capture_data and getattr(self, '_archive_writer', None):
@@ -281,18 +279,6 @@ class BinaryProcessorMixin:
                 # GUI thread (queued Qt signal connection).
                 if store_capture_data:
                     now = time.time()
-                    if (
-                        hasattr(self, 'update_force_calibration_live_reading_from_selected_source')
-                        and getattr(self, 'force_calibration_state', None) is not None
-                        and getattr(self.force_calibration_state, 'is_capturing', False)
-                        and now - getattr(self, '_last_force_calibration_update_time', 0.0) >= PLOT_UPDATE_INTERVAL_SEC
-                    ):
-                        self._last_force_calibration_update_time = now
-                        try:
-                            self.update_force_calibration_live_reading_from_selected_source()
-                        except Exception as exc:
-                            self.log_status(f"WARNING: Force calibration live update unavailable: {exc}")
-
                     if (
                         (
                             not hasattr(self, 'should_update_live_timeseries_display')
@@ -389,7 +375,7 @@ class BinaryProcessorMixin:
                     self.update_timing_display()
 
             except Exception as e:
-                self.log_status(f"ERROR: Failed to process binary block - {e}")
+                diagnostic(self, 'error', f"ERROR: Failed to process binary block - {e}")
 
     def _enqueue_received_archive(self, timestamps, block):
         if self._archive_writer.enqueue(timestamps, block):
@@ -398,7 +384,7 @@ class BinaryProcessorMixin:
             from PyQt6.QtCore import QTimer
             self._archive_stop_requested = True
             self._capture_incomplete_reason = self._archive_writer.get_status_snapshot().get('last_error') or 'Archive queue overrun'
-            self.log_status(f'Capture incomplete: {self._capture_incomplete_reason}')
+            diagnostic(self, 'error', f'Capture incomplete: {self._capture_incomplete_reason}', status='Capture incomplete. See log for details.')
             QTimer.singleShot(0, self.stop_capture)
 
     def _maybe_log_slow_timeseries_redraw(
@@ -422,10 +408,8 @@ class BinaryProcessorMixin:
             return
         self._last_slow_timeseries_log_time = now
 
-        self.log_status(
-            "TimeSeries redraw slow: "
+        diagnostic(self, 'warning', "TimeSeries redraw slow: "
             f"main={main_plot_ms:.1f}ms, force={force_plot_ms:.1f}ms, total={total_ms:.1f}ms, "
             f"block_sweeps={sweeps_in_block}, samples_per_sweep={samples_per_sweep}, "
-            f"sweep_count={int(getattr(self, 'sweep_count', 0))}"
-        )
+            f"sweep_count={int(getattr(self, 'sweep_count', 0))}")
 

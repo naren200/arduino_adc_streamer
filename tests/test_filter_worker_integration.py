@@ -238,13 +238,14 @@ class FilterWorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(len(harness.adc_filter_worker.submissions), 1)
 
     def test_worker_error_disables_filtering(self):
-        harness = FilterWorkerHarness()
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = FilterWorkerHarness()
 
-        harness.on_adc_filter_worker_error("boom")
+            harness.on_adc_filter_worker_error("boom")
 
-        self.assertFalse(harness.filtering_enabled)
-        self.assertEqual(harness.filter_last_error, "boom")
-        self.assertIn("live ADC filtering disabled", harness.logged[-1])
+            self.assertFalse(harness.filtering_enabled)
+            self.assertEqual(harness.filter_last_error, "boom")
+            self.assertIn("live ADC filtering disabled", diagnostic_logs.output[-1])
 
     def test_spectrum_source_state_uses_raw_buffer_on_spectrum_tab(self):
         harness = FilterWorkerHarness()

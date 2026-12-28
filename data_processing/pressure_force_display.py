@@ -9,18 +9,14 @@ from typing import Hashable
 
 import numpy as np
 
-from constants.pzt_force import PZT_FORCE_DEFAULT_SETTINGS, PZT_FORCE_PIC_COULOMB_TO_COULOMB
+from pzt_force_engine.profiles import PZT_FORCE_DEFAULT_SETTINGS
 from constants.shear import SHEAR_SENSOR_POSITIONS
-from data_processing.normal_force_calculator import NormalForceCalculator
+from pzt_force_engine.decomposition.normal import NormalForceCalculator
 from data_processing.pressure_map_array_generator import PressureMapArrayForcePackage, PressureMapArrayGenerator
 from data_processing.pressure_map_geometry import PressureMapGeometry
-from data_processing.pzt_force_calculation import (
-    PztForceChannelIntegrator,
-    PztForceStepResult,
-    pzt_capacitance_to_farads,
-    pzt_capacitance_value_for_position,
-)
-from data_processing.shear_detector import ShearDetector, ShearResult
+from pzt_force_engine.decomposition.shear import ShearDetector, ShearResult
+from pzt_force_engine import create_engine, EngineConfig, ForceSettings, TimingPolicy, ObservationBatch, RouteIdentity
+from pzt_force_engine.spatial.force_layers import ForceLayer, reconcile_layers, clear_layers
 
 
 _FORCE_FRAME_IDS = count(1)
@@ -28,14 +24,6 @@ _FORCE_FRAME_IDS = count(1)
 # Layer bookkeeping tolerance in newtons.  Far below the display noise floor
 # (~2.5 mN with default settings) so it only absorbs float round-off.
 _FORCE_LAYER_EPSILON_N = 1e-12
-
-
-@dataclass(slots=True)
-class ForceLayer:
-    """One loading increment recorded with the exact shape that painted it."""
-
-    shape: np.ndarray            # normalized |jerk| grid, peak == 1.0
-    remaining_force_n: float     # magnitude, always >= 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,27 +62,16 @@ class ForceMapArrayResult:
 
 @dataclass(slots=True)
 class _ForcePackageState:
-    channel_states: dict[str, PztForceChannelIntegrator]
+    session: object
     accumulated_force_grid_n: np.ndarray
     force_layers: list[ForceLayer] = field(default_factory=list)
-    normal_force_n: float = 0.0
-    shear_x_n: float = 0.0
-    shear_y_n: float = 0.0
+    normal_force_n: float = 0.
+    shear_x_n: float = 0.
+    shear_y_n: float = 0.
     shear_result: ShearResult | None = None
-    applied_load_n: float = 0.0
+    applied_load_n: float = 0.
     applied_polarity: int = 0
-    has_force_activity: bool = False
-    # Package-wide stuck-force fail-safe bookkeeping (section 3.2 of the
-    # natural-reset plan): a continuous quiet run tracked across observations,
-    # independent of any single channel's own event state.
-    quiet_since_s: float | None = None
-    previous_observation_timestamp_s: float | None = None
-    # Latched positions whose own event concluded with a recommended reset
-    # (natural zero or fallback). ``PztForceStepResult.reset_recommended`` is
-    # only true for the one step the event ends on, so staggered channels
-    # (one still active while another already concluded) need this to
-    # survive until the whole package can reset coherently.
-    pending_reset_positions: set[str] = field(default_factory=set)
+    last_result: object = None
 
 
 class PressureForceDisplayEngine:
@@ -108,7 +85,18 @@ class PressureForceDisplayEngine:
     ) -> None:
         self.geometry = geometry
         self._provided_settings = dict(settings or {})
+        self.calibration = None
+        if self._provided_settings.get("sensor_params_snapshot"):
+            import json
+            from pzt_force_engine.boards.testboard_7953.v1.sensor_params import parse_sensor_params
+            self.calibration = parse_sensor_params(json.loads(self._provided_settings["sensor_params_snapshot"]),
+                                                   source_path=self._provided_settings.get("sensor_params_path"))
+
         self.settings = {**PZT_FORCE_DEFAULT_SETTINGS, **self._provided_settings}
+        from pzt_force_engine.registry import resolve_backend
+        backend = resolve_backend(str(self.settings.get("board_id", "pcb17")),
+                                  str(self.settings.get("board_backend_version", "v1")))
+        self.absolute_voltage = backend.absolute_voltage
         self.normal_force_calculator = normal_force_calculator or NormalForceCalculator(geometry.sensor_spacing_mm)
         self.shear_detector = shear_detector or ShearDetector()
         self.pressure_map_array_generator = pressure_map_array_generator or PressureMapArrayGenerator(geometry=geometry)
@@ -182,126 +170,56 @@ class PressureForceDisplayEngine:
 
         for raw_id, voltages in package_centered_voltage_v.items():
             sensor_id = str(raw_id).strip().upper()
-            if not all(position in voltages for position in SHEAR_SENSOR_POSITIONS):
-                raise ValueError(f"force-display package {sensor_id} is missing a PZT position")
-            package = self._packages.setdefault(sensor_id, self._new_package_state())
-            calibration = (channel_calibration or {}).get(sensor_id, {})
-            observation_timestamp: float | None = None
-            for position in SHEAR_SENSOR_POSITIONS:
-                state = package.channel_states[position]
-                timestamp = self._per_channel_value(timestamps_s, sensor_id, position)
-                if timestamp is None:
-                    raise ValueError("force-display channel timestamp is required")
-                step = state.process_centered_sample(
-                    float(voltages[position]), float(timestamp),
-                    leak_dt_s=self._per_channel_value(leak_dt_s, sensor_id, position),
-                    pre_sample_decay_dt_s=self._per_channel_value(pre_sample_decay_dt_s, sensor_id, position),
-                )
-                if step.reset_recommended:
-                    package.pending_reset_positions.add(position)
-                observation_timestamp = (
-                    float(timestamp) if observation_timestamp is None
-                    else max(observation_timestamp, float(timestamp))
-                )
-
-            # Suppress the final channel-local transition entirely.  A package
-            # reset is one coherent operation, not five nonlinear corrections.
-            if any(state.active for state in package.channel_states.values()):
-                package.quiet_since_s = None
-                package.has_force_activity = True
-            elif package.quiet_since_s is None:
-                package.quiet_since_s = observation_timestamp
-
-            dt_s = 0.0
-            if package.previous_observation_timestamp_s is not None:
-                dt_s = max(0.0, observation_timestamp - package.previous_observation_timestamp_s)
-            package.previous_observation_timestamp_s = observation_timestamp
-
-            if self._package_event_complete(package):
-                self.reset_package(sensor_id)
-                continue
-            if self._package_stuck_decay_due(package, observation_timestamp) and self._apply_package_stuck_decay(package, dt_s):
-                self.reset_package(sensor_id)
-                continue
-
-            # The channel integrators are the only physical integrators.
-            # Package Normal/Shear are derived from their current accumulated
-            # state, never accumulated a second time.
-            current_forces = {
-                position: package.channel_states[position].accumulated_force_n * float(calibration.get(position, 1.0))
-                for position in SHEAR_SENSOR_POSITIONS
-            }
-            shear = self.shear_detector.detect(current_forces)
-            normal = self.normal_force_calculator.compute(shear.residual)
-            package.normal_force_n = normal.total_force
-            package.shear_x_n = shear.b_lr
-            package.shear_y_n = shear.b_tb
-            package.shear_result = shear
-
+            values = np.array([[float(voltages[p]) for p in SHEAR_SENSOR_POSITIONS]])
+            times = np.array([[self._per_channel_value(timestamps_s,sensor_id,p) for p in SHEAR_SENSOR_POSITIONS]])
+            def timing(value):
+                if value is None:
+                    return None
+                return np.array([[self._per_channel_value(value,sensor_id,p) or 0. for p in SHEAR_SENSOR_POSITIONS]])
+            self.process_package_batch(sensor_id,values,times,leak_dt_s=timing(leak_dt_s),
+                                       pre_sample_decay_dt_s=timing(pre_sample_decay_dt_s),centered=True)
         self._last_sample_id = sample_id
         return True
 
-    def apply_jerk_shapes(self, package_displays) -> None:
-        """Reconcile each package's layer stack with its current Normal load.
+    def process_package_batch(self,sensor_id,values,times,*,leak_dt_s=None,pre_sample_decay_dt_s=None,
+                              centered=False,sequence_start=None,routes=None,off_s=None,timing_source="explicit",
+                              acquisition_signature=None):
+        package = self._packages.get(sensor_id)
+        if package is None:
+            package = self._new_package_state()
+            self._packages[sensor_id] = package
+        array = int(sensor_id[1]) if sensor_id.startswith(("A1_","A2_")) else 1
+        routes = routes or tuple(RouteIdentity("",array,sensor_id,p,0,i) for i,p in enumerate(SHEAR_SENSOR_POSITIONS))
+        result = package.session.process(ObservationBatch(values,times,routes,units="volts",connected_s=leak_dt_s,
+                                                        pre_sample_s=pre_sample_decay_dt_s,off_s=off_s,centered=centered,
+                                                        sequence_start=sequence_start,timing_source=timing_source,
+                                                        acquisition_signature=acquisition_signature))
+        if package.last_result is not None and package.last_result.generation != result.generation:
+            clear_layers(package)
+        package.last_result = result
+        if len(values) and result.normal_force_n is not None:
+            package.normal_force_n = float(result.normal_force_n[-1,0])
+            package.shear_x_n = float(result.shear_lr_n[-1,0])
+            package.shear_y_n = float(result.shear_tb_n[-1,0])
+            package.shear_result = result.shear_vector()
+        return result
 
-        ``package_displays`` are the current Jerk display results.  This method
-        intentionally consumes their exact grids rather than invoking a
-        ``PressureMapGenerator`` of its own.  Loading records a new layer with
-        the current normalized Jerk shape; unloading removes previously stored
-        layers so release cancels the raster pixel-for-pixel and never paints
-        with a release shape of its own.
-        """
-        for package_display in package_displays:
-            sensor_id = str(getattr(package_display, "sensor_id", "")).strip().upper()
-            package = self._packages.get(sensor_id)
-            if package is None:
-                continue
-            current_normal = float(package.normal_force_n)
-            polarity = 0 if current_normal == 0.0 else (1 if current_normal > 0.0 else -1)
+    def zero(self):
+        for package in self._packages.values():
+            package.session.zero()
+            if np.isfinite(package.normal_force_n):
+                package.normal_force_n = package.shear_x_n = package.shear_y_n = 0.
+            package.shear_result = None
+            clear_layers(package)
 
-            # A sign crossing ends the old event: its layers are removed with
-            # their stored shapes before the new polarity starts loading.
-            if polarity and package.applied_polarity and polarity != package.applied_polarity:
-                self._clear_layers(package)
+    def prepare(self):
+        self._new_package_state().session.prepare()
 
-            delta_load = abs(current_normal) - package.applied_load_n
-            if delta_load > _FORCE_LAYER_EPSILON_N:
-                shape = self._normalized_jerk_shape(package_display, package)
-                if shape is None:
-                    # No usable Jerk shape: the unapplied load persists as the
-                    # difference from ``applied_load_n`` until one arrives.
-                    continue
-                top = package.force_layers[-1] if package.force_layers else None
-                if top is not None and np.array_equal(top.shape, shape):
-                    # Slow monotonic loading must not grow the stack by one
-                    # layer per render frame.
-                    top.remaining_force_n += delta_load
-                else:
-                    package.force_layers.append(ForceLayer(shape, delta_load))
-                package.accumulated_force_grid_n += shape * delta_load
-                package.applied_load_n += delta_load
-            elif delta_load < -_FORCE_LAYER_EPSILON_N:
-                # Unloading needs no current Jerk shape; it drains stored
-                # layers LIFO so the exact loading shapes are subtracted.
-                remove = -delta_load
-                while remove > _FORCE_LAYER_EPSILON_N and package.force_layers:
-                    layer = package.force_layers[-1]
-                    take = min(layer.remaining_force_n, remove)
-                    package.accumulated_force_grid_n -= layer.shape * take
-                    layer.remaining_force_n -= take
-                    package.applied_load_n -= take
-                    remove -= take
-                    if layer.remaining_force_n <= _FORCE_LAYER_EPSILON_N:
-                        package.force_layers.pop()
-                if not package.force_layers:
-                    # Hard zero kills float residue: full unload is exact black.
-                    package.accumulated_force_grid_n = np.zeros_like(package.accumulated_force_grid_n)
-                    package.applied_load_n = 0.0
-
-            if polarity:
-                package.applied_polarity = polarity
-            elif package.applied_load_n <= _FORCE_LAYER_EPSILON_N:
-                package.applied_polarity = 0
+    def apply_jerk_shapes(self, package_displays):
+        for display in package_displays:
+            package = self._packages.get(str(getattr(display,"sensor_id","")).strip().upper())
+            if package is not None and np.isfinite(package.normal_force_n):
+                reconcile_layers(package,package.normal_force_n,self._normalized_jerk_shape(display,package))
 
     @staticmethod
     def _normalized_jerk_shape(package_display, package: _ForcePackageState) -> np.ndarray | None:
@@ -325,9 +243,23 @@ class PressureForceDisplayEngine:
 
     @staticmethod
     def _clear_layers(package: _ForcePackageState) -> None:
-        package.force_layers.clear()
-        package.accumulated_force_grid_n = np.zeros_like(package.accumulated_force_grid_n)
-        package.applied_load_n = 0.0
+        clear_layers(package)
+
+    def quality_reasons(self):
+        return tuple(sorted({reason for package in self._packages.values() if package.last_result is not None
+                             for reason in package.last_result.quality_reasons}))
+
+    def recording_provenance(self):
+        from pzt_force_engine.serialization import metadata_record
+        configurations, packages = {}, {}
+        for identity, package in self._packages.copy().items():
+            result = package.last_result
+            if result is None:
+                continue
+            configuration_hash = result.provenance["config_hash"]
+            configurations.setdefault(configuration_hash, metadata_record(result.provenance))
+            packages[identity] = {"config_hash": configuration_hash, "generation": result.generation}
+        return {"configurations": configurations, "packages": packages}
 
     def package_results(self) -> list[ForceMapPackageResult]:
         return [
@@ -358,35 +290,21 @@ class PressureForceDisplayEngine:
         )
 
     def _new_package_state(self) -> _ForcePackageState:
-        off_mux = self.settings.get("off_mux_rleak_ohm") if self.settings.get("off_mux_leak_enabled") else None
-        states = {
-            position: PztForceChannelIntegrator(
-                capacitance_f=pzt_capacitance_to_farads(
-                    pzt_capacitance_value_for_position(self._provided_settings, position),
-                    str(self.settings["capacitance_unit"]),
-                ),
-                rleak_ohm=float(self.settings["rleak_ohm"]),
-                d33_c_per_n=float(self.settings["d33_pc_per_n"]) * PZT_FORCE_PIC_COULOMB_TO_COULOMB,
-                noise_threshold_v=float(self.settings["noise_threshold_v"]),
-                off_mux_rleak_ohm=None if off_mux in (None, "") else float(off_mux),
-                # The package engine is the only thing allowed to zero a
-                # channel's accumulator; each channel still runs its own
-                # event machine and reports whether a reset is due.
-                self_reset_enabled=False,
-                force_zero_band_fraction=float(self.settings["force_zero_band_fraction"]),
-                force_zero_band_min_n=float(self.settings["force_zero_band_min_n"]),
-                force_zero_min_event_peak_n=float(self.settings["force_zero_min_event_peak_n"]),
-                quiet_hold_release_fraction=float(self.settings["quiet_hold_release_fraction"]),
-                quiet_hold_clear_s=float(self.settings["quiet_hold_clear_s"]),
-            ) for position in SHEAR_SENSOR_POSITIONS
-        }
-        return _ForcePackageState(
-            states,
-            np.zeros(
-                (self._y_coordinates_mm.size, self._x_coordinates_mm.size),
-                dtype=np.float64,
-            ),
-        )
+        config = EngineConfig(timing=TimingPolicy("continuous"),force=ForceSettings.from_mapping(self._provided_settings),
+                              sensor_spacing_mm=float(self.geometry.sensor_spacing_mm),
+                              board_id=str(self.settings.get("board_id","pcb17")),
+                              board_backend_version=str(self.settings.get("board_backend_version","v1")),
+                              shear_reference=str(self.settings.get("shear_reference","zero_reference")),
+                              event_policy=str(self.settings.get("event_policy","reference")),
+                              smoothing_window_samples=int(self.settings.get("smoothing_window_samples",6)))
+        live_calibration = self.calibration
+        if self.settings.get("sensor_params_source_changed"):
+            live_calibration = None
+        session = create_engine(config,calibration=live_calibration if config.board_id == "testboard_7953" else None,outputs=("force",))
+        state = _ForcePackageState(session,np.zeros((self._y_coordinates_mm.size,self._x_coordinates_mm.size)))
+        if self.absolute_voltage:
+            state.normal_force_n = state.shear_x_n = state.shear_y_n = float("nan")
+        return state
 
     def _local_grid_coordinates(self) -> tuple[np.ndarray, np.ndarray]:
         """Build only static geometry coordinates; never rasterize a Force map."""
@@ -405,71 +323,6 @@ class PressureForceDisplayEngine:
             "C": (0.0, 0.0), "L": (-spacing, 0.0), "R": (spacing, 0.0),
             "T": (0.0, spacing), "B": (0.0, -spacing),
         }
-
-    @staticmethod
-    def _package_event_complete(package: _ForcePackageState) -> bool:
-        """Return whether every channel is quiet and resolved (natural/fallback).
-
-        Gated on ``has_force_activity`` so a package that has never seen any
-        force never "completes" (that would spuriously reset the channel
-        integrators' timestamp/init bookkeeping on every idle sample). A
-        channel that never accumulated any residual force trivially counts as
-        resolved; every channel that still holds residual force must be
-        latched in ``pending_reset_positions`` (its own event concluded with
-        a recommended reset, possibly several samples ago for a staggered
-        channel).
-        """
-        if not package.has_force_activity:
-            return False
-        states = package.channel_states
-        if any(state.active for state in states.values()):
-            return False
-        for position, state in states.items():
-            if state.accumulated_force_n == 0.0:
-                continue
-            if position not in package.pending_reset_positions:
-                return False
-        return True
-
-    def _package_stuck_decay_due(self, package: _ForcePackageState, observation_timestamp: float | None) -> bool:
-        """Return whether the package-wide stuck-force fail-safe should engage.
-
-        Mirrors the per-channel definition in
-        :class:`~data_processing.pzt_force_calculation.PztForceChannelIntegrator`
-        (section 3.2 of the natural-reset plan), evaluated across all five
-        channels: no channel active, quiet for at least the configured hold
-        time, and at least one channel still nonzero (defense in depth: any
-        residual class, however small, must eventually resolve).
-        """
-        if not bool(self.settings.get("stuck_force_failsafe_enabled", True)):
-            return False
-        if package.quiet_since_s is None or observation_timestamp is None:
-            return False
-        states = package.channel_states
-        if any(state.active for state in states.values()):
-            return False
-        hold_s = max(
-            float(self.settings["stuck_force_quiet_hold_s"]),
-            float(self.settings["quiet_hold_clear_s"]),
-        )
-        if (observation_timestamp - package.quiet_since_s) < hold_s:
-            return False
-        return any(state.accumulated_force_n != 0.0 for state in states.values())
-
-    def _apply_package_stuck_decay(self, package: _ForcePackageState, dt_s: float) -> bool:
-        """Decay all five channel accumulators by the same factor.
-
-        Returns whether every channel is now within the zero-band floor, in
-        which case the caller performs one coherent ``reset_package``.
-        """
-        tau_s = float(self.settings["stuck_force_decay_tau_s"])
-        # A list comprehension (not a generator passed to all()) so every
-        # channel is decayed even after one is already within the band.
-        within_band = [
-            state.decay_toward_zero(dt_s, tau_s)
-            for state in package.channel_states.values()
-        ]
-        return all(within_band)
 
     @staticmethod
     def _per_channel_value(value, sensor_id: str, position: str):

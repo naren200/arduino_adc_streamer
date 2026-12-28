@@ -8,6 +8,7 @@ and renders them on stacked, X-linked plots.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import csv
 import json
 from datetime import datetime
@@ -40,7 +41,7 @@ from PyQt6.QtWidgets import (
 from pyqtgraph.exporters import ImageExporter
 
 from constants.plotting import PLOT_COLORS, PLOT_EXPORT_WIDTH
-from constants.pzt_force import (
+from pzt_force_engine.profiles import (
     PZT_FORCE_CAPACITANCE_UNITS,
     PZT_FORCE_DEFAULT_SETTINGS,
     PZT_FORCE_MUX_TIMING_MODES,
@@ -128,8 +129,7 @@ class AnalysisPanelMixin:
         try:
             save_settings_payload(self._get_last_analysis_settings_path(), self._serialize_analysis_settings())
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not save Analysis settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not save Analysis settings: {exc}")
 
     def load_last_analysis_settings(self):
         try:
@@ -168,8 +168,7 @@ class AnalysisPanelMixin:
                     self.analysis_state["visible_force_labels"] = visible_force
                 self._apply_analysis_settings_to_widgets()
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Warning: could not load Analysis settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load Analysis settings: {exc}")
 
     def create_analysis_tab(self) -> QWidget:
         tab = QWidget()
@@ -301,6 +300,13 @@ class AnalysisPanelMixin:
 
         pzt_force_group = QGroupBox("PZT Force Settings")
         pzt_force_layout = QGridLayout(pzt_force_group)
+        self.analysis_shear_reference_combo = QComboBox()
+        self.analysis_shear_reference_combo.addItem("Zero baseline","zero_reference")
+        self.analysis_shear_reference_combo.addItem("Center sensor","center_reference")
+        self.analysis_shear_reference_combo.currentIndexChanged.connect(self.on_analysis_settings_changed)
+        pzt_force_layout.addWidget(QLabel("Shear reference:"),9,0)
+        pzt_force_layout.addWidget(self.analysis_shear_reference_combo,9,1,1,3)
+
         pzt_force_layout.addWidget(QLabel("Center Cpzt:"), 0, 0)
         self.analysis_pzt_center_capacitance_spin = QDoubleSpinBox()
         self.analysis_pzt_center_capacitance_spin.setRange(1e-9, 1e12)
@@ -378,13 +384,14 @@ class AnalysisPanelMixin:
 
         pzt_force_layout.addWidget(QLabel("Connected:"), 3, 2)
         self.analysis_pzt_mux_connected_ms_spin = QDoubleSpinBox()
-        self.analysis_pzt_mux_connected_ms_spin.setRange(0.001, 1e9)
+        self.analysis_pzt_mux_connected_ms_spin.setRange(0.0, 1e9)
         self.analysis_pzt_mux_connected_ms_spin.setDecimals(3)
         self.analysis_pzt_mux_connected_ms_spin.setSuffix(" ms")
+        self.analysis_pzt_mux_connected_ms_spin.setSpecialValueText("Not set")
         self.analysis_pzt_mux_connected_ms_spin.setValue(
-            float(PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"]) * 1000.0
+            float(PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"] or 0.0) * 1000.0
         )
-        self.analysis_pzt_mux_connected_ms_spin.valueChanged.connect(self.on_analysis_settings_changed)
+        self.analysis_pzt_mux_connected_ms_spin.valueChanged.connect(self.on_analysis_pzt_mux_timing_changed)
         pzt_force_layout.addWidget(self.analysis_pzt_mux_connected_ms_spin, 3, 3)
 
         self.analysis_pzt_off_mux_leak_check = QCheckBox("Off-MUX leak")
@@ -625,6 +632,9 @@ class AnalysisPanelMixin:
             self.analysis_normal_check.setChecked(bool(overlays.get("normal", False)))
             self.analysis_integration_check.setChecked(bool(overlays.get("integration", False)))
             pzt_force = state.get("pzt_force", {})
+            if hasattr(self,"analysis_shear_reference_combo"):
+                self.analysis_shear_reference_combo.setCurrentIndex(max(0,self.analysis_shear_reference_combo.findData(pzt_force.get("shear_reference","zero_reference"))))
+
             self.analysis_pzt_force_check.setChecked(bool(pzt_force.get("enabled", False)))
             legacy_capacitance = pzt_force.get("capacitance_value", PZT_FORCE_DEFAULT_SETTINGS["capacitance_value"])
             self.analysis_pzt_center_capacitance_spin.setValue(float(pzt_force.get("center_capacitance_value", legacy_capacitance)))
@@ -637,7 +647,7 @@ class AnalysisPanelMixin:
             self.analysis_pzt_noise_k_spin.setValue(float(pzt_force.get("noise_sigma_multiplier", PZT_FORCE_DEFAULT_SETTINGS["noise_sigma_multiplier"])))
             self._set_analysis_pzt_mux_timing_mode(str(pzt_force.get("mux_timing_mode", PZT_FORCE_DEFAULT_SETTINGS["mux_timing_mode"])))
             self.analysis_pzt_mux_connected_ms_spin.setValue(
-                float(pzt_force.get("mux_connected_time_s", PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"])) * 1000.0
+                float(pzt_force.get("mux_connected_time_s") or 0.0) * 1000.0
             )
             self.analysis_pzt_off_mux_leak_check.setChecked(bool(pzt_force.get("off_mux_leak_enabled", False)))
             off_mux_rleak = pzt_force.get("off_mux_rleak_ohm", PZT_FORCE_DEFAULT_SETTINGS["off_mux_rleak_ohm"])
@@ -724,7 +734,12 @@ class AnalysisPanelMixin:
         if mode == "continuous":
             text = "Continuous leak uses full sample-to-sample dt."
         elif mode == "manual":
-            text = f"Manual leak exposure {self.analysis_pzt_mux_connected_ms_spin.value():.3f} ms."
+            connected_ms = self.analysis_pzt_mux_connected_ms_spin.value()
+            text = (
+                f"Manual leak exposure {connected_ms:.3f} ms."
+                if connected_ms > 0.0
+                else "Enter the board's sensor-connected time for this capture."
+            )
         elif mode == "infer_from_total_sample_rate":
             text = "Infers leak exposure as 1 / total sample rate."
         else:
@@ -826,8 +841,7 @@ class AnalysisPanelMixin:
             self.save_last_analysis_settings()
         except Exception as exc:
             self._set_analysis_status_text(f"Analysis load failed: {exc}")
-            if hasattr(self, "log_status"):
-                self.log_status(f"Analysis load failed: {exc}")
+            diagnostic(self, 'error', f"Analysis load failed: {exc}", status='Analysis load failed. See log for details.')
             QMessageBox.warning(self, "Analysis Load Failed", str(exc))
 
     def _rebuild_analysis_channel_checks(self):
@@ -888,6 +902,11 @@ class AnalysisPanelMixin:
             "integration": bool(self.analysis_integration_check.isChecked()),
         }
         self.analysis_state["pzt_force"] = {
+            **self.analysis_state.get("pzt_force",{}),
+            "shear_reference": self.analysis_shear_reference_combo.currentData() if hasattr(self,"analysis_shear_reference_combo") else "zero_reference",
+            "board_backend_version": "v1",
+            "algorithm_version": "1",
+
             "enabled": bool(self.analysis_pzt_force_check.isChecked()),
             "center_capacitance_value": float(self.analysis_pzt_center_capacitance_spin.value()),
             "outer_capacitance_value": float(self.analysis_pzt_outer_capacitance_spin.value()),
@@ -898,7 +917,11 @@ class AnalysisPanelMixin:
             "quiet_duration_s": float(self.analysis_pzt_quiet_duration_spin.value()),
             "noise_sigma_multiplier": float(self.analysis_pzt_noise_k_spin.value()),
             "mux_timing_mode": self._analysis_pzt_mux_timing_mode(),
-            "mux_connected_time_s": float(self.analysis_pzt_mux_connected_ms_spin.value()) / 1000.0,
+            "mux_connected_time_s": (
+                float(self.analysis_pzt_mux_connected_ms_spin.value()) / 1000.0
+                if self.analysis_pzt_mux_connected_ms_spin.value() > 0.0
+                else None
+            ),
             "mux_connected_time_source": str(self.analysis_pzt_mux_timing_status.text()),
             "off_mux_leak_enabled": bool(self.analysis_pzt_off_mux_leak_check.isChecked()),
             "off_mux_rleak_ohm": (
@@ -957,6 +980,7 @@ class AnalysisPanelMixin:
             self.save_last_analysis_settings()
             self._set_analysis_status_text(f"PZT baseline calculated for {len(estimates)} channels.")
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "PZT Baseline Failed", str(exc))
             self._set_analysis_status_text(f"PZT baseline failed: {exc}")
 
@@ -1041,8 +1065,7 @@ class AnalysisPanelMixin:
             return
         self._analysis_load_state = AnalysisLoadState.ERROR
         self._set_analysis_status_text(f"Analysis prepare failed: {message}")
-        if hasattr(self, "log_status"):
-            self.log_status(f"Analysis prepare failed: {message}")
+        diagnostic(self, 'error', f"Analysis prepare failed: {message}")
 
     def _apply_analysis_curve_pen(self, group, key, curve, color):
         """Reassign the curve pen only when its colour actually changed."""
@@ -1419,6 +1442,7 @@ class AnalysisPanelMixin:
                 self.log_status(f"Analysis CSV exported: {path}")
                 self.log_status(f"Analysis metadata exported: {metadata_path}")
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "Analysis Export Failed", str(exc))
             self._set_analysis_status_text(f"Analysis export failed: {exc}")
 
@@ -1469,6 +1493,7 @@ class AnalysisPanelMixin:
                     self.log_status(f"Analysis plot image saved to {path}")
             QMessageBox.information(self, "Analysis Images", message + "\n" + "\n".join(str(path) for path in saved_paths))
         except Exception as exc:
+            diagnostic(self, "warning", "analysis_panel: operation or cleanup failed")
             QMessageBox.warning(self, "Analysis Image Export Failed", str(exc))
             self._set_analysis_status_text(f"Analysis image export failed: {exc}")
 

@@ -47,7 +47,7 @@ class ADCConnectionStateTests(unittest.TestCase):
         self.assertEqual(connected.connect_button_text, "Disconnect ADC")
         self.assertTrue(connected.configure_enabled)
         self.assertFalse(connected.port_selection_enabled)
-        self.assertEqual(disconnected.connect_button_text, "Auto-connect ADC")
+        self.assertEqual(disconnected.connect_button_text, "Connect ADC")
         self.assertFalse(disconnected.configure_enabled)
         self.assertTrue(disconnected.port_selection_enabled)
 

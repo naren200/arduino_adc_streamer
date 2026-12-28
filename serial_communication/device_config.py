@@ -6,21 +6,34 @@ Loads adc_devices.json and matches configured devices against live COM ports.
 
 from __future__ import annotations
 
-import json
 import os
+from diagnostics import diagnostic
 
-import serial.tools.list_ports
+from serial_communication.device_registry import DeviceRegistry
+from serial_communication.device_types import DeviceRole, ScannedPort, ScanResult, entry_matches, parse_vid_pid
+from serial_communication.port_scanner import find_absent_devices, list_ports, scan_ports
 
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "adc_devices.json")
+DEVICE_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "adc_devices.json")
 
 
 def load_device_config() -> dict:
     """Load adc_devices.json; returns empty config on any error."""
     try:
-        with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        return DeviceRegistry(DEVICE_CONFIG_PATH).load()
+    except ValueError:
+        diagnostic(None, 'warning', f'Could not load device discovery configuration: {DEVICE_CONFIG_PATH}; using defaults')
         return {"auto_connect": True, "adc_devices": [], "force_devices": []}
+
+
+def scan_configured_devices() -> ScanResult:
+    """Live ports classified against the saved devices, plus saved devices not plugged in."""
+    config = load_device_config()
+    ports = list_ports()
+    return ScanResult(scan_ports(config, ports), find_absent_devices(config, ports))
+
+
+def scan_configured_ports() -> list[ScannedPort]:
+    return scan_configured_devices().live
 
 
 def find_device_port(
@@ -35,22 +48,16 @@ def find_device_port(
     physical port. Returns ``(port_device, matched_entry)`` for the first
     hit, or ``(None, None)`` if nothing found.
     """
-    ports = list(serial.tools.list_ports.comports())
+    ports = list_ports()
     for dev in device_list:
-        try:
-            want_vid = int(dev["vid"], 16)
-            want_pid = int(dev["pid"], 16)
-        except (ValueError, TypeError, KeyError):
+        if parse_vid_pid(dev) is None:
+            diagnostic(None, 'warning', 'Ignoring invalid VID/PID in device discovery configuration')
             continue
-        want_sn = dev.get("serial_number")
         for p in ports:
             if exclude_port is not None and p.device == exclude_port:
                 continue
-            if p.vid != want_vid or p.pid != want_pid:
-                continue
-            if want_sn is not None and p.serial_number != want_sn:
-                continue
-            return p.device, dev
+            if entry_matches(dev, p):
+                return p.device, dev
     return None, None
 
 
@@ -61,13 +68,6 @@ def connected_port_name(serial_port) -> str | None:
     return None
 
 
-def find_adc_port(*, exclude_port: str | None = None) -> tuple[str | None, dict | None]:
-    """Return the first matching ADC device port from config."""
-    cfg = load_device_config()
-    return find_device_port(cfg.get("adc_devices", []), exclude_port=exclude_port)
-
-
-def find_force_port(*, exclude_port: str | None = None) -> tuple[str | None, dict | None]:
-    """Return the first matching Force device port from config."""
-    cfg = load_device_config()
-    return find_device_port(cfg.get("force_devices", []), exclude_port=exclude_port)
+def find_role_port(role: DeviceRole, *, exclude_port: str | None = None) -> tuple[str | None, dict | None]:
+    """Return the first matching device port for `role` from config."""
+    return find_device_port(load_device_config().get(role.config_key, []), exclude_port=exclude_port)

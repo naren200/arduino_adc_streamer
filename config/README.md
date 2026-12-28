@@ -108,7 +108,7 @@ plot-update debouncing.
 - `get_supported_array_operation_modes()` / `get_selected_array_operation_mode()` /
   `update_array_mode_options()` — resolve and sync the PZT/PZR/PZT_RS mode combo box.
 - `update_array_acquisition_inputs_visibility()` — show/hide PZT/PZR sequence inputs for Array MCUs.
-- `_parse_sensor_numbers(text, prefix)` — parse a comma-separated sensor number list into IDs
+- `config.sensor_selection.parse_sensor_numbers(text, prefix)` — parse a comma-separated sensor number list into IDs
   like `PZT1`.
 - `get_effective_channels_selection(require_non_empty=False)` — resolve the active channel list
   from either the manual Channels Sequence box or PZT/PZR sensor selectors via the active sensor

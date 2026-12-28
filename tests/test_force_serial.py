@@ -58,13 +58,15 @@ class ForceSerialTests(unittest.TestCase):
         self.assertTrue(any(message.startswith("Resetting load cell baseline") for message in harness.logged))
 
     def test_reset_load_cell_warns_when_disconnected(self):
-        harness = ForceSerialHarness()
-        harness.force_serial_port = None
+        with self.assertLogs("adc_streamer", level="DEBUG") as diagnostic_logs:
+            harness = ForceSerialHarness()
+            harness.force_serial_port = None
 
-        harness.reset_force_load_cell()
+            harness.reset_force_load_cell()
 
-        self.assertEqual(harness.reset_calls, 0)
-        self.assertIn("WARNING: Connect the force sensor before resetting the load cell", harness.logged)
+            self.assertEqual(harness.reset_calls, 0)
+            self.assertTrue(any("Connect the force sensor before resetting the load cell" in msg for msg in diagnostic_logs.output))
+            self.assertFalse(any("WARNING" in msg for msg in harness.logged))
 
 
 if __name__ == "__main__":

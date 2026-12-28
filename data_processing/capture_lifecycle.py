@@ -6,6 +6,8 @@ Owns capture start/stop/finish flow and closely related lifecycle resets.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import csv
 import time
 from datetime import datetime
@@ -19,7 +21,8 @@ from constants.force import FORCE_CALIBRATION_SAMPLES
 from constants.pzt_rs import PZT_RS_RS_UNITS_LABEL
 from data_processing.archive_writer import ArchiveWriterThread
 from data_processing.force_state import get_force_runtime_state
-from data_processing.adc_mux_timing import adc_mux_timing_log, calculate_adc_mux_timing_for_acquisition
+from pzt_force_engine.boards.pcb17.v1.timing import adc_mux_timing_log
+from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 
 
 class CaptureLifecycleMixin:
@@ -78,10 +81,10 @@ class CaptureLifecycleMixin:
             del self._device_timeline
         if hasattr(self, 'first_sweep_timestamp_us'):
             if log_timestamp_clear:
-                self.log_status(f"Clearing first_sweep_timestamp_us (was {self.first_sweep_timestamp_us} µs)")
+                diagnostic(self, 'debug', f"Clearing first_sweep_timestamp_us (was {self.first_sweep_timestamp_us} µs)")
             delattr(self, 'first_sweep_timestamp_us')
         elif log_timestamp_clear:
-            self.log_status("first_sweep_timestamp_us already cleared")
+            diagnostic(self, 'debug', "first_sweep_timestamp_us already cleared")
 
         self.timing_state.reset(self._build_empty_timing_data())
 
@@ -231,7 +234,7 @@ class CaptureLifecycleMixin:
             self.log_status(f"Archive opened: {self._archive_path}")
         except Exception as e:
             self._archive_writer = None
-            self.log_status(f"WARNING: Could not open archive file: {e}")
+            diagnostic(self, 'warning', f"WARNING: Could not open archive file: {e}")
 
         try:
             self._block_timing_file = open(timing_path, 'w', encoding='utf-8', newline='')
@@ -241,13 +244,14 @@ class CaptureLifecycleMixin:
                 tw.writerow(["sample_count", "samples_per_sweep", "sweeps_in_block", "avg_dt_us", "block_start_us", "block_end_us", "mcu_gap_us"])
                 self._block_timing_file.flush()
             except Exception:
+                diagnostic(self, "warning", "capture_lifecycle: operation or cleanup failed")
                 pass
             if self._block_timing_path:
-                self.log_status(f"Block timing opened: {self._block_timing_path}")
+                diagnostic(self, 'debug', f"Block timing opened: {self._block_timing_path}")
         except Exception as e:
             self._block_timing_file = None
             self._block_timing_path = None
-            self.log_status(f"WARNING: Could not open block timing file: {e}")
+            diagnostic(self, 'warning', f"WARNING: Could not open block timing file: {e}")
 
         self.is_capturing = True
         self._capture_host_start = time.perf_counter()
@@ -257,7 +261,7 @@ class CaptureLifecycleMixin:
             self._start_acquisition_pipeline()
         except Exception as exc:
             self._capture_incomplete_reason = str(exc)
-            self.log_status(f'Capture could not start: {exc}')
+            diagnostic(self, 'error', f'Capture could not start: {exc}', status='Capture could not start. See log for details.')
             self.on_capture_finished()
             return
         if hasattr(self, "update_analysis_availability"):
@@ -303,7 +307,7 @@ class CaptureLifecycleMixin:
         )
 
         if not success:
-            self.log_status("WARNING: Stop command not acknowledged; halting locally")
+            diagnostic(self, 'error', "WARNING: Stop command not acknowledged; halting locally")
             if getattr(self, '_acquisition_worker', None) is not None:
                 self._capture_incomplete_reason = getattr(self, '_capture_incomplete_reason', None) or 'Stop was not acknowledged'
 
@@ -349,11 +353,11 @@ class CaptureLifecycleMixin:
             avg_sample_time = sum(timing.arduino_sample_times) / len(timing.arduino_sample_times)
             total_rate = 1000000.0 / avg_sample_time if avg_sample_time > 0 else 0
             outcome = 'Capture incomplete' if getattr(self, '_capture_incomplete_reason', None) else 'Capture complete'
-            self.log_status(f"{outcome} - Sample interval: {avg_sample_time:.2f} µs, Total rate: {total_rate:.2f} Hz")
+            diagnostic(self, 'debug', f"{outcome} - Sample interval: {avg_sample_time:.2f} µs, Total rate: {total_rate:.2f} Hz")
 
         if timing.buffer_gap_times:
             avg_gap = sum(timing.buffer_gap_times) / len(timing.buffer_gap_times)
-            self.log_status(f"Average block gap: {avg_gap:.2f} ms ({len(timing.buffer_gap_times)} blocks)")
+            diagnostic(self, 'debug', f"Average block gap: {avg_gap:.2f} ms ({len(timing.buffer_gap_times)} blocks)")
 
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
@@ -379,7 +383,7 @@ class CaptureLifecycleMixin:
             try:
                 self.reprocess_filtered_buffer()
             except Exception as exc:
-                self.log_status(f"WARNING: failed to rebuild filtered ADC buffer after capture: {exc}")
+                diagnostic(self, 'error', f"WARNING: failed to rebuild filtered ADC buffer after capture: {exc}")
 
         self.update_plot()
 
@@ -404,31 +408,35 @@ class CaptureLifecycleMixin:
                     f"{self._archive_path} ({snapshot.get('written_sweeps', 0)} sweeps written so far)"
                 )
         except Exception as exc:
-            self.log_status(f"WARNING: Failed to finalize archive save request: {exc}")
+            diagnostic(self, 'error', f"WARNING: Failed to finalize archive save request: {exc}")
 
         try:
             if self._block_timing_file:
                 try:
                     self._block_timing_file.flush()
                 except Exception:
+                    diagnostic(self, "warning", "capture_lifecycle: operation or cleanup failed")
                     pass
                 try:
                     self._block_timing_file.close()
                 except Exception:
+                    diagnostic(self, "warning", "capture_lifecycle: operation or cleanup failed")
                     pass
-                self.log_status(f"Block timing saved: {self._block_timing_path}")
+                diagnostic(self, 'debug', f"Block timing saved: {self._block_timing_path}")
         except Exception:
+            diagnostic(self, "warning", "capture_lifecycle: operation or cleanup failed")
             pass
 
         self.log_status(f"Capture finished. Total sweeps: {self.sweep_count}, Total samples: {total_samples}, Force samples: {force_samples}")
         if getattr(self, '_capture_incomplete_reason', None):
-            self.statusBar().showMessage(f'Capture incomplete: {self._capture_incomplete_reason}')
+            diagnostic(self, 'error', f'Capture incomplete: {self._capture_incomplete_reason}')
+            self.log_status('Capture incomplete. See log for details.')
+            self.statusBar().showMessage('Capture incomplete. See log for details.')
 
     def set_controls_enabled(self, enabled: bool):
         """Enable or disable configuration controls."""
         self._acquisition_controls_enabled = enabled
         self.port_combo.setEnabled(enabled and not self.serial_port)
-        self.refresh_ports_btn.setEnabled(enabled and not self.serial_port)
 
         self.vref_combo.setEnabled(enabled)
         self.osr_combo.setEnabled(enabled)

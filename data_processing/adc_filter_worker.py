@@ -6,6 +6,7 @@ Background worker for latest-only ADC display filtering.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import queue
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -37,6 +38,7 @@ class ADCFilterWorkerThread(QThread):
                     pass
             self._queue.put_nowait(payload)
         except Exception:
+            diagnostic(self, 'warning', 'adc_filter_worker.submit: caught exception')
             pass
 
     def run(self):
@@ -93,6 +95,7 @@ class ADCFilterWorkerThread(QThread):
                     "filtered_block": filtered_block,
                 })
             except Exception as exc:
+                diagnostic(self, 'error', 'adc_filter_worker.run: caught exception')
                 self.error_occurred.emit(str(exc))
 
     def stop(self):
@@ -105,4 +108,5 @@ class ADCFilterWorkerThread(QThread):
                     pass
             self._queue.put_nowait(None)
         except Exception:
+            diagnostic(self, 'warning', 'adc_filter_worker.stop: caught exception')
             pass

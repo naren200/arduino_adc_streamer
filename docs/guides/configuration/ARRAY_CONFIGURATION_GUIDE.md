@@ -104,6 +104,11 @@ Only PZT acquisition is available. Choose **Physical Arrays** (1, 2, or both)
 and enter one PZT-number list, such as `6,1`. Both arrays receive that same list.
 No channel-number or PZR selection is shown.
 
+The firmware defaults to the `lpspi` SPI engine. The GUI sends no `spiengine`
+command, so configuration preserves the firmware selection and records the
+engine reported by status. An explicit `spiengine blocking*` or `spiengine dma*`
+command while stopped overrides it until another engine command or board restart.
+
 ADC Configuration offers **Voltage Reference** (2.5 V or 5 V input span) and
 **SPI CLK** in MHz (0.1-30, default 20). Clocks above 20 MHz are experimental;
 the recorded clock is requested Hz, not a measured SCLK. Gain and OSR are hidden.
@@ -119,6 +124,18 @@ Sweeps per block is fixed internally to 1 and hidden.
 Edit that JSON value to use `array` or `interleaved` and restart; there is no GUI
 scan-order setting. Invalid values prevent configuration. Configure sends the
 board-specific commands and requires a complete matching firmware status reply.
+
+Pressure Map board presets and last-used settings only affect the Pressure Map
+tab; they do not configure the MCU. Configuration starts by sending `mode PZT*`;
+the current TestBoard_7953 firmware responds with `#OK PZT`. If this command
+fails, check the status log for acknowledgement or serial error details. The
+separate TestBoard_7953 CapTest firmware reports the same MCU name but rejects
+`mode PZT` with `#NOT_OK PZT`. To distinguish it, disconnect the GUI and send
+`status*` using a serial terminal: CapTest reports
+`# capstatus firmware=TestBoard_7953_CapTest ...`. If it is installed, restore
+production firmware as described in the [CapTest firmware README](../../../Arduino_Sketches/TestBoard_7953_CapTest/README.md),
+then reconnect and retry Configure. A rejection alone does not prove which
+firmware is installed.
 
 The shared **Display Array** selector defaults to 1 for both-array captures.
 It remains enabled during acquisition and changes the Time Series, Spectrum,
@@ -155,12 +172,16 @@ to 5 us and accept 0..1000 us; zero retains the firmware switching guards.
 settling and disables the independent delay field. Vmid parking at startup/stop/failure is
 mandatory even when optional Vmid sampling is off.
 
+Select **Scan order** in the GUI: **ADC (array sequential)** or **MUX (shared
+settling)**. Changing it requires Configure again before capture; the control
+locks during capture and the recording retains its selected order.
+
 All parameter defaults, bounds, labels and policies live in
-`config/boards/profiles/testboard_adc124.json`. Edit `scan_order.default` to
-`adc` (array sequential) or `mux` (shared address settling), `spi_engine.default`
-to `blocking`, `dma` or `lpspi`, and `spi_frame.default` to `burst` or `single`.
-These three parameters are config-file-only, like the 7953 scan order. Restart
-after editing JSON. Requested SPI clock is limited to 8–16 MHz; voltage scaling
+`config/boards/profiles/testboard_adc124.json`; `scan_order.default` selects the
+initial GUI choice (`adc`). SPI engine and framing remain config-file-only:
+edit `spi_engine.default` to `blocking`, `dma` or `lpspi`, and `spi_frame.default`
+to `burst` or `single`. Restart after editing JSON.
+Requested SPI clock is limited to 8–16 MHz; voltage scaling
 is fixed at 3.3 V / 12 bits. Reconnect restores profile defaults.
 
 Each array contains PZT1, PZT3, PZT5, PZT6 and PZT7 (25 channels per array).
@@ -188,7 +209,7 @@ Hardware validation for this GUI integration remains pending:
 1. Connect, Configure each array and both arrays, and compare status for sensor
    delay 5 us with VMID following, then explicit VMID delays 0/1/5 us. Change
    sensor delay and confirm follow mode tracks it while explicit mode stays fixed.
-2. Restart with each JSON scan order and engine. Test full and sparse PZT7 routes
+2. Select each GUI scan order and restart with each JSON engine. Test full and sparse PZT7 routes
    and repeats 1/3. Apply distinct known voltages to verify channel identity and
    fixed 3.3 V scaling; measure actual SCLK when checking frequency.
 3. Capture while switching Display Array. Stop, disconnect, export and reload;

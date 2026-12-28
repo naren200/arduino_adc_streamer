@@ -107,10 +107,16 @@ def configure(service, request):
                                     settings.requested['sweeps_per_block'])
     acknowledgement = context.mode.definition['configuration']['acknowledgement']
     for name, value in command_plan(request):
-        success, _ = service._send_command_and_wait_ack(f'{name} {value}', value if acknowledgement == 'echo' else None)
+        success, received = service._send_command_and_wait_ack(f'{name} {value}', value if acknowledgement == 'echo' else None)
         if not success:
             result.success = False
-            result.messages.append(f'Configuration command failed: {name} {value}')
+            if acknowledgement == 'bare' and received is not None:
+                detail = f'device rejected command (#NOT_OK {received})'
+            elif received is not None:
+                detail = f'failed acknowledgement argument: {received!r}'
+            else:
+                detail = 'no acknowledgement, rejection without details, or disconnected'
+            result.messages.append(f'Configuration command failed: {name} {value} ({detail})')
             break
         result.messages.append(f'Set {name}: {value}')
     return result

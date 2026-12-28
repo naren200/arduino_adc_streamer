@@ -6,6 +6,7 @@ Provides UI for selecting and editing named 5-channel sensor layouts and array c
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -644,6 +645,7 @@ class SensorPanelMixin:
         try:
             self._collect_array_layout_editor_data()
         except ValueError as e:
+            diagnostic(self, 'warning', f'Sensor layout validation: {e}')
             self._set_array_mux_warning(f"Warning: {str(e)}")
             return
         self._set_array_mux_warning("")
@@ -906,6 +908,7 @@ class SensorPanelMixin:
             self.log_status(f"Saved sensor configuration: {self.active_sensor_config_name}")
         except ValueError as e:
             self._set_array_mux_warning(f"Warning: {str(e)}")
+            diagnostic(self, 'warning', f'Sensor configuration save rejected: {e}')
             self.sensor_status_label.setText(f"Error: {str(e)}")
 
     def _save_channel_layout_from_editor(self):
@@ -953,6 +956,7 @@ class SensorPanelMixin:
         try:
             normalized = self._build_normalized_sensor_config_from_editor()
         except ValueError as exc:
+            diagnostic(self, 'warning', f'Sensor editor validation: {exc}')
             self._set_array_mux_warning(f"Warning: {str(exc)}")
             if require_valid:
                 raise

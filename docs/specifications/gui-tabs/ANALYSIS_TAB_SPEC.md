@@ -56,7 +56,7 @@ Analysis is disabled while runtime acquisition is active and re-enabled after ca
 
 ## PZT Force
 
-Calculated PZT force is implemented outside the GUI in `data_processing/pzt_force_calculation.py`, with defaults in `constants/pzt_force.py`, so the calculation can be reused by future app sections.
+Calculated PZT force is implemented outside the GUI in `pzt_force_engine.integration.events`, with numerical defaults, unit choices, and timing-mode choices in `pzt_force_engine.profiles`. Consumers import these directly.
 
 The calculation:
 
@@ -140,7 +140,7 @@ If none of these sources is available, calculated PZT force must show an actiona
 Add the following persisted settings under the existing `pzt_force` settings object:
 
 - `mux_timing_mode`: `"auto"` by default. Supported values: `"auto"`, `"manual"`, `"infer_from_total_sample_rate"`, and `"continuous"`.
-- `mux_connected_time_s`: manual leak exposure per sample, default `0.030` seconds.
+- `mux_connected_time_s`: manual leak exposure per sample, default `null` (unset). There is no board-independent connected-time default. Manual mode requires an explicit positive duration for the board and capture; the input displays `Not set` until supplied. Existing saved manual values remain supported.
 - `mux_connected_time_source`: diagnostic string written at calculation time, not edited directly by the user.
 - `off_mux_leak_enabled`: default `false`.
 - `off_mux_rleak_ohm`: disconnected/off-MUX leak resistance, default blank or `null`.

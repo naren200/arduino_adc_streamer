@@ -21,6 +21,13 @@
       "pid": "0x0483",
       "serial_number": "20330160",
       "baudrate": 460800
+    },
+    {
+      "name": "MCU: TestBoard_7953",
+      "vid": "0x16C0",
+      "pid": "0x0483",
+      "serial_number": "20321350",
+      "baudrate": 115200
     }
   ],
   "force_devices": [

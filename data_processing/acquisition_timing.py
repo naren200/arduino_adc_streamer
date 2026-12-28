@@ -1,6 +1,15 @@
 """Device timeline and common policy for missing received measurements."""
 import numpy as np
 
+from constants.acquisition import (
+    ACQUISITION_ENVELOPE_MIN_SEGMENT_POINTS,
+    ACQUISITION_GAP_MIN_INTERVAL_SEC,
+    ACQUISITION_GAP_PERIOD_MULTIPLIER,
+    DEVICE_TIMESTAMP_MASK,
+    DEVICE_TIMESTAMP_MAX_INTERVAL_US,
+)
+from constants.plotting import MICROSECONDS_PER_SECOND
+
 
 class DeviceRestart(RuntimeError):
     pass
@@ -14,7 +23,7 @@ class DeviceTimeline:
     high-rate protocol and interrupts the capture rather than splicing a restart.
     No host/device clock subtraction is used.
     """
-    def __init__(self, max_interval_us=60_000_000):
+    def __init__(self, max_interval_us=DEVICE_TIMESTAMP_MAX_INTERVAL_US):
         self.last = None
         self.elapsed_us = 0
         self.max_interval_us = max_interval_us
@@ -24,13 +33,13 @@ class DeviceTimeline:
         if not values.size:
             return np.empty(0, dtype=np.float64)
         previous = values[0] if self.last is None else self.last
-        deltas = np.diff(np.concatenate(([previous], values))) & 0xFFFFFFFF
+        deltas = np.diff(np.concatenate(([previous], values))) & DEVICE_TIMESTAMP_MASK
         if np.any(deltas > self.max_interval_us) or np.any(deltas[1:] == 0) or (self.last is not None and deltas[0] == 0):
             raise DeviceRestart("device timestamp restarted, moved backwards or has an ambiguous long gap; capture interrupted")
         extended = self.elapsed_us + np.cumsum(deltas, dtype=np.int64)
         self.elapsed_us = int(extended[-1])
         self.last = int(values[-1])
-        return extended.astype(np.float64) / 1e6
+        return extended.astype(np.float64) / MICROSECONDS_PER_SECOND
 
 
 def gap_indices(times, *, previous=None, nominal=None):
@@ -46,7 +55,8 @@ def gap_indices(times, *, previous=None, nominal=None):
     positives = deltas[deltas > 0]
     if nominal is None:
         nominal = float(np.median(positives)) if positives.size else 0.0
-    return np.flatnonzero(deltas > max(10e-6, 3 * nominal))
+    return np.flatnonzero(deltas > max(ACQUISITION_GAP_MIN_INTERVAL_SEC,
+                                      ACQUISITION_GAP_PERIOD_MULTIPLIER * nominal))
 
 
 def peak_envelope(times, values, budget, *, nominal=None):
@@ -63,7 +73,7 @@ def peak_envelope(times, values, budget, *, nominal=None):
     out_x, out_y = [], []
     for start, end in zip(boundaries[:-1], boundaries[1:]):
         count = end - start
-        segment_budget = max(4, int(budget * count / len(x)))
+        segment_budget = max(ACQUISITION_ENVELOPE_MIN_SEGMENT_POINTS, int(budget * count / len(x)))
         if count > segment_budget:
             bins = max(1, (segment_budget - 2) // 2)
             edges = np.linspace(start, end, bins + 1, dtype=int)

@@ -4,6 +4,7 @@ Force Serial Communication Mixin
 Handles force sensor connection workflow and GUI coordination.
 """
 
+from diagnostics import diagnostic
 from PyQt6.QtWidgets import QMessageBox
 from PyQt6.QtCore import QTimer
 
@@ -16,7 +17,9 @@ from serial_communication.force_connection_state import (
     ForceConnectionState,
     build_force_disconnected_view_state,
 )
-from serial_communication.device_config import connected_port_name, find_force_port
+from serial_communication.device_config import connected_port_name, find_role_port
+from serial_communication.device_types import DeviceRole
+from serial_communication.port_scanner import parse_port_label, select_port_in_combo
 from serial_communication.force_session import ForceSessionController
 
 
@@ -28,6 +31,7 @@ class ForceSerialMixin:
         self.force_port_combo.setEnabled(view_state.port_selection_enabled)
         if hasattr(self, "force_reset_btn") and self.force_reset_btn is not None:
             self.force_reset_btn.setEnabled(view_state.reset_button_enabled)
+        self.refresh_serial_controls()
 
     def _sync_force_transport_state(self):
         """Mirror controller-owned transport objects on the GUI for existing callers."""
@@ -51,10 +55,8 @@ class ForceSerialMixin:
             return
 
         port_label = state.selected_port_text or "force port"
-        self.log_status(
-            f"WARNING: No force data received from {port_label} after connect. "
-            "Plotting will stay empty until the device streams serial data."
-        )
+        diagnostic(self, 'warning', f"WARNING: No force data received from {port_label} after connect. "
+            "Plotting will stay empty until the device streams serial data.", device_role='force')
     
     def toggle_force_connection(self):
         """Connect or disconnect from the force sensor serial port."""
@@ -64,36 +66,25 @@ class ForceSerialMixin:
             self.disconnect_force_serial()
 
     def _toggle_force_connection(self):
-        """Main button handler: auto-connect when disconnected, disconnect when connected."""
+        """Main button handler: connect the selected port when disconnected, disconnect when connected."""
         if self.force_conn_state == ForceConnectionState.CONNECTED:
             self.disconnect_force_serial()
         elif self.force_conn_state == ForceConnectionState.DISCONNECTED:
-            self._auto_connect_force()
-
-    def _show_force_connect_menu(self):
-        force_state = getattr(self, "force_conn_state", ForceConnectionState.DISCONNECTED)
-        if force_state != ForceConnectionState.DISCONNECTED:
-            return
-        btn = self._force_arrow_btn
-        pos = btn.mapToGlobal(btn.rect().bottomLeft())
-        self._force_connect_menu.exec(pos)
+            self.connect_force_serial()
 
     def _auto_connect_force(self):
         """Try to connect to the first matching Force device from adc_devices.json silently."""
         exclude_port = connected_port_name(getattr(self, "serial_port", None))
-        port, dev = find_force_port(exclude_port=exclude_port)
+        port, dev = find_role_port(DeviceRole.FORCE, exclude_port=exclude_port)
         if port is None:
             self.log_status("[Auto-connect Force] No configured Force device found — connect manually")
             return
 
         sn = dev.get("serial_number") or "any S/N"
-        self.log_status(f"[Auto-connect Force] Found {dev['name']} on {port} (S/N: {sn}) — connecting…")
+        diagnostic(self, 'debug', f"Auto-connect discovered {dev['name']} on {port} (S/N: {sn})", device_role='force')
 
         # Pre-select the port in the combo so the UI stays coherent
-        for i in range(self.force_port_combo.count()):
-            if self.force_port_combo.itemText(i).startswith(port):
-                self.force_port_combo.setCurrentIndex(i)
-                break
+        select_port_in_combo(self.force_port_combo, port)
 
         self._start_force_connect(
             port,
@@ -101,17 +92,20 @@ class ForceSerialMixin:
             on_connected=lambda _outcome: self.log_status(
                 f"[Auto-connect Force] Connected to {dev['name']} on {port} at {FORCE_SENSOR_BAUD_RATE} baud"
             ),
-            on_failed=lambda message: self.log_status(f"[Auto-connect Force] Failed on {port}: {message}"),
+            on_failed=lambda message: diagnostic(self, 'error', f"[Auto-connect Force] Failed on {port}: {message}", status='Connection failed. See log for details.', device_role='force'),
         )
 
     def connect_force_serial(self):
         """Connect to the force sensor serial port."""
         if self.force_port_combo.currentText() == "No ports found":
-            self.log_status("ERROR: No force sensor ports available")
+            diagnostic(self, 'error', "No force sensor ports available", status='No force sensor ports available.', device_role='force')
             return
 
         port_text = self.force_port_combo.currentText()
-        port_name = port_text.split(" - ")[0]
+        port_name = parse_port_label(port_text)
+        if port_name == connected_port_name(getattr(self, "serial_port", None)):
+            diagnostic(self, 'error', f"{port_name} is already used by the ADC", status='Port already in use by ADC.', device_role='force')
+            return
 
         self._start_force_connect(
             port_name,
@@ -123,7 +117,7 @@ class ForceSerialMixin:
         )
 
     def _on_manual_force_connect_failed(self, message: str):
-        self.log_status(f"ERROR: Failed to connect to force sensor - {message}")
+        diagnostic(self, 'error', f"ERROR: Failed to connect to force sensor - {message}", status='Force connection failed. See log for details.', device_role='force')
         QMessageBox.critical(self, "Force Connection Error", f"Failed to connect:\n{message}")
 
     def _start_force_connect(self, port_name: str, *, selected_port_text: str, on_connected, on_failed):
@@ -138,17 +132,18 @@ class ForceSerialMixin:
 
         self._force_connect_on_connected = on_connected
         self._force_connect_on_failed = on_failed
-        self._force_connect_controller.start(self.force_session, port_name)
+        if self._force_connect_controller.start(self.force_session, port_name):
+            self.log_status(f'Connecting to force sensor on {port_name}')
 
     def _on_force_connect_success(self, outcome):
         self._sync_force_transport_state()
+        self.update_port_list()
         self.log_status(f"Calibrating force sensors (collecting {FORCE_CALIBRATION_SAMPLES} samples)…")
         QTimer.singleShot(3000, self._warn_if_no_force_data_received)
 
         if outcome.should_start_calibration:
             self.calibrate_force_sensors()
 
-        self.enable_force_calibration_start_stop(True)
         if self.config.get("channels"):
             self.update_channel_list()
 
@@ -166,7 +161,7 @@ class ForceSerialMixin:
 
     def _handle_force_reader_error(self, message: str):
         """Handle force-reader errors and transition to a clean disconnected state."""
-        self.log_status(message)
+        diagnostic(self, 'error', message, device_role='force')
 
         if not str(message).startswith("Force sensor read error:"):
             return
@@ -184,7 +179,7 @@ class ForceSerialMixin:
         """Re-zero the load cell using the most recent raw force samples."""
         force_port = getattr(self, "force_serial_port", None)
         if force_port is None or not getattr(force_port, "is_open", False):
-            self.log_status("WARNING: Connect the force sensor before resetting the load cell")
+            diagnostic(self, 'warning', "WARNING: Connect the force sensor before resetting the load cell", device_role='force')
             return
 
         self.log_status(
@@ -203,16 +198,16 @@ class ForceSerialMixin:
         try:
             outcome = self.force_connection_workflow.disconnect(getattr(self, "force_session", None))
             for warning in outcome.warnings:
-                self.log_status(f"WARNING: {warning}")
+                diagnostic(self, 'warning', f"WARNING: {warning}", device_role='force')
 
             self._sync_force_transport_state()
+            self.update_port_list()
             state.selected_port_text = None
             state.recent_raw_samples.clear()
             
             self.force_conn_state = ForceConnectionState.DISCONNECTED
             self.log_status("Force sensor disconnected")
             self._apply_force_connection_view_state(build_force_disconnected_view_state())
-            self.enable_force_calibration_start_stop(False)
             
             # Update channel list to remove force checkboxes
             if self.config['channels']:  # Only if ADC is configured

@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-from constants.pzt_force import PZT_FORCE_DEFAULT_SETTINGS
+from pzt_force_engine.profiles import PZT_FORCE_DEFAULT_SETTINGS
 from gui.analysis_panel import AnalysisPanelMixin
 
 
@@ -170,7 +170,7 @@ class AnalysisPanelHarness(AnalysisPanelMixin):
         self.analysis_pzt_quiet_duration_spin = DummySpin(float(PZT_FORCE_DEFAULT_SETTINGS["quiet_duration_s"]))
         self.analysis_pzt_noise_k_spin = DummySpin(float(PZT_FORCE_DEFAULT_SETTINGS["noise_sigma_multiplier"]))
         self.analysis_pzt_mux_timing_combo = DummyCombo(text="Auto")
-        self.analysis_pzt_mux_connected_ms_spin = DummySpin(float(PZT_FORCE_DEFAULT_SETTINGS["mux_connected_time_s"]) * 1000.0)
+        self.analysis_pzt_mux_connected_ms_spin = DummySpin()
         self.analysis_pzt_mux_timing_status = DummyTextWidget()
         self.analysis_pzt_off_mux_leak_check = DummyCheck()
         self.analysis_pzt_off_mux_rleak_spin = DummySpin(float(PZT_FORCE_DEFAULT_SETTINGS["rleak_ohm"]))
@@ -277,6 +277,43 @@ class AnalysisPztForceEventTunablesRoundTripTests(unittest.TestCase):
             )
             # An untouched pre-existing key survives alongside the defaults.
             self.assertEqual(harness.analysis_pzt_rleak_spin.value(), 2_000_000.0)
+
+    def test_unset_manual_timing_survives_save_and_restore(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "analysis_settings.json"
+            harness = AnalysisPanelHarness(settings_path)
+            self.addCleanup(harness.shutdown_analysis_worker)
+            harness.analysis_pzt_mux_timing_combo.setCurrentText("Manual")
+            harness.on_analysis_pzt_mux_timing_changed()
+
+            payload = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertIsNone(payload["analysis_settings"]["pzt_force"]["mux_connected_time_s"])
+            self.assertIn("Enter the board's", harness.analysis_pzt_mux_timing_status.text())
+
+            restored = AnalysisPanelHarness(settings_path)
+            self.addCleanup(restored.shutdown_analysis_worker)
+            restored.analysis_pzt_mux_connected_ms_spin.setValue(30.0)
+            restored.load_last_analysis_settings()
+            self.assertEqual(restored.analysis_pzt_mux_connected_ms_spin.value(), 0.0)
+
+    def test_explicit_manual_timing_survives_save_and_restore(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_path = Path(temp_dir) / "analysis_settings.json"
+            harness = AnalysisPanelHarness(settings_path)
+            self.addCleanup(harness.shutdown_analysis_worker)
+            harness.analysis_pzt_mux_timing_combo.setCurrentText("Manual")
+            harness.analysis_pzt_mux_connected_ms_spin.setValue(0.025)
+            harness.on_analysis_pzt_mux_timing_changed()
+
+            payload = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(
+                payload["analysis_settings"]["pzt_force"]["mux_connected_time_s"], 25e-6
+            )
+            restored = AnalysisPanelHarness(settings_path)
+            self.addCleanup(restored.shutdown_analysis_worker)
+            restored.load_last_analysis_settings()
+            self.assertEqual(restored._analysis_pzt_mux_timing_mode(), "manual")
+            self.assertEqual(restored.analysis_pzt_mux_connected_ms_spin.value(), 0.025)
 
 
 if __name__ == "__main__":

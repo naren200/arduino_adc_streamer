@@ -4,6 +4,8 @@ Data Export Mixin
 Handles CSV and JSON data export with metadata.
 """
 
+
+from diagnostics import diagnostic
 import csv
 import json
 from datetime import datetime
@@ -15,7 +17,8 @@ from PyQt6.QtWidgets import QMessageBox
 from config.boards.capture import adc_resolution_bits, attach_capture_context
 from constants.pzt_rs import extract_archive_rs_units, get_pzt_rs_ohms_per_wire_unit
 from data_processing.force_state import get_force_runtime_state
-from data_processing.adc_mux_timing import adc_mux_timing_log, calculate_adc_mux_timing_for_acquisition
+from pzt_force_engine.boards.pcb17.v1.timing import adc_mux_timing_log
+from config.boards.adc_mux_timing import calculate_adc_mux_timing_for_acquisition
 from file_operations.force_export_alignment import (
     build_export_row_timestamps,
     build_force_export_series,
@@ -228,11 +231,9 @@ class DataExporterMixin:
                 if length < max_length
             ]
             if shorter_sources:
-                self.log_status(
-                    "Export source selection: using "
+                diagnostic(self, 'debug', "Export source selection: using "
                     f"{export_source} with {max_length} sweeps; ignoring shorter source(s): "
-                    + ", ".join(shorter_sources)
-                )
+                    + ", ".join(shorter_sources))
 
         return source_sweeps, source_timestamps, export_source
 
@@ -535,10 +536,8 @@ class DataExporterMixin:
             if archive_path is not None and archive_has_sweeps:
                 export_source = 'archive'
                 if archive_total_sweeps is not None and archive_total_sweeps < captured_sweeps:
-                    self.log_status(
-                        "WARNING: Archive contains fewer sweeps than capture counter "
-                        f"({archive_total_sweeps} of {captured_sweeps}); exporting archived sweeps only"
-                    )
+                    diagnostic(self, 'warning', "WARNING: Archive contains fewer sweeps than capture counter "
+                        f"({archive_total_sweeps} of {captured_sweeps}); exporting archived sweeps only")
             else:
                 export_source = memory_export_source
 
@@ -587,7 +586,7 @@ class DataExporterMixin:
                 save_min = min_sweep
                 save_max = max_sweep
                 sweep_range_text = f"{save_min} to {save_max - 1}"
-                self.log_status(f"Saving sweep range: {sweep_range_text} (global indices)")
+                diagnostic(self, 'debug', f"Saving sweep range: {sweep_range_text} (global indices)")
 
             # Prepare file paths
             directory = Path(self.dir_input.text())
@@ -819,6 +818,20 @@ class DataExporterMixin:
                 ),
             }
 
+            if hasattr(self,"_pzt_force_settings"):
+                metadata["pzt_force_engine"] = {
+                    "engine_version": "1.0.0", "board_backend_version": "v1", "algorithm_version": "1",
+                    "settings": self._pzt_force_settings(),
+                    "measurement_events":list(getattr(self,"_force_measurement_events",[])),
+                    "resolved_sessions": (
+                        self.pressure_force_engine.recording_provenance()
+                        if getattr(self, "pressure_force_engine", None) is not None
+                        else {}
+                    ),
+                    "input_conditioning": {"archive_median_window_samples":int(getattr(self,"pzt_blip_filter_window_samples",3)),
+                                           "live_force_source":"raw_before_display_conditioning"},
+                    "testboard_timing": "aggregate_only; calibrated replay unavailable without route timing",
+                }
             archive_ghost_metadata = {}
             if isinstance(archive_metadata_block, dict):
                 candidate = archive_metadata_block.get("pzt_ghost_removal")
@@ -911,7 +924,7 @@ class DataExporterMixin:
             )
 
         except Exception as e:
-            self.log_status(f"ERROR: Failed to save data - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to save data - {e}", status='Data save failed. See log for details.')
             hide_notice()
             QMessageBox.critical(self, "Save Error", f"Failed to save data:\n{e}")
         finally:

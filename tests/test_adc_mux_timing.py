@@ -5,14 +5,16 @@ import numpy as np
 import pytest
 
 from config.config_handlers import ConfigurationMixin
-from data_processing.adc_mux_timing import (
+from pzt_force_engine.boards.pcb17.v1.timing import (
     MG24_GROUND_DWELL_US,
     MG24_GROUND_READ_ADC,
     MG24_TIMING_PROFILE,
     Mg24DualMuxTimingCalculator,
     adc_mux_timing_log,
-    calculate_adc_mux_timing_for_acquisition,
     estimate_repeat_pair_interval_from_measurements,
+)
+from config.boards.adc_mux_timing import (
+    calculate_adc_mux_timing_for_acquisition,
     get_adc_mux_timing_calculator,
 )
 from data_processing.analysis_workbench import (

@@ -12,11 +12,13 @@ before reintroducing HPF processing and then moving-sum integration.
 
 Dependencies:
     numpy, config channel utilities, constants modules, and
-    data_processing.signal_integrator.
+    pzt_force_engine.integration.hpf_overlay.
 """
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 import time
 import math
 from collections import deque
@@ -33,6 +35,7 @@ from constants.sensor_config import (
 from constants.pressure_map import (
     DEFAULT_DISPLAY_WINDOW_SEC,
     DEFAULT_HPF_CUTOFF_HZ,
+    DEFAULT_SIGNAL_INTEGRATION_BASELINE_REMOVAL,
     DEFAULT_INTEGRATION_SCALE_BY_DT,
     DEFAULT_INTEGRATION_WINDOW_SAMPLES,
     DEFAULT_SIGNAL_INTEGRATION_SHOW_GRAPH,
@@ -45,7 +48,7 @@ from constants.pressure_map import (
     SIGNAL_INTEGRATION_PLOT_UPDATE_INTERVAL_SEC,
     SIGNAL_INTEGRATION_POSITION_ORDER,
 )
-from data_processing.signal_integrator import SignalIntegrator
+from pzt_force_engine.integration.hpf_overlay import SignalIntegrator
 
 
 class SignalIntegrationProcessorMixin:
@@ -64,6 +67,7 @@ class SignalIntegrationProcessorMixin:
 
     def _init_signal_integration_state(self) -> None:
         self.signal_integration_hpf_cutoff_hz = DEFAULT_HPF_CUTOFF_HZ
+        self.signal_integration_baseline_removal = DEFAULT_SIGNAL_INTEGRATION_BASELINE_REMOVAL
         self.signal_integration_window_samples = DEFAULT_INTEGRATION_WINDOW_SAMPLES
         self.signal_integration_display_window_sec = DEFAULT_DISPLAY_WINDOW_SEC
         self.signal_integration_show_graph = DEFAULT_SIGNAL_INTEGRATION_SHOW_GRAPH
@@ -206,8 +210,7 @@ class SignalIntegrationProcessorMixin:
             message = f"Signal integration unavailable: {exc}"
             if message != self._signal_integration_last_error:
                 self._signal_integration_last_error = message
-                if hasattr(self, "log_status"):
-                    self.log_status(message)
+                diagnostic(self, 'warning', message)
 
     def get_signal_integration_display_snapshot(
         self,

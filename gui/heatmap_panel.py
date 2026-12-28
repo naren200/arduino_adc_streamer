@@ -1,3 +1,4 @@
+from diagnostics import diagnostic
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGroupBox, QGridLayout,
     QComboBox, QPushButton, QFileDialog, QCheckBox, QLineEdit,
@@ -557,7 +558,7 @@ class HeatmapPanelMixin:
         try:
             self.save_heatmap_settings_to_path(self._get_last_heatmap_settings_path(), log_message=False)
         except Exception as exc:
-            self.log_status(f"Warning: could not save last heatmap settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not save last heatmap settings: {exc}")
 
     def load_last_heatmap_settings(self):
         path = self._get_last_heatmap_settings_path()
@@ -566,7 +567,7 @@ class HeatmapPanelMixin:
         try:
             return self.load_heatmap_settings_from_path(path, log_message=True)
         except Exception as exc:
-            self.log_status(f"Warning: could not load last heatmap settings: {exc}")
+            diagnostic(self, 'warning', f"Warning: could not load last heatmap settings: {exc}")
             return False
 
     def on_save_heatmap_settings_clicked(self):
@@ -1548,8 +1549,7 @@ class HeatmapPanelMixin:
             self.clear_heatmap_channel_warning()
             self.update_heatmap_display(package_results, settings=settings)
         except Exception as exc:
-            if hasattr(self, "log_status"):
-                self.log_status(f"Heatmap update unavailable: {exc}")
+            diagnostic(self, 'error', f"Heatmap update unavailable: {exc}")
         finally:
             self._heatmap_updating_plot = False
 

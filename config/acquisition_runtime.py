@@ -26,7 +26,7 @@ class AcquisitionRuntimeMixin(LegacyArrayAPI):
             return None
         config = parameter_values(self.config)
         config["scan_order"] = self.get_array_scan_order()
-        from data_processing.acquisition_adapters import acquisition_adapter
+        from config.boards.acquisition_adapters import acquisition_adapter
         context = context_for(self)
         return acquisition_adapter(context).descriptor(context, config, layout, getattr(self, 'arduino_status', None))
 
@@ -141,7 +141,7 @@ class AcquisitionRuntimeMixin(LegacyArrayAPI):
             self.spectrum_display_cache = {'channels': [], 'freqs_show_hz': []}
         if hasattr(self, "_clear_all_plot_curves"):
             self._clear_all_plot_curves()
-        for name in ("refresh_spectrum_package_options", "refresh_pzt_decay_signals", "refresh_force_calibration_sources"):
+        for name in ("refresh_spectrum_package_options",):
             if hasattr(self, name):
                 getattr(self, name)()
         for name in ("_last_spectrum_signature", "_pressure_map_render_cache_key"):
@@ -152,5 +152,3 @@ class AcquisitionRuntimeMixin(LegacyArrayAPI):
         for name in ("update_spectrum", "update_signal_integration_plot", "update_heatmap_plot", "_render_pressure_force_display"):
             if hasattr(self, name):
                 getattr(self, name)()
-        if hasattr(self, 'refresh_live_decay_preview'):
-            self.refresh_live_decay_preview()

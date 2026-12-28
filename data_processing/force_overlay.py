@@ -6,6 +6,8 @@ Owns force-vs-time overlay rendering on the shared ADC plot.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -247,4 +249,4 @@ class ForceOverlayMixin:
             viewbox.setXRange(min_time, max_time, padding=0)
 
         except Exception as e:
-            self.log_status(f"ERROR: Failed to update force plot - {e}")
+            diagnostic(self, 'error', f"ERROR: Failed to update force plot - {e}", device_role='force')

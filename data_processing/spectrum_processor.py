@@ -4,6 +4,7 @@ Spectrum Processor Mixin
 Thread-safe spectrum extraction and frequency-domain processing.
 """
 
+from diagnostics import diagnostic
 import math
 import queue
 from collections import deque
@@ -42,6 +43,7 @@ class SpectrumWorkerThread(QThread):
                     pass
             self._queue.put_nowait(payload)
         except Exception:
+            diagnostic(self, 'warning', 'spectrum_processor.submit: caught exception')
             pass
 
     def run(self):
@@ -58,6 +60,7 @@ class SpectrumWorkerThread(QThread):
                 result = _compute_spectrum_payload(payload)
                 self.result_ready.emit(result)
             except Exception as e:
+                diagnostic(self, 'error', 'spectrum_processor.run: caught exception')
                 self.error_occurred.emit(str(e))
 
     def stop(self):
@@ -70,6 +73,7 @@ class SpectrumWorkerThread(QThread):
                     pass
             self._queue.put_nowait(None)
         except Exception:
+            diagnostic(self, 'warning', 'spectrum_processor.stop: caught exception')
             pass
 
 
@@ -204,6 +208,7 @@ def _compute_spectrum_payload(payload: dict) -> dict:
             try:
                 samples = filter_engine.filter_signal(filter_settings, samples, fs_hz)
             except Exception as exc:
+                diagnostic(None, 'warning', 'spectrum_processor._compute_spectrum_payload: caught exception')
                 return {
                     'status': 'error',
                     'message': f'Filter error: {exc}',
@@ -388,6 +393,7 @@ class SpectrumProcessorMixin:
         try:
             return list(self.get_display_channel_specs())
         except Exception:
+            diagnostic(self, 'warning', 'spectrum_processor._get_spectrum_display_specs: caught exception')
             return []
 
     def _group_spectrum_specs_by_package(self, specs):
@@ -397,6 +403,7 @@ class SpectrumProcessorMixin:
             if not descriptor and not self.is_array_sensor_selection_mode():
                 return {}
         except Exception:
+            diagnostic(self, 'warning', 'spectrum_processor._group_spectrum_specs_by_package: caught exception')
             return {}
 
         packages: Dict[str, List[dict]] = {}

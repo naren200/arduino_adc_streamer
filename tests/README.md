@@ -16,6 +16,15 @@ python -m pytest
 
 ## Files
 
+### Diagnostic logging
+
+`test_diagnostic_logging.py` covers file rotation/retention, active-process
+ownership, severity/context, queue saturation, repeated-event summaries, disk
+and fallback failures, hook restoration, connection tracebacks, reader-process
+stderr, and bounded shutdown. `test_logging_gui_smoke.py` exercises real offscreen
+GUI composition and an asynchronous failed connection from a different working
+directory, with mocked ports and temporary user settings.
+
 ### test_adc_config_state.py
 
 Tests the `ADCConfigurationState` dataclass-like mapping and its defaults.
@@ -197,7 +206,7 @@ Tests automatic force-sensor re-zeroing when a capture starts.
 
 ### test_force_calibration_panel.py
 
-Tests force-calibration tab state objects: default state, live measurement window, per-sensor-family calibration rows, and the sensor-value-to-table-column mapping.
+Tests the archived (`Legacy`) force-calibration tab state objects: default state, live measurement window, per-sensor-family calibration rows, and the sensor-value-to-table-column mapping.
 
 - test_default_state_is_initialized() — verifies default calibration state values.
 - test_measurement_window_tracks_latest_sensor_values() — tracks latest 5-sensor values and their running total.

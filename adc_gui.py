@@ -17,10 +17,6 @@ Usage:
     uv run adc_gui.py
 """
 
-import os
-# Suppress Qt geometry warnings - must be set before importing Qt
-os.environ['QT_LOGGING_RULES'] = 'qt.qpa.*=false'
-
 import sys
 import threading
 from typing import Optional, Dict
@@ -43,7 +39,6 @@ from constants.ui import (
     PZT_RS_PZT_TAB_NAME,
     ROSETTE_TAB_NAME,
     SPECTRUM_UPDATE_INTERVAL_MS,
-    STATUS_SEPARATOR_WIDTH,
     SPECTRUM_TAB_NAME,
     TIME_SERIES_TAB_NAME,
     VISUALIZATION_PANEL_STRETCH,
@@ -85,14 +80,12 @@ from gui import (
     ControlPanelsMixin,
     DisplayPanelsMixin,
     FilePanelsMixin,
-    ForceCalibrationPanelMixin,
     HeatmapPanelMixin,
     AnalysisPanelMixin,
     PressureMapPanelMixin,
     SensorPanelMixin,
     SpectrumPanelMixin,
     StatusLoggingMixin,
-    PztDecayPanelMixin,
 )
 from data_processing import (
     DataProcessorMixin,
@@ -120,9 +113,7 @@ class ADCStreamerGUI(
     PressureMapPanelMixin,      # Pressure Map tab pipeline and controls
     HeatmapPanelMixin,          # Heatmap tab pipeline and controls
     AnalysisPanelMixin,         # Offline Analysis tab
-    ForceCalibrationPanelMixin, # Force Calibration tab and controls
     SpectrumPanelMixin,         # Spectrum panel UI
-    PztDecayPanelMixin,         # PZT decay characterization tab
     ConfigurationMixin,         # Configuration management
     DataProcessorMixin,         # Data processing
     SpectrumProcessorMixin,     # Spectrum processing
@@ -149,10 +140,8 @@ class ADCStreamerGUI(
         self.init_sensor_config_state()
         self._init_signal_integration_state()
         self.init_heatmap_processing_state()
-        self.init_force_calibration_state()
         self._init_spectrum_state()
         self._init_analysis_state()
-        self.init_pzt_decay_state()
         self._init_timers()
 
         # Build user interface
@@ -161,7 +150,6 @@ class ADCStreamerGUI(
         self.load_last_spectrum_settings()
         self.load_last_heatmap_settings()
         self.load_last_shear_settings()
-        self.load_last_force_calibration_state()
         self.load_last_analysis_settings()
         from file_operations.board_preferences import load_board_preferences
         from gui.board_controls import apply_board_controls
@@ -175,8 +163,7 @@ class ADCStreamerGUI(
         # Auto-connect on startup (configurable via adc_devices.json)
         cfg = load_device_config()
         if cfg.get("auto_connect", True):
-            QTimer.singleShot(300, self._auto_connect_adc)
-            QTimer.singleShot(600, self._auto_connect_force)
+            QTimer.singleShot(300, self.auto_connect_devices)
 
     def _init_serial_state(self):
         """Initialize serial connection state."""
@@ -335,10 +322,16 @@ class ADCStreamerGUI(
 
     def _log_startup_message(self):
         """Log startup message to status window."""
-        self.log_status("=" * STATUS_SEPARATOR_WIDTH)
-        self.log_status("ADC STREAMER - Production Modular Version")
-        self.log_status("✅ All modules loaded successfully")
-        self.log_status("=" * STATUS_SEPARATOR_WIDTH)
+        from diagnostics import current_session
+        self.log_status('Application ready')
+        session = current_session()
+        if session and session.path:
+            self.log_status(f'Log file: {session.path}')
+        self.check_logging_health()
+        self._logging_health_timer = QTimer(self)
+        self._logging_health_timer.setInterval(1000)
+        self._logging_health_timer.timeout.connect(self.check_logging_health)
+        self._logging_health_timer.start()
 
     def init_ui(self):
         """Initialize the user interface using the leaf GUI mixins."""
@@ -459,6 +452,9 @@ class ADCStreamerGUI(
         if self.force_serial_port and self.force_serial_port.is_open:
             self.disconnect_force_serial()
 
+        stop_stall_watchdog = getattr(self, '_stop_stall_watchdog', None)
+        if stop_stall_watchdog is not None:
+            stop_stall_watchdog()
         self.shutdown_filter_worker()
         self.shutdown_spectrum_worker()
         self.shutdown_force_worker()
@@ -466,12 +462,15 @@ class ADCStreamerGUI(
         self.shutdown_adc_connect_worker()
         self.shutdown_force_connect_worker()
 
-        for name in ('_acquisition_render_timer', '_archive_completion_timer', '_pzt_decay_preview_timer'):
+        for name in ('_acquisition_render_timer', '_archive_completion_timer', '_logging_health_timer'):
             timer = getattr(self, name, None)
             if timer is not None:
                 timer.stop()
         from serial_communication.capture_awake import set_capture_awake
         set_capture_awake(False)
+
+        from file_operations.shutdown import finish_pending_archives
+        finish_pending_archives(self)
 
         event.accept()
     
@@ -523,10 +522,7 @@ class ADCStreamerGUI(
 
     def should_store_capture_data(self) -> bool:
         """Return True when capture should persist/archive time-series data."""
-        # A decay-characterization run has exclusive hardware ownership, but
-        # its samples are written by PztDecayExporter rather than the normal
-        # capture archive.  This keeps it out of normal-capture history.
-        return bool(self.is_capturing) and not bool(getattr(self, "pzt_decay_active", False))
+        return bool(self.is_capturing)
 
     def should_update_live_timeseries_display(self) -> bool:
         """Return True when live ADC/force plot redraws should run."""
@@ -584,13 +580,24 @@ class ADCStreamerGUI(
 
 def main():
     """Main application entry point."""
-    app = QApplication(sys.argv)
-    app.setStyle('Fusion')  # Modern look across platforms
-
-    window = ADCStreamerGUI()
-    window.show()
-
-    sys.exit(app.exec())
+    from diagnostics import (configure_logging, shutdown_logging, get_logger,
+                             install_exception_hooks, install_qt_handler)
+    configure_logging()
+    result = 1
+    try:
+        install_exception_hooks()
+        install_qt_handler()
+        app = QApplication(sys.argv)
+        app.setStyle('Fusion')
+        window = ADCStreamerGUI()
+        window.show()
+        result = app.exec()
+    except Exception:
+        get_logger(__name__).critical('Application startup or event loop failed', exc_info=True)
+        raise
+    finally:
+        shutdown_logging()
+    sys.exit(result)
 
 
 if __name__ == '__main__':

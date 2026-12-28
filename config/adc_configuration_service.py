@@ -6,6 +6,7 @@ Owns ADC/555 protocol sequencing and verification without mutating GUI widgets.
 
 from __future__ import annotations
 
+from diagnostics import diagnostic
 import time
 import math
 from dataclasses import dataclass, field
@@ -396,6 +397,7 @@ class ADCConfigurationService:
                     try:
                         arduino_status.channels = [int(value.strip()) for value in received.split(",") if value.strip()]
                     except Exception:
+                        diagnostic(self, 'warning', 'adc_configuration_service._send_555_config: caught exception')
                         arduino_status.channels = desired_channels
                 else:
                     arduino_status.channels = desired_channels
@@ -410,6 +412,7 @@ class ADCConfigurationService:
             try:
                 arduino_status.repeat = int(received) if received not in (None, "") else request.repeat
             except Exception:
+                diagnostic(self, 'warning', 'adc_configuration_service._send_555_config: caught exception')
                 arduino_status.repeat = request.repeat
         else:
             messages.append(f"555 config command failed: repeat {repeat_text}")
@@ -423,6 +426,7 @@ class ADCConfigurationService:
             try:
                 arduino_status.buffer = int(received) if received not in (None, "") else normalized_buffer_size
             except Exception:
+                diagnostic(self, 'warning', 'adc_configuration_service._send_555_config: caught exception')
                 arduino_status.buffer = normalized_buffer_size
         else:
             messages.append(f"555 config command failed: buffer {buffer_text}")

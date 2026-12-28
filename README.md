@@ -16,6 +16,10 @@ Desktop GUI and firmware workspace for streaming ADC data from MG24 and Teensy b
 
 ## Quick Start
 
+PZT calculations use the local [shared force engine](pzt-force-engine/README.md).
+The engine and current application require Python 3.10 or newer. The standard
+dependency installation includes the editable engine package and Numba.
+
 1. Flash one of the supported sketches from [Arduino_Sketches/README.md](Arduino_Sketches/README.md).
 2. Install dependencies.
 
@@ -45,9 +49,37 @@ Desktop GUI and firmware workspace for streaming ADC data from MG24 and Teensy b
 
 4. Connect the MCU, configure channels or sensors, and start capture from the GUI.
 
+## Diagnostic logs
+
+The Status panel shows basic state and operation outcomes. Warnings, errors,
+tracebacks, connection attempts, and runtime diagnostics are saved automatically
+under `~/.adc_streamer/logs/`. Use **Open Logs Folder** in the Status panel to
+find the active file. Each app instance has its own timestamped log set.
+
+Files rotate at 5 MiB with three backups. Startup keeps the newest ten completed
+sets and preserves running instances. If the normal directory is unwritable,
+the app tries the system temporary directory and displays its location. If file
+logging fails, a concise status message reports it; stderr is the final fallback.
+
+For detailed serial and configuration tracing, launch from PowerShell with:
+
+```powershell
+$env:ADC_STREAMER_LOG_LEVEL = 'DEBUG'
+uv run adc_gui.py
+```
+
+The default is `INFO`. Remove the variable or set it to `INFO` for normal use.
+When reporting a problem, include the active `.log` and its numbered backups,
+the approximate time and steps that triggered it, and any referenced files from
+`~/.adc_streamer/stall_dumps/`. Logs may contain local paths and device identifiers;
+review them before sharing. They remain local until you share them. Hard kills,
+native crashes, and power loss may prevent final queued records from being saved.
+
 ## Repository Layout
 
 ### Application
+
+- `pzt-force-engine/` contains the shared, versioned PZT numerical package
 
 - `adc_gui.py`: main PyQt application entry point
 - `constants/`: shared defaults, numeric limits, and UI/runtime tuning values
@@ -87,6 +119,7 @@ Desktop GUI and firmware workspace for streaming ADC data from MG24 and Teensy b
   requested SCLK and configurable settling; see [ADC124 configuration](docs/guides/configuration/ARRAY_CONFIGURATION_GUIDE.md#testboard_adc124-external-mux-arrays)
 - `~/.adc_streamer/sensors/sensor_configurations.json`: user-edited sensor library persisted by the GUI
 - `~/.adc_streamer/spectrum/`: last-used spectrum settings
+- `~/.adc_streamer/shear/boards/`: per-board Pressure Map settings; see [board settings](pzt-force-engine/README.md#board-settings)
 
 ### Tests And Docs
 
@@ -161,5 +194,5 @@ python -m pytest
 ## Notes
 
 - The bundled sensor library is loaded from `sensors_library/` when present, then overlaid by the user library under `~/.adc_streamer/sensors/`.
-- The active GUI includes `Time Series`, `Pressure Map`, `Heatmap`, `Force Calibration`, `Spectrum`, and `Sensor` tabs, with `Sensor` last. `Rosette (RS)` appears when the active mode supports it.
+- The active GUI includes `Time Series`, `Pressure Map`, `Heatmap`, `Spectrum`, `Analysis`, and `Sensor` tabs, with `Sensor` last. `Rosette (RS)` appears when the active mode supports it. The former `Force Calibration` and `PZT_Decay_Calc` tabs are archived under `Legacy/`.
 - Older notes may refer to `plus_heatmap_config.json`, but this repo no longer ships that root-level sample file.

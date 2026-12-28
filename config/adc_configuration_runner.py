@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from diagnostics import diagnostic
 from dataclasses import dataclass
 
 
@@ -38,6 +39,9 @@ class ADCConfigurationRunner:
             self._completed_outcome = None
 
         def worker():
+            self._diagnostic_port = getattr(serial_port, 'port', '-')
+            self._diagnostic_role = 'adc'
+            self._diagnostic_board = getattr(request, 'current_mcu', '-')
             outcome = ADCConfigurationRunOutcome(result=None)
             try:
                 if not serial_port or not getattr(serial_port, "is_open", False):
@@ -48,12 +52,16 @@ class ADCConfigurationRunner:
                 time.sleep(0.05)
 
                 for _attempt in range(max_attempts):
+                    diagnostic(self, 'info', f'Configuration attempt {_attempt + 1}/{max_attempts}')
                     result = self.configuration_service.send_config_with_verification(request)
+                    diagnostic(self, 'info' if result.success else 'warning',
+                               f'Configuration verification success={result.success}; messages={getattr(result, "messages", [])}')
                     outcome = ADCConfigurationRunOutcome(result=result)
                     if result.success:
                         break
                     time.sleep(0.05)
             except Exception as exc:
+                diagnostic(self, 'error', f'Configuration worker failed: {exc}')
                 outcome = ADCConfigurationRunOutcome(result=None, error_message=f"Configuration error: {exc}")
             finally:
                 with self._lock:

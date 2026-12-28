@@ -37,7 +37,7 @@ def freeze_owner_context(owner):
     owner.board_capture_context = context.capture_snapshot(parameter_values(owner.config), reported, layout)
     owner.board_capture_context['acquisition'] = deepcopy(parameter_values(owner.config))
     if hasattr(owner, 'get_acquisition_channel_specs'):
-        from data_processing.acquisition_adapters import acquisition_adapter
+        from config.boards.acquisition_adapters import acquisition_adapter
         owner.board_capture_context['channel_specs'] = deepcopy(acquisition_adapter(context).channel_specs(owner))
     return owner.board_capture_context
 

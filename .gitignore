@@ -34,6 +34,7 @@ ENV/
 *~
 # Office owner lock files
 ~$*
+~WRL*.tmp
 .codex_test_tmp/
 .codex_pytest_tmp/
 .tmp_pytest_basetemp/
@@ -63,7 +64,13 @@ Thumbs.db
 /docs/testing/datasets/
 /docs/testing/results/**/*.json
 /docs/testing/results/**/*.csv
+/docs/testing/results/**/*.hex
 token_dont_read_ai
 .archived/
 *.npz
 CLAUDE.local.md
+
+# CapTest measurement output and local per-board settings
+CapTest/Results/
+CapTest/settings/
+CapTest/-q

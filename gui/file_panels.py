@@ -102,8 +102,12 @@ class FilePanelsMixin:
 
     def create_status_section(self) -> QGroupBox:
         """Create status display section."""
-        group = QGroupBox("Status & Messages")
+        group = QGroupBox("Status")
         layout = QVBoxLayout()
+
+        self.open_logs_btn = QPushButton('Open Logs Folder')
+        self.open_logs_btn.clicked.connect(self.open_logs_folder)
+        layout.addWidget(self.open_logs_btn)
 
         self.status_text = QTextEdit()
         self.status_text.setReadOnly(True)

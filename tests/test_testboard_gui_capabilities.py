@@ -106,6 +106,33 @@ def test_configuration_aborts_on_first_failed_command():
     assert not result.success
     assert commands == ['mode PZT','ref 2.5']
 
+def test_configuration_reports_rejected_acknowledgement():
+    service = ADCConfigurationService(lambda command, expected: (False, "PZT"))
+    result = service.send_config_with_verification(request())
+    assert not result.success
+    assert any("mode PZT" in message and "#NOT_OK PZT" in message
+               for message in result.messages)
+
+def test_pressure_map_defaults_do_not_change_board_configuration(gui, tmp_path):
+    from config.boards.settings import parameter_values
+    from config.profile_configuration import command_plan
+
+    commands = command_plan(gui._build_adc_configuration_request())
+    before = copy.deepcopy(parameter_values(gui.config))
+    (tmp_path / "default.json").write_text(json.dumps({
+        "shear_settings": {"signal_integration": {"integration_window_samples": 22}}
+    }), encoding="utf-8")
+    with patch("pzt_force_engine.registry.board_settings_directory", return_value=tmp_path):
+        gui.load_board_shear_settings("TestBoard_7953")
+        assert gui.signal_integration_window_spin.value() == 22
+        gui.signal_integration_window_spin.setValue(31)
+        gui.load_board_shear_settings("TestBoard_7953")
+        assert gui.signal_integration_window_spin.value() == 31
+        gui.shear_load_default_btn.click()
+        assert gui.signal_integration_window_spin.value() == 22
+    assert parameter_values(gui.config) == before
+    assert command_plan(gui._build_adc_configuration_request()) == commands
+
 
 def test_status_routes_and_reference_are_decoded_without_colon_confusion():
     status=ArduinoStatus()
@@ -151,8 +178,6 @@ def gui(tmp_path,monkeypatch):
     with patch('adc_gui.load_device_config',return_value={'auto_connect':False}):
         from adc_gui import ADCStreamerGUI
         from PyQt6.QtCore import QSettings
-        monkeypatch.setattr(ADCStreamerGUI, '_pzt_decay_qsettings',
-            lambda self: QSettings(str(tmp_path / 'decay.ini'), QSettings.Format.IniFormat))
         monkeypatch.setattr(ADCStreamerGUI, '_pressure_map_workspace_qsettings',
             lambda self: QSettings(str(tmp_path / 'pressure.ini'), QSettings.Format.IniFormat))
         window=ADCStreamerGUI()
@@ -473,21 +498,6 @@ def test_heatmap_processes_both_arrays_in_selected_pzt_order(gui):
     assert gui._testboard_heatmap_processors == processors
     assert all(isinstance(p, HeatmapSignalProcessor) for p in processors.values())
     assert gui._get_heatmap_baseline_key_for_display_spec(gui.get_display_channel_specs()[0]) != gui._get_heatmap_baseline_key_for_display_spec(gui.get_acquisition_channel_specs()[0])
-
-
-def test_calibration_target_stays_on_start_array_and_round_trips(gui, tmp_path):
-    gui._build_adc_configuration_request(); gui.freeze_testboard_capture_descriptor()
-    gui._start_force_calibration_measurement()
-    row = gui.force_calibration_state.pzt_calibration_rows[-1]
-    assert (row.array_number, row.sensor_id) == (1, 'PZT6')
-    gui.display_array_combo.setCurrentText('Array 2')
-    assert {s['array_number'] for s in gui._force_calibration_channel_specs()} == {1}
-    path = tmp_path / 'calibration.json'
-    gui.save_force_calibration_to_path(path, log_message=False)
-    gui.force_calibration_state.is_capturing = False
-    gui.load_force_calibration_from_path(path, log_message=False)
-    restored = gui.force_calibration_state.pzt_calibration_rows[-1]
-    assert (restored.array_number, restored.sensor_id) == (1, 'PZT6')
 
 
 def test_saved_scan_order_cannot_override_profile_only_setting(gui):

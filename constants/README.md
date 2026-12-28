@@ -10,6 +10,14 @@ import from here freely without circular-dependency risk.
 
 ## Files
 
+### acquisition.py
+
+Host capture resource limits and processing policies: queue byte/item budgets,
+queue wait timeout, pending-baseline memory limit, initial timing window, gap
+detection thresholds, plot-envelope minimum size and force-result publication
+interval. Also names the fixed unsigned 32-bit device timestamp representation.
+These values do not define board sampling or MUX timing.
+
 ### __init__.py
 
 Package docstring only; no exports.
@@ -24,7 +32,7 @@ clear-on-exit flag, capture arm/stop/drain delays, archive writer flush/queue/jo
   `STOP_CAPTURE_ACK_RETRIES`, `STOP_CAPTURE_DRAIN_SEC`, `STOP_CAPTURE_FINAL_DRAIN_SEC`,
   `CLEAR_CAPTURE_DRAIN_SEC`, `ARCHIVE_WRITER_QUEUE_TIMEOUT_SEC`,
   `ARCHIVE_WRITER_GIL_YIELD_SEC`,
-  `ARCHIVE_WRITER_JOIN_TIMEOUT_SEC`.
+  `ARCHIVE_WRITER_JOIN_TIMEOUT_SEC`, `CAPTURE_TIMING_ROW_ESTIMATED_BYTES`.
 
 ### defaults_555.py
 
@@ -48,15 +56,12 @@ Default ADC live-filtering settings: main filter type/order/cutoffs and up to th
 
 ### force.py
 
-Force-sensor serial settings, calibration sample counts, raw-count-to-Newton conversion factors,
-and force-calibration tab/persistence settings.
+Force-sensor serial settings, calibration sample counts, and raw-count-to-Newton conversion factors.
 
 - Data only: `FORCE_SENSOR_BAUD_RATE`, `FORCE_SENSOR_STARTUP_DELAY_SEC`,
   `FORCE_THREAD_STOP_TIMEOUT_MS`, `FORCE_CALIBRATION_SAMPLES`,
   `FORCE_STATUS_UPDATE_INTERVAL_SAMPLES`, `MAX_FORCE_SAMPLES`, `X_FORCE_SENSOR_TO_NEWTON`,
-  `Z_FORCE_SENSOR_TO_NEWTON`, `FORCE_PLOT_ZERO_THRESHOLD_MN`,
-  `FORCE_CALIBRATION_SETTINGS_DIRNAME`,
-  `FORCE_CALIBRATION_SETTINGS_SUBDIR`.
+  `Z_FORCE_SENSOR_TO_NEWTON`, `FORCE_PLOT_ZERO_THRESHOLD_MN`.
 
 ### heatmap.py
 
@@ -193,8 +198,8 @@ limits used across the main GUI.
   `WINDOW_SCREEN_MARGIN_PX`, `CONTROL_PANEL_STRETCH`, `VISUALIZATION_PANEL_STRETCH`,
   `MAIN_PANEL_LAYOUT_SPACING`, `STATUS_SEPARATOR_WIDTH`, `DEFAULT_WINDOW_SIZE`,
   `MAX_PLOT_COLUMNS`, `TIME_SERIES_TAB_NAME`, `PZT_RS_PZT_TAB_NAME`, `ROSETTE_TAB_NAME`,
-  `PRESSURE_MAP_TAB_NAME`, `HEATMAP_TAB_NAME`, `FORCE_CALIBRATION_TAB_NAME`, `SPECTRUM_TAB_NAME`,
-  `SENSOR_TAB_NAME`, `SWEEP_RANGE_MIN/MAX/DEFAULT_MAX`, `WINDOW_SIZE_MIN/MAX`,
+  `PRESSURE_MAP_TAB_NAME`, `HEATMAP_TAB_NAME`, `SPECTRUM_TAB_NAME`,
+  `ANALYSIS_TAB_NAME`, `SENSOR_TAB_NAME`, `SWEEP_RANGE_MIN/MAX/DEFAULT_MAX`, `WINDOW_SIZE_MIN/MAX`,
   `NOTES_INPUT_HEIGHT`, `STATUS_TEXT_HEIGHT`, `CHANNEL_SCROLL_HEIGHT`, `MAX_LOG_LINES`.
 
 ## Notes

@@ -21,8 +21,11 @@ class DummyForceEngine:
         self.process_calls = 0
         self.reset_calls = 0
 
-    def process_sample(self, *args, **kwargs):
+    def configure_layout(self, *args, **kwargs):
         self.process_calls += 1
+
+    def quality_reasons(self):
+        return ()
 
     def apply_jerk_shapes(self, shapes):
         pass
@@ -34,6 +37,9 @@ class DummyForceEngine:
         return None
 
     def reset(self):
+        self.reset_calls += 1
+
+    def zero(self):
         self.reset_calls += 1
 
 
@@ -98,11 +104,28 @@ class WorkerLifecycleTests(unittest.TestCase):
         worker = ForceBlockWorker(DummyForceEngine())
         self.addCleanup(self._stop_worker, worker)
         worker.start()
-
         worker.stop()
-
         self.assertTrue(worker.wait(2000))
         self.assertFalse(worker.isRunning())
+
+    def test_force_queue_preserves_zero_command_when_data_capacity_is_full(self):
+        engine = DummyForceEngine()
+        worker = ForceBlockWorker(engine)
+        def batch(index):
+            return ForceBlockBatch(
+                sweeps=np.zeros((1, 1)), timestamps=np.array([float(index)]),
+                first_sweep_id=index, dt_s=.001, voltage_scale=1.,
+                ghost_net_centered=False, repeat_slots=1, complete_packages={},
+                baselines={}, polarity_multiplier=1., mux_timing=None,
+                jerk_shapes=None, dropped_sweeps_before=0, grid_positions={},
+                channel_calibration={})
+        for index in range(8):
+            self.assertEqual(worker.enqueue_batch(batch(index)), 0)
+        worker.send_zero()
+        self.assertEqual(worker.enqueue_batch(batch(8)), 1)
+        worker.drain_synchronous()
+        self.assertEqual(engine.process_calls, 8)
+        self.assertEqual(engine.reset_calls, 1)
 
     def test_analysis_worker_emits_latest_result_and_stops(self):
         worker = AnalysisComputeWorker()

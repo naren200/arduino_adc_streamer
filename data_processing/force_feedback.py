@@ -7,6 +7,8 @@ sample-ingestion and calibration flow.
 
 from __future__ import annotations
 
+
+from diagnostics import diagnostic
 from constants.force import FORCE_STATUS_UPDATE_INTERVAL_SAMPLES
 
 
@@ -15,18 +17,16 @@ def log_first_force_sample(owner, *, state, x_force: float, z_force: float) -> N
     if state.raw_samples_seen != 1:
         return
 
-    owner.log_status(
+    diagnostic(owner, 'debug',
         f"First force sample received: x={x_force:.3f}, z={z_force:.3f}"
-    )
+    , device_role='force')
 
 
 def log_force_calibration_ready(owner, *, state) -> None:
     """Log the final calibration offsets and readiness state."""
-    owner.log_status(
-        "Force calibration complete: "
+    diagnostic(owner, 'debug', "Force calibration complete: "
         f"X offset={state.calibration_offset['x']:.1f}, "
-        f"Z offset={state.calibration_offset['z']:.1f}"
-    )
+        f"Z offset={state.calibration_offset['z']:.1f}", device_role='force')
     owner.log_status("Force sensors ready (calibrated to zero)")
 
 

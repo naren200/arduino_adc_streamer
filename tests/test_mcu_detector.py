@@ -51,6 +51,21 @@ class MCUDetectorMixinTests(unittest.TestCase):
 
         self.assertFalse(harness._array_pzt_pzr1_defaults_applied)
 
+    def test_board_settings_load_only_for_a_new_detected_identity(self):
+        harness = _Harness()
+        loaded = []
+        harness.load_board_shear_settings = loaded.append
+
+        from config.mcu_state import build_detected_mcu_state, build_disconnected_mcu_state
+
+        state = build_detected_mcu_state("TestBoard_7953")
+        harness._apply_mcu_state(state)
+        harness._apply_mcu_state(state)
+        harness._apply_mcu_state(build_disconnected_mcu_state())
+        harness._apply_mcu_state(state)
+
+        self.assertEqual(loaded, ["TestBoard_7953", "TestBoard_7953"])
+
 
 if __name__ == "__main__":
     unittest.main()

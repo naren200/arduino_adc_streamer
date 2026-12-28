@@ -1,3 +1,4 @@
 # Dependencies are authoritative in pyproject.toml.
 # Install runtime + dev dependencies from a single source of truth:
+-e ./pzt-force-engine
 -e .[dev]

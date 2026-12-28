@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from diagnostics import diagnostic, device_text
 
 import serial
 from PyQt6.QtCore import QCoreApplication, QThread
@@ -49,8 +50,11 @@ class ADCSessionController:
     # ------------------------------------------------------------------
 
     def connect(self, port_name: str, *, thread_wait_ms: int = 250):
+        self._diagnostic_port = port_name
+        self._diagnostic_role = 'adc'
         from config.boards import get_board_registry
         bootstrap = get_board_registry().bootstrap
+        diagnostic(self, 'debug', f'Opening serial port; baud={bootstrap["baud_rate"]} timeout={SERIAL_TIMEOUT} rtscts=True reset_wait={ARDUINO_RESET_DELAY}s')
         self.board_context = None
         port = serial.Serial(
             port=port_name,
@@ -80,11 +84,13 @@ class ADCSessionController:
                     thread.stop()
                     thread.wait(thread_wait_ms)
             except Exception:
+                diagnostic(self, 'warning', 'adc_session.connect: caught exception')
                 pass
             try:
                 if port.is_open:
                     port.close()
             except Exception:
+                diagnostic(self, 'warning', 'adc_session.connect: caught exception')
                 pass
             raise
 
@@ -102,6 +108,7 @@ class ADCSessionController:
                 if not thread.wait(max(thread_wait_ms, getattr(thread, 'shutdown_wait_ms', 0))):
                     warnings.append("Serial thread shutdown timed out; continuing disconnect")
             except Exception as exc:
+                diagnostic(self, 'warning', 'adc_session.disconnect: caught exception')
                 warnings.append(f"Serial thread did not stop cleanly: {exc}")
             self.serial_thread = None
 
@@ -109,6 +116,7 @@ class ADCSessionController:
             try:
                 self.serial_port.close()
             except Exception as exc:
+                diagnostic(self, 'warning', 'adc_session.disconnect: caught exception')
                 warnings.append(f"Failed to close serial port cleanly: {exc}")
 
         self.serial_port = None
@@ -129,6 +137,7 @@ class ADCSessionController:
         Returns True when a waiter consumes the line and it should not continue
         through the normal parser/log path.
         """
+        device_text(self, line)
         with self._waiters_lock:
             waiters = list(self._adc_line_waiters)
             if not waiters:
@@ -194,6 +203,7 @@ class ADCSessionController:
         return None
 
     def send_command(self, command: str):
+        diagnostic(self, 'debug', f'TX {command[:2048]}')
         if not self.serial_port or not self.serial_port.is_open:
             raise RuntimeError("Not connected to serial port")
         from config.boards import get_board_registry
@@ -219,6 +229,7 @@ class ADCSessionController:
                     send_action=lambda: self.send_command(command),
                 )
                 if line is None:
+                    diagnostic(self, 'warning', f'ACK timeout command={command!r} attempt={attempt + 1}/{max_retries} timeout={timeout}s')
                     if attempt >= max_retries - 1:
                         return False, None
                     continue
@@ -231,13 +242,15 @@ class ADCSessionController:
 
                 success, received_value = parsed
                 if expected_value is not None and received_value != expected_value:
+                    diagnostic(self, 'warning', f'ACK mismatch command={command!r} expected={expected_value!r} received={received_value!r}')
                     if attempt < max_retries - 1:
                         continue
                     return False, received_value
                 return success, received_value
-            except Exception:
+            except OSError as exc:
+                diagnostic(self, 'warning', 'adc_session.send_command_and_wait_ack: caught exception')
                 if attempt >= max_retries - 1:
-                    return False, None
+                    raise RuntimeError(f"Serial command {command!r} failed: {exc}") from exc
 
         return False, None
 
@@ -305,5 +318,8 @@ class ADCSessionController:
             send_action=lambda: self.send_command("mcu"),
         )
         if not line:
+            diagnostic(self, 'warning', f'MCU detection timed out after {timeout}s')
             return None
+        self._diagnostic_board = line[1:].strip() or '-'
+        diagnostic(self, 'info', f'MCU detected: {self._diagnostic_board}')
         return line[1:].strip() or None
