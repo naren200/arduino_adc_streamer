@@ -42,6 +42,13 @@ from constants.pzt_rs import (
 )
 from constants.ui import MAX_PLOT_COLUMNS
 from config.buffer_utils import validate_and_limit_sweeps_per_block
+from config.sensor_selection import (
+    CHANNELS_OVERRIDE_MESSAGE,
+    NO_PZT_SENSORS_MESSAGE,
+    SensorFillBlocked,
+    all_sensor_text,
+    parse_sensor_numbers,
+)
 
 
 from config.acquisition_runtime import AcquisitionRuntimeMixin
@@ -215,38 +222,30 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
                 self.pzt_sequence_input.blockSignals(True)
                 self.pzt_sequence_input.clear()
                 self.pzt_sequence_input.blockSignals(False)
+            if hasattr(self, 'pzt_fill_action'):
+                self.pzt_fill_action.reset()
             if hasattr(self, 'pzr_sequence_input'):
                 self.pzr_sequence_input.blockSignals(True)
                 self.pzr_sequence_input.clear()
                 self.pzr_sequence_input.blockSignals(False)
 
-    def _parse_sensor_numbers(self, text: str, prefix: str) -> list[str]:
-        """Parse '1,3,5' into ['PZT1','PZT3','PZT5'] or ['PZR...'].
+    def is_channels_sequence_overriding_sensors(self) -> bool:
+        """Return True when a manual Channels Sequence takes priority over sensor selectors."""
+        return (
+            not self.is_multi_array_mode()
+            and hasattr(self, 'channels_input')
+            and bool(self.channels_input.text().strip())
+        )
 
-        Raises ValueError on invalid format.
-        """
-        raw = (text or "").strip()
-        if not raw:
-            return []
-
-        sensors: list[str] = []
-        seen = set()
-        for token in raw.split(','):
-            stripped = token.strip()
-            if not stripped:
-                continue
-            try:
-                number = int(stripped)
-            except ValueError as exc:
-                raise ValueError(f"Invalid {prefix} sensor list value '{stripped}'") from exc
-            if number <= 0:
-                raise ValueError(f"{prefix} sensor numbers must be > 0")
-
-            sensor_id = f"{prefix}{number}"
-            if sensor_id not in seen:
-                seen.add(sensor_id)
-                sensors.append(sensor_id)
-        return sensors
+    def pzt_fill_source(self) -> str:
+        """Return the 'all PZT sensors' text of the active layout, or raise SensorFillBlocked."""
+        if self.is_channels_sequence_overriding_sensors():
+            raise SensorFillBlocked(CHANNELS_OVERRIDE_MESSAGE)
+        layout = self.get_active_sensor_configuration()
+        text = all_sensor_text(layout, 'PZT')
+        if not text:
+            raise SensorFillBlocked(NO_PZT_SENSORS_MESSAGE.format(layout=layout.get('name', 'unknown')))
+        return text
 
     def get_effective_channels_selection(self, require_non_empty: bool = False):
         """Resolve effective channels with manual Channels Sequence override.
@@ -257,7 +256,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
         """
         if self.is_multi_array_mode():
             pzt_text = self.pzt_sequence_input.text().strip() if hasattr(self, 'pzt_sequence_input') else ""
-            requested_sensors = self._parse_sensor_numbers(pzt_text, "PZT")
+            requested_sensors = parse_sensor_numbers(pzt_text, "PZT")
             if not requested_sensors:
                 if require_non_empty:
                     raise ValueError("Specify one or more populated PZT sensors")
@@ -306,12 +305,12 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
         if self.is_array_pzt_pzr_mode():
             selected_mode = self.get_selected_array_operation_mode()
             if selected_mode == "PZR":
-                requested_sensors = self._parse_sensor_numbers(pzr_text, "PZR")
+                requested_sensors = parse_sensor_numbers(pzr_text, "PZR")
             else:
-                requested_sensors = self._parse_sensor_numbers(pzt_text, "PZT")
+                requested_sensors = parse_sensor_numbers(pzt_text, "PZT")
         else:
-            pzt_sensors = self._parse_sensor_numbers(pzt_text, "PZT")
-            pzr_sensors = self._parse_sensor_numbers(pzr_text, "PZR")
+            pzt_sensors = parse_sensor_numbers(pzt_text, "PZT")
+            pzr_sensors = parse_sensor_numbers(pzr_text, "PZR")
             requested_sensors = pzt_sensors + pzr_sensors
 
         if not requested_sensors:
@@ -1011,11 +1010,7 @@ class ConfigurationMixin(AcquisitionRuntimeMixin):
             return
 
         # Explicit Channels Sequence has higher priority; ignore selectors.
-        if (
-            not self.is_multi_array_mode()
-            and hasattr(self, 'channels_input')
-            and self.channels_input.text().strip()
-        ):
+        if self.is_channels_sequence_overriding_sensors():
             return
 
         try:

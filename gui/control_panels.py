@@ -39,7 +39,9 @@ from constants.defaults_555 import (
 )
 
 
+from diagnostics import diagnostic
 from gui.array_panel import ArrayPanelMixin
+from gui.sensor_fill_action import SensorFillAction
 from serial_communication.adc_connection_state import ADCConnectionState, build_disconnected_view_state
 from serial_communication.force_connection_state import ForceConnectionState, build_force_disconnected_view_state
 
@@ -76,6 +78,9 @@ class ControlPanelsMixin(ArrayPanelMixin):
         self.force_reset_btn.clicked.connect(self.reset_force_load_cell)
         footer.addWidget(self.force_reset_btn)
         return footer
+
+    def _show_fill_blocked(self, message: str):
+        diagnostic(self, 'info', message, status=message)
 
     def _is_adc_idle(self) -> bool:
         return getattr(self, "adc_conn_state", ADCConnectionState.DISCONNECTED) == ADCConnectionState.DISCONNECTED
@@ -312,6 +317,9 @@ class ControlPanelsMixin(ArrayPanelMixin):
         self.pzt_sequence_input = QLineEdit()
         self.pzt_sequence_input.setPlaceholderText("e.g., 1,3,5,7")
         self.pzt_sequence_input.textChanged.connect(self.on_array_sensor_selection_changed)
+        self.pzt_fill_action = SensorFillAction(
+            self.pzt_sequence_input, source=self.pzt_fill_source, notify=self._show_fill_blocked,
+        )
         layout.addWidget(self.pzt_sequence_input, 1, 1, 1, 2)
 
         self.pzr_sequence_label = QLabel("PZR Sensors:")
