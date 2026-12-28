@@ -300,20 +300,26 @@ class ADCPlottingMixin:
             return None
         return min(low for low, _ in spans), max(high for _, high in spans)
 
+    def _release_pinned_time_axis(self):
+        """Hand the time axis back to auto-range if this module pinned it."""
+        if getattr(self, '_is_time_axis_pinned', False):
+            self.plot_widget.enableAutoRange(axis='x')
+            self._is_time_axis_pinned = False
+
     def _drive_linked_time_axis(self):
         """Keep the secondary plot's time axis on its data when the primary is empty.
 
         The secondary X is linked to the primary's auto-range. With every primary
         channel hidden nothing drives that range, so the secondary stays on stale
-        time and shows no data. Pin X to the secondary's span meanwhile, and hand
-        control back to auto-range once the primary has data again."""
+        time and shows no data. Pin X to the secondary's span meanwhile. Release
+        the pin as soon as it stops being needed: the primary has data again, or
+        the layout is no longer stacked (curves moved onto the primary plot)."""
         secondary = getattr(self, 'plot_widget_secondary', None)
         if secondary is None or not self.channel_selection.is_stacked:
+            self._release_pinned_time_axis()
             return
         if self._visible_curve_time_span(self.plot_widget) is not None:
-            if getattr(self, '_is_time_axis_pinned', False):
-                self.plot_widget.enableAutoRange(axis='x')
-                self._is_time_axis_pinned = False
+            self._release_pinned_time_axis()
             return
         span = self._visible_curve_time_span(secondary)
         if span is not None:

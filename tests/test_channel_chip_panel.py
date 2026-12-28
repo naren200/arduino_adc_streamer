@@ -5,7 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QToolButton
 
 from data_processing.channel_selection import (
     FORCE_X_KEY, FORCE_Z_KEY, ChannelDescriptor, ChannelKind, ChannelSelectionModel, TriState,
@@ -63,7 +63,7 @@ def click(widget, modifier=Qt.KeyboardModifier.NoModifier):
 
 
 def action_button(panel, text):
-    return next(b for b in panel.findChildren(QPushButton) if b.text() == text)
+    return next(b for b in panel.findChildren(QToolButton) if b.objectName() == 'headerAction' and b.text() == text)
 
 
 def header(panel, text):

@@ -48,6 +48,16 @@ class TimeAxisFollowTests(unittest.TestCase):
 
         self.assertTrue(host.plot_widget.getViewBox().autoRangeEnabled()[0])
 
+    def test_switching_to_single_layout_releases_the_pinned_axis(self):
+        host = _Host()
+        host.plot_widget_secondary.plot(LATE_TIMES, np.zeros(50))
+        host._drive_linked_time_axis()
+        host.channel_selection.is_stacked = False
+
+        host._drive_linked_time_axis()
+
+        self.assertTrue(host.plot_widget.getViewBox().autoRangeEnabled()[0])
+
     def test_single_layout_leaves_the_axis_alone(self):
         host = _Host()
         host.channel_selection.is_stacked = False

@@ -8,7 +8,7 @@ Includes the active tabbed interface for time-series, spectrum, and sensor views
 from PyQt6.QtWidgets import (
     QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, 
     QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QWidget, QScrollArea, QTabWidget,
-    QSizePolicy, QButtonGroup,
+    QSizePolicy, QButtonGroup, QFrame,
 )
 from PyQt6.QtCore import Qt
 import pyqtgraph as pg
@@ -57,6 +57,14 @@ TIME_SERIES_PLOT_STRETCH = 1
 TIME_SERIES_FIXED_STRETCH = 0
 PLOT_LEGEND_OFFSET = (10, 10)
 LEGEND_TEXT_COLOR = '#1f2933'
+CONTROLS_DIVIDER_COLOR = '#c4cad1'
+CONTROLS_DIVIDER_HEIGHT = 20
+PLOT_TOGGLE_STYLE = (
+    "QPushButton { padding: 3px 12px; border: 1px solid #aab2bb; border-radius: 3px; background: #f6f7f9; color: #1f2933; }"
+    "QPushButton:hover { border-color: #6b7a8a; }"
+    "QPushButton:checked { background: #dfe6ee; border-color: #6b7a8a; font-weight: bold; }"
+    "QPushButton:disabled { color: #98a1ab; }"
+)
 
 
 class DisplayPanelsMixin:
@@ -436,38 +444,53 @@ class DisplayPanelsMixin:
         main_layout.setContentsMargins(*CONTROLS_MARGINS)
         main_layout.setSpacing(CONTROLS_SPACING)
         main_layout.addWidget(ChannelChipPanel(self.channel_selection))
-        main_layout.addLayout(self._build_view_row())
-        main_layout.addLayout(self._build_display_mode_row())
+        main_layout.addLayout(self._build_controls_row())
         self.channel_selection.subscribe(self._sync_plot_layout_views)
         self._sync_plot_layout_views()
         return group
 
-    def _build_view_row(self) -> QHBoxLayout:
-        """Y range, units, window size and view buttons."""
-        row = QHBoxLayout()
-        row.setSpacing(CONTROLS_SPACING)
+    @staticmethod
+    def _labeled(text: str, *widgets) -> QWidget:
+        """A label with its controls as one unit, so a wrapping row never splits them."""
+        box = QWidget()
+        layout = QHBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(CONTROLS_SPACING)
+        layout.addWidget(QLabel(text))
+        for widget in widgets:
+            layout.addWidget(widget)
+        return box
 
-        row.addWidget(QLabel("Y Range:"))
+    def _build_controls_row(self) -> FlowLayout:
+        """View and display-mode controls as one flowing row: a single line when the
+        window is wide, wrapping onto more lines only as it narrows."""
+        row = FlowLayout()
+        row.set_justified(True)
+        self._add_view_controls(row)
+        row.add_widget(self._make_divider())
+        self._add_display_mode_controls(row)
+        return row
+
+    def _add_view_controls(self, row: FlowLayout) -> None:
+        """Y range, units, window size, view buttons and the plot layout toggle."""
+
         self.yaxis_range_combo = QComboBox()
         self.yaxis_range_combo.addItems(["Adaptive", "Full-Scale"])
         self.yaxis_range_combo.setCurrentIndex(0)  # Default to Adaptive
         self.yaxis_range_combo.setToolTip("Adaptive: Auto-scale to visible data | Full-Scale: 0 to max ADC value")
         self.yaxis_range_combo.currentIndexChanged.connect(self.on_yaxis_range_changed)
-        row.addWidget(self.yaxis_range_combo)
+        row.add_widget(self._labeled("Y Range:", self.yaxis_range_combo))
 
-        row.addWidget(QLabel("Y Units:"))
         self.yaxis_units_combo = QComboBox()
         self.yaxis_units_combo.addItems(["Values", "Voltage"])
         self.yaxis_units_combo.setToolTip("Values: Raw ADC samples | Voltage: Convert using Vref")
         self.yaxis_units_combo.currentIndexChanged.connect(self.on_yaxis_units_changed)
-        row.addWidget(self.yaxis_units_combo)
+        row.add_widget(self._labeled("Y Units:", self.yaxis_units_combo))
 
-        row.addWidget(QLabel("Window Size:"))
         self.window_size_spin = QSpinBox()
         self.window_size_spin.setRange(WINDOW_SIZE_MIN, WINDOW_SIZE_MAX)
         self.window_size_spin.setValue(DEFAULT_WINDOW_SIZE)
         self.window_size_spin.setToolTip("Number of sweeps to display during capture (scrolling mode)")
-        row.addWidget(self.window_size_spin)
         self.live_time_window_spin = QDoubleSpinBox()
         self.live_time_window_spin.setRange(0.0, 60.0)
         self.live_time_window_spin.setDecimals(3)
@@ -476,33 +499,31 @@ class DisplayPanelsMixin:
         self.live_time_window_spin.setSuffix(' s')
         self.live_time_window_spin.setToolTip('TestBoard live time window; bounded by retained history. Zero uses Window Size in sweeps.')
         self.live_time_window_spin.valueChanged.connect(lambda: self.trigger_plot_update())
-        row.addWidget(self.live_time_window_spin)
+        row.add_widget(self._labeled("Window Size:", self.window_size_spin, self.live_time_window_spin))
 
         self.reset_graph_btn = QPushButton("Reset View")
         self.reset_graph_btn.clicked.connect(self.reset_graph_view)
         self.reset_graph_btn.setToolTip("Reset X-axis to show window size")
         self.reset_graph_btn.setMaximumWidth(100)
-        row.addWidget(self.reset_graph_btn)
-
-        row.addWidget(self._build_plot_layout_toggle())
+        row.add_widget(self.reset_graph_btn)
 
         self.full_view_btn = QPushButton("Full View")
         self.full_view_btn.clicked.connect(self.full_graph_view)
         self.full_view_btn.setToolTip("Show the complete capture from Start to Stop, loading cache data when needed")
         self.full_view_btn.setMaximumWidth(100)
         self.full_view_btn.setEnabled(False)  # Disabled by default (enabled after capture)
-        row.addWidget(self.full_view_btn)
+        row.add_widget(self.full_view_btn)
 
-        row.addStretch()
-        return row
+        row.add_widget(self._build_plot_layout_toggle())
 
     def _build_plot_layout_toggle(self) -> QWidget:
-        """'Plots: Stacked | Single' segmented toggle; shown only for two-array boards."""
+        """'Plots: Stacked | Single' toggle buttons; shown only for two-array boards."""
         self.plot_layout_toggle = QWidget()
         layout = QHBoxLayout(self.plot_layout_toggle)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setSpacing(CONTROLS_SPACING)
         layout.addWidget(QLabel("Plots:"))
+        self.plot_layout_toggle.setStyleSheet(PLOT_TOGGLE_STYLE)
         self.plot_layout_buttons = {}
         group = QButtonGroup(self.plot_layout_toggle)
         for plot_layout, text in ((PlotLayout.STACKED, "Stacked"), (PlotLayout.SINGLE, "Single")):
@@ -544,9 +565,17 @@ class DisplayPanelsMixin:
         else:
             self.plot_widget.setTitle(f"Array {model.scope.value}")
 
-    def _build_display_mode_row(self) -> FlowLayout:
-        """Repeat mode, baseline and ghost controls; wraps on narrow windows."""
-        row = FlowLayout()
+    @staticmethod
+    def _make_divider() -> QFrame:
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFrameShadow(QFrame.Shadow.Plain)
+        divider.setStyleSheet(f"color: {CONTROLS_DIVIDER_COLOR};")
+        divider.setFixedHeight(CONTROLS_DIVIDER_HEIGHT)
+        return divider
+
+    def _add_display_mode_controls(self, row: FlowLayout) -> None:
+        """Repeat mode, baseline and ghost controls."""
 
         self.show_all_repeats_radio = QCheckBox("All Repeats")
         self.show_all_repeats_radio.setChecked(True)
@@ -557,6 +586,7 @@ class DisplayPanelsMixin:
         self.show_average_radio.setChecked(False)
         self.show_average_radio.toggled.connect(self.trigger_plot_update)
         row.add_widget(self.show_average_radio)
+        row.add_widget(self._make_divider())
 
         self.subtract_baseline_check = QCheckBox("Subtract Baseline")
         self.subtract_baseline_check.setChecked(False)
@@ -569,6 +599,7 @@ class DisplayPanelsMixin:
         self.zero_signals_btn.setMaximumWidth(90)
         self.zero_signals_btn.clicked.connect(self.zero_plot_baselines)
         row.add_widget(self.zero_signals_btn)
+        row.add_widget(self._make_divider())
 
         self.remove_ghost_check = QCheckBox("Remove Ghost")
         self.remove_ghost_check.setChecked(False)
@@ -589,7 +620,6 @@ class DisplayPanelsMixin:
         )
         self.remove_ghost_attenuation_spin.valueChanged.connect(self._on_pzt_ghost_controls_changed)
         row.add_widget(self.remove_ghost_attenuation_spin)
-        return row
 
     def _on_pzt_ghost_controls_changed(self, _value=None):
         if not hasattr(self, 'set_pzt_ghost_removal_settings'):
@@ -648,7 +678,7 @@ class DisplayPanelsMixin:
 
         layout.addWidget(QLabel("Block Gap:"))
         self.block_gap_label = QLabel("- ms")
-        self.block_gap_label.setStyleSheet("QLabel { font-weight: bold; color: #FFFFFF; }")
+        self.block_gap_label.setStyleSheet("QLabel { font-weight: bold; }")
         layout.addWidget(self.block_gap_label)
 
         layout.addStretch()

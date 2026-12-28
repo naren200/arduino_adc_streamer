@@ -113,9 +113,9 @@ ADC Configuration offers **Voltage Reference** (2.5 V or 5 V input span) and
 **SPI CLK** in MHz (0.1-30, default 20). Clocks above 20 MHz are experimental;
 the recorded clock is requested Hz, not a measured SCLK. Gain and OSR are hidden.
 **Repeat Count** is 1-3 (default 1) settling conversions; only the final value is
-retained. **Use Vmid Sample** defaults off and controls an optional discarded
+retained. **Use Vmid Sample** defaults on and controls an optional discarded
 conversion on the firmware's fixed Vmid input. Mandatory firmware parking still
-runs. Vmid sampling forces **Sequence** to `manual`. With Vmid off, `auto1` is
+runs. Vmid sampling forces **Sequence** to `manual`, so untick it to use `auto1`. With Vmid off, `auto1` is
 available and shows effective repeat 1, preserving the requested manual repeat.
 Sweeps per block is fixed internally to 1 and hidden.
 

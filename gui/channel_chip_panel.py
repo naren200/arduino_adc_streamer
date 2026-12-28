@@ -12,7 +12,7 @@ from typing import Callable, Optional
 from PyQt6.QtCore import QPoint, QPointF, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLabel, QLayout, QLayoutItem, QLineEdit, QPushButton,
+    QFrame, QHBoxLayout, QLabel, QLayout, QLayoutItem, QLineEdit, QPushButton,
     QToolButton, QVBoxLayout, QWidget, QWidgetItem,
 )
 
@@ -23,7 +23,9 @@ from data_processing.channel_selection import (
 MAX_COLLAPSED_ROWS = 3
 FILTER_MIN_CHANNELS = 40
 MIN_PLACEMENTS_FOR_SIDE_BUTTONS = 2
-SWATCH_SIZE = 12
+CHIP_PAD_X = 8
+CHIP_MIN_WIDTH = 28
+DIVIDER_HEIGHT = 18
 BOX_SIZE = 13
 GAP = 5
 PAD_X = 6
@@ -36,16 +38,21 @@ EMPTY_TEXT = "No channels configured. Select sensors or channels in the Board pa
 SOLO_SUFFIX = "  ·  solo (Ctrl-click to restore)"
 FORCE_TITLE = "Force"
 
-CHECKED_BOX_BORDER = QColor("#4b5563")
-UNCHECKED_BOX_BORDER = QColor("#9aa5b1")
 CHECK_WIDTH = 1.8
-CHIP_BG_ON = QColor("#f1f4f7")
+CHIP_BG_ON = QColor("#3f4f61")
 CHIP_BG_OFF = QColor("#ffffff")
-CHIP_BORDER_ON = QColor("#b9c2cb")
-CHIP_BORDER_OFF = QColor("#cfd4d9")
+CHIP_BORDER_ON = QColor("#3f4f61")
+CHIP_BORDER_OFF = QColor("#aeb7c1")
 CHIP_BORDER_HOVER = QColor("#8a96a3")
+CHIP_TEXT_ON = QColor("#ffffff")
+CHIP_TEXT_OFF = QColor("#657080")
 TEXT_ON = QColor("#1f2933")
-TEXT_OFF = QColor("#777777")
+HEADER_ACTION_STYLE = (
+    "QToolButton#headerAction { padding: 1px 9px; border: 1px solid transparent; border-radius: 3px; color: #1f2933; }"
+    "QToolButton#headerAction:hover { background: #e3e8ee; border-color: #c4cad1; }"
+    "QToolButton#headerAction:pressed { background: #d3dae2; }"
+)
+DIVIDER_COLOR = "#c4cad1"
 HEADER_BOX_BORDER = QColor("#666666")
 MUTED_LABEL_COLOR = "#888888"
 CHECK_POINTS = ((0.2, 0.5), (0.43, 0.72), (0.8, 0.28))
@@ -60,12 +67,13 @@ class _FlowEntry:
 
 class FlowLayout(QLayout):
     """Left-to-right wrapping layout. `max_rows` caps the reported height; items
-    past it are laid out below and clipped by the parent widget."""
+    past it are laid out below and clipped by the parent widget. Optionally justified."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._entries: list[_FlowEntry] = []
         self._max_rows: Optional[int] = None
+        self._is_justified = False
         self.setContentsMargins(0, 0, 0, 0)
 
     def add_widget(self, widget: QWidget, starts_row: bool = False) -> None:
@@ -86,6 +94,12 @@ class FlowLayout(QLayout):
         if 0 <= index < len(self._entries):
             return self._entries.pop(index).item
         return None
+
+    def set_justified(self, is_justified: bool) -> None:
+        """Spread each full row (and a lone row) across the whole width."""
+        if is_justified != self._is_justified:
+            self._is_justified = is_justified
+            self.invalidate()
 
     def set_max_rows(self, rows: Optional[int]) -> None:
         if rows != self._max_rows:
@@ -120,25 +134,52 @@ class FlowLayout(QLayout):
         height = max((s.height() for s in sizes), default=0) + margins.top() + margins.bottom()
         return QSize(width, height)
 
-    def _row_bottoms(self, width: int, origin: Optional[QPoint] = None) -> list[int]:
-        """Lay items out in rows; return each row's bottom y. Places items when `origin` is given."""
+    def _split_rows(self, width: int) -> list[list[tuple[_FlowEntry, QSize]]]:
+        """Break the items into rows that fit `width`."""
         margins = self.contentsMargins()
         left, right_edge = margins.left(), width - margins.right()
-        x, y, row_height, bottoms = left, margins.top(), 0, []
+        rows: list[list[tuple[_FlowEntry, QSize]]] = []
+        current: list[tuple[_FlowEntry, QSize]] = []
+        x = left
         for entry in self._entries:
             if entry.item.isEmpty():
                 continue
             size = entry.item.sizeHint()
-            needs_wrap = x > left and (entry.starts_row or x + size.width() > right_edge)
-            if needs_wrap:
-                bottoms.append(y + row_height)
-                x, y, row_height = left, y + row_height + FLOW_SPACING_Y, 0
-            if origin is not None:
-                entry.item.setGeometry(QRect(origin + QPoint(x, y), size))
+            if current and (entry.starts_row or x + size.width() > right_edge):
+                rows.append(current)
+                current, x = [], left
+            current.append((entry, size))
             x += size.width() + FLOW_SPACING_X
-            row_height = max(row_height, size.height())
-        bottoms.append(y + row_height)
+        rows.append(current)
+        return rows
+
+    def _row_bottoms(self, width: int, origin: Optional[QPoint] = None) -> list[int]:
+        """Lay items out in rows; return each row's bottom y. Places items when `origin` is given."""
+        margins = self.contentsMargins()
+        rows = self._split_rows(width)
+        y, bottoms = margins.top(), []
+        for index, row in enumerate(rows):
+            row_height = max((size.height() for _, size in row), default=0)
+            if origin is not None:
+                is_spread = self._is_justified and (index < len(rows) - 1 or len(rows) == 1)
+                self._place_row(row, origin, y, row_height, width, is_spread)
+            bottoms.append(y + row_height)
+            y += row_height + FLOW_SPACING_Y
         return bottoms
+
+    def _place_row(self, row, origin: QPoint, y: int, row_height: int, width: int, is_spread: bool) -> None:
+        """Place one row, centred vertically; a spread row shares its spare width between the gaps."""
+        margins = self.contentsMargins()
+        left, right_edge = margins.left(), width - margins.right()
+        gap = FLOW_SPACING_X
+        if is_spread and len(row) > 1:
+            used = sum(size.width() for _, size in row)
+            gap = max(FLOW_SPACING_X, (right_edge - left - used) // (len(row) - 1))
+        x = left
+        for entry, size in row:
+            top = y + (row_height - size.height()) // 2
+            entry.item.setGeometry(QRect(origin + QPoint(x, top), size))
+            x += size.width() + gap
 
     def clear(self) -> None:
         while self._entries:
@@ -225,7 +266,7 @@ def _draw_check(painter: QPainter, rect: QRect, color: QColor, width: float = 1.
 
 
 class ChannelChip(_MarkedButton):
-    """One channel: neutral check box (check when shown) and short text."""
+    """One channel as a single pill: filled when shown, hollow when hidden."""
 
     def __init__(self, descriptor: ChannelDescriptor, parent: Optional[QWidget] = None) -> None:
         text = descriptor.placement if descriptor.kind is ChannelKind.SENSOR and descriptor.placement else descriptor.label
@@ -243,11 +284,11 @@ class ChannelChip(_MarkedButton):
             self.update()
 
     def sizeHint(self) -> QSize:
-        base = super().sizeHint()
-        return QSize(base.width(), max(base.height(), self.fontMetrics().height() + PAD_Y_TOTAL))
+        text_width = QFontMetrics(self.font()).horizontalAdvance(self.text())
+        return QSize(max(CHIP_MIN_WIDTH, text_width + 2 * CHIP_PAD_X), self.fontMetrics().height() + PAD_Y_TOTAL)
 
     def _text_color(self) -> QColor:
-        return TEXT_ON if self._is_shown else TEXT_OFF
+        return CHIP_TEXT_ON if self._is_shown else CHIP_TEXT_OFF
 
     def _paint_background(self, painter: QPainter) -> None:
         border = CHIP_BORDER_ON if self._is_shown else CHIP_BORDER_OFF
@@ -258,16 +299,11 @@ class ChannelChip(_MarkedButton):
         painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), CORNER_RADIUS, CORNER_RADIUS)
 
     def _paint_mark(self, painter: QPainter, rect: QRect) -> None:
-        swatch = QRect(rect.x(), (self.height() - SWATCH_SIZE) // 2, SWATCH_SIZE, SWATCH_SIZE)
-        if self._is_shown:
-            painter.setPen(QPen(CHECKED_BOX_BORDER, 1.2))
-            painter.setBrush(QColor("white"))
-        else:
-            painter.setPen(QPen(UNCHECKED_BOX_BORDER, 1.2))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(swatch, 3, 3)
-        if self._is_shown:
-            _draw_check(painter, swatch, TEXT_ON, CHECK_WIDTH)
+        """No mark: the fill carries the state."""
+
+    def _paint_text(self, painter: QPainter) -> None:
+        painter.setPen(self._text_color())
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
 
 
 class TriStateHeader(_MarkedButton):
@@ -319,7 +355,7 @@ class ChannelChipPanel(QWidget):
         self._chips: dict = {}
         self._group_boxes: list[tuple[QWidget, list[ChannelChip]]] = []
         self._headers: list[tuple[TriStateHeader, tuple]] = []
-        self._side_buttons: dict[str, QPushButton] = {}
+        self._side_buttons: dict[str, QToolButton] = {}
         self._build_skeleton()
         self.destroyed.connect(self._mark_dead)
         model.subscribe(self._on_model_changed)
@@ -335,7 +371,7 @@ class ChannelChipPanel(QWidget):
         return [header for header, _keys in self._headers]
 
     @property
-    def side_buttons(self) -> dict[str, QPushButton]:
+    def side_buttons(self) -> dict[str, QToolButton]:
         return dict(self._side_buttons)
 
     @property
@@ -377,6 +413,7 @@ class ChannelChipPanel(QWidget):
 
     def _build_header(self) -> QWidget:
         header = QWidget()
+        header.setStyleSheet(HEADER_ACTION_STYLE)
         flow = FlowLayout(header)
         title = QLabel("Channels")
         title.setStyleSheet("font-weight: bold;")
@@ -396,11 +433,23 @@ class ChannelChipPanel(QWidget):
         return header
 
     @staticmethod
-    def _action_button(text: str, intent: Callable[[], None], tooltip: str = "") -> QPushButton:
-        button = QPushButton(text)
+    def _action_button(text: str, intent: Callable[[], None], tooltip: str = "") -> QToolButton:
+        button = QToolButton()
+        button.setObjectName("headerAction")
+        button.setText(text)
+        button.setAutoRaise(True)
         button.setToolTip(tooltip)
         button.clicked.connect(lambda _checked=False: intent())
         return button
+
+    @staticmethod
+    def _make_divider() -> QFrame:
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFrameShadow(QFrame.Shadow.Plain)
+        divider.setStyleSheet(f"color: {DIVIDER_COLOR};")
+        divider.setFixedHeight(DIVIDER_HEIGHT)
+        return divider
 
     # -- model notifications --------------------------------------------
     def _mark_dead(self, *_args) -> None:
@@ -457,6 +506,7 @@ class ChannelChipPanel(QWidget):
         self._sides_box.setVisible(len(placements) >= MIN_PLACEMENTS_FOR_SIDE_BUTTONS)
         if len(placements) < MIN_PLACEMENTS_FOR_SIDE_BUTTONS:
             return
+        layout.addWidget(self._make_divider())
         for placement in placements:
             button = self._action_button(placement, lambda p=placement: self._model.toggle_side(p), f"Toggle {placement} on every sensor")
             self._side_buttons[placement] = button
