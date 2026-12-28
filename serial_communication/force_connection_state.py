@@ -41,7 +41,7 @@ def build_force_connecting_view_state() -> ForceConnectionViewState:
 
 def build_force_disconnected_view_state() -> ForceConnectionViewState:
     return ForceConnectionViewState(
-        connect_button_text="Auto-connect Force",
+        connect_button_text="Connect Force",
         port_selection_enabled=True,
         reset_button_enabled=False,
     )

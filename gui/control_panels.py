@@ -6,10 +6,9 @@ GUI components for serial connection, ADC configuration, acquisition settings, a
 
 from PyQt6.QtWidgets import (
     QGroupBox, QGridLayout, QLabel, QPushButton, QLineEdit,
-    QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QHBoxLayout, QMenu, QWidget,
+    QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QHBoxLayout, QVBoxLayout, QWidget,
 )
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QAction
+from PyQt6.QtCore import Qt, QTimer
 
 from constants.serial import (
     BUFFER_SIZE_MAX,
@@ -41,88 +40,115 @@ from constants.defaults_555 import (
 
 
 from gui.array_panel import ArrayPanelMixin
+from serial_communication.adc_connection_state import ADCConnectionState, build_disconnected_view_state
+from serial_communication.force_connection_state import ForceConnectionState, build_force_disconnected_view_state
+
+PORT_COMBO_MIN_CHARS = 14
+AUTO_CONNECT_FORCE_DELAY_MS = 300
 
 
 class ControlPanelsMixin(ArrayPanelMixin):
     """Mixin class for control panel GUI components."""
     
-    def create_serial_section(self) -> QGroupBox:
-        """Create serial connection control section."""
-        group = QGroupBox("Serial Connection")
-        layout = QGridLayout()
+    @staticmethod
+    def _build_port_combo() -> QComboBox:
+        combo = QComboBox()
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(PORT_COMBO_MIN_CHARS)
+        return combo
 
-        # ADC Port selection
-        layout.addWidget(QLabel("ADC Port:"), 0, 0)
-        self.port_combo = QComboBox()
-        layout.addWidget(self.port_combo, 0, 1)
-
+    def _build_serial_footer(self) -> QHBoxLayout:
+        footer = QHBoxLayout()
         self.refresh_ports_btn = QPushButton("Refresh")
         self.refresh_ports_btn.clicked.connect(self.update_port_list)
-        layout.addWidget(self.refresh_ports_btn, 0, 2)
+        footer.addWidget(self.refresh_ports_btn)
 
-        # ADC split-button: [Auto-connect ADC | ▾]
-        adc_btn_row = QWidget()
-        adc_btn_layout = QHBoxLayout(adc_btn_row)
-        adc_btn_layout.setContentsMargins(0, 0, 0, 0)
-        adc_btn_layout.setSpacing(0)
+        self.find_ports_btn = QPushButton("Find ports…")
+        self.find_ports_btn.clicked.connect(self.open_port_finder)
+        footer.addWidget(self.find_ports_btn)
 
-        self.connect_btn = QPushButton("Auto-connect ADC")
-        self.connect_btn.clicked.connect(self._toggle_adc_connection)
-        adc_btn_layout.addWidget(self.connect_btn)
-
-        self._adc_arrow_btn = QPushButton("▾")
-        self._adc_arrow_btn.setFixedWidth(24)
-        self._adc_arrow_btn.clicked.connect(self._show_adc_connect_menu)
-        adc_btn_layout.addWidget(self._adc_arrow_btn)
-
-        self._adc_connect_menu = QMenu(self)
-        self._adc_connect_menu.addAction(QAction("Manual connect…", self, triggered=self.connect_serial))
-
-        layout.addWidget(adc_btn_row, 1, 0, 1, 2)
-
-        # MCU label (shows detected MCU type)
         self.mcu_label = QLabel("MCU: -")
         self.mcu_label.setStyleSheet("QLabel { font-weight: bold; color: #2196F3; }")
-        layout.addWidget(self.mcu_label, 1, 2)
-
-        # Force sensor port selection
-        layout.addWidget(QLabel("Force Port:"), 2, 0)
-        self.force_port_combo = QComboBox()
-        layout.addWidget(self.force_port_combo, 2, 1, 1, 2)
-
-        # Force split-button: [Auto-connect Force | ▾]
-        force_btn_row = QWidget()
-        force_btn_layout = QHBoxLayout(force_btn_row)
-        force_btn_layout.setContentsMargins(0, 0, 0, 0)
-        force_btn_layout.setSpacing(0)
-
-        self.force_connect_btn = QPushButton("Auto-connect Force")
-        self.force_connect_btn.clicked.connect(self._toggle_force_connection)
-        force_btn_layout.addWidget(self.force_connect_btn)
-
-        self._force_arrow_btn = QPushButton("▾")
-        self._force_arrow_btn.setFixedWidth(24)
-        self._force_arrow_btn.clicked.connect(self._show_force_connect_menu)
-        force_btn_layout.addWidget(self._force_arrow_btn)
-
-        self._force_connect_menu = QMenu(self)
-        self._force_connect_menu.addAction(QAction("Manual connect…", self, triggered=self.connect_force_serial))
-
-        layout.addWidget(force_btn_row, 3, 0, 1, 2)
+        footer.addWidget(self.mcu_label, 1)
 
         self.force_reset_btn = QPushButton("Reset Load Cell")
         self.force_reset_btn.setEnabled(False)
         self.force_reset_btn.clicked.connect(self.reset_force_load_cell)
-        layout.addWidget(self.force_reset_btn, 3, 2)
+        footer.addWidget(self.force_reset_btn)
+        return footer
+
+    def _is_adc_idle(self) -> bool:
+        return getattr(self, "adc_conn_state", ADCConnectionState.DISCONNECTED) == ADCConnectionState.DISCONNECTED
+
+    def _is_force_idle(self) -> bool:
+        return getattr(self, "force_conn_state", ForceConnectionState.DISCONNECTED) == ForceConnectionState.DISCONNECTED
+
+    def refresh_serial_controls(self):
+        """Refresh/Find ports only while nothing is connected; Auto-connect while any device is idle."""
+        is_adc_idle = self._is_adc_idle()
+        is_force_idle = self._is_force_idle()
+        self.refresh_ports_btn.setVisible(is_adc_idle and is_force_idle)
+        self.find_ports_btn.setVisible(is_adc_idle and is_force_idle)
+        self.auto_connect_btn.setEnabled(is_adc_idle or is_force_idle)
+
+    def auto_connect_devices(self):
+        """Connect every idle device from the saved devices (ADC now, Force shortly after)."""
+        if self._is_adc_idle():
+            self._auto_connect_adc()
+        QTimer.singleShot(AUTO_CONNECT_FORCE_DELAY_MS, self._auto_connect_force_if_idle)
+
+    def _auto_connect_force_if_idle(self):
+        if self._is_force_idle():
+            self._auto_connect_force()
+
+    def _build_serial_header(self) -> QHBoxLayout:
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Serial Connection"))
+        header.addStretch()
+        self.auto_connect_btn = QPushButton("Auto-connect")
+        self.auto_connect_btn.setToolTip("Connect ADC and Force using the saved devices")
+        self.auto_connect_btn.clicked.connect(self.auto_connect_devices)
+        header.addWidget(self.auto_connect_btn)
+        return header
+
+    def create_serial_section(self) -> QWidget:
+        """Serial connection section: title line with Auto-connect, then manual port pickers."""
+        section = QWidget()
+        outer = QVBoxLayout(section)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+        outer.addLayout(self._build_serial_header())
+        outer.addWidget(self._build_serial_group())
+        self.refresh_serial_controls()
+        return section
+
+    def _build_serial_group(self) -> QGroupBox:
+        group = QGroupBox()
+        layout = QGridLayout()
+
+        self.port_combo = self._build_port_combo()
+        layout.addWidget(self.port_combo, 0, 0)
+        self.connect_btn = QPushButton(build_disconnected_view_state().connect_button_text)
+        self.connect_btn.clicked.connect(self._toggle_adc_connection)
+        layout.addWidget(self.connect_btn, 0, 1)
+
+        self.force_port_combo = self._build_port_combo()
+        layout.addWidget(self.force_port_combo, 1, 0)
+        self.force_connect_btn = QPushButton(build_force_disconnected_view_state().connect_button_text)
+        self.force_connect_btn.clicked.connect(self._toggle_force_connection)
+        layout.addWidget(self.force_connect_btn, 1, 1)
+
+        layout.addLayout(self._build_serial_footer(), 2, 0, 1, 2)
+        layout.setColumnStretch(0, 1)
 
         # Array operation mode selector (shown only for Array_PZT_PZR* MCU)
         self.array_mode_label = QLabel("Array Mode:")
-        layout.addWidget(self.array_mode_label, 4, 0)
+        layout.addWidget(self.array_mode_label, 3, 0)
         self.array_mode_combo = QComboBox()
         self.array_mode_combo.addItems(["PZT", "PZR"])
         self.array_mode_combo.setCurrentText("PZT")
         self.array_mode_combo.currentTextChanged.connect(self.on_array_operation_mode_changed)
-        layout.addWidget(self.array_mode_combo, 4, 1, 1, 2)
+        layout.addWidget(self.array_mode_combo, 3, 1)
         self.array_mode_label.hide()
         self.array_mode_combo.hide()
 

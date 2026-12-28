@@ -25,7 +25,6 @@ class CaptureLifecycleHarness(CaptureLifecycleMixin):
     def __init__(self):
         self.serial_port = None
         self.port_combo = FakeControl()
-        self.refresh_ports_btn = FakeControl()
         self.vref_combo = FakeControl()
         self.osr_combo = FakeControl()
         self.gain_combo = FakeControl()

@@ -6,8 +6,7 @@ Handles ADC serial port connection and communication.
 
 from diagnostics import diagnostic
 import serial
-import serial.tools.list_ports
-from PyQt6.QtWidgets import QMessageBox
+from PyQt6.QtWidgets import QInputDialog, QMessageBox
 from PyQt6.QtCore import QTimer
 
 from config.mcu_state import (
@@ -26,8 +25,16 @@ from serial_communication.adc_connection_state import (
     build_default_last_sent_config,
     build_disconnected_view_state,
 )
-from serial_communication.device_config import connected_port_name, find_adc_port, load_device_config
+from serial_communication.device_config import DEVICE_CONFIG_PATH, connected_port_name, find_role_port, scan_configured_devices, scan_configured_ports
+from serial_communication.device_registry import DeviceRegistry
+from serial_communication.device_types import DeviceRole
+from serial_communication.port_scanner import format_port_label, list_ports, parse_port_label, select_port_in_combo
+from gui.port_finder_dialog import PortFinderDialog
 from serial_communication.adc_session import ADCSessionController
+
+
+# Idle defaults differ so ADC and Force do not start on the same port.
+DEFAULT_PORT_INDEX = {DeviceRole.ADC: 0, DeviceRole.FORCE: 1}
 
 
 class ADCSerialMixin:
@@ -42,7 +49,7 @@ class ADCSerialMixin:
         self.stop_btn.setEnabled(view_state.stop_enabled)
         self.statusBar().showMessage(view_state.status_message)
         self.port_combo.setEnabled(view_state.port_selection_enabled)
-        self.refresh_ports_btn.setEnabled(view_state.port_selection_enabled)
+        self.refresh_serial_controls()
 
     def _clear_adc_line_waiters(self):
         if getattr(self, "adc_session", None) is not None:
@@ -71,18 +78,63 @@ class ADCSerialMixin:
         return ADCSessionController.parse_ack_line(line)
     
     def update_port_list(self):
-        """Update the list of available serial ports."""
-        self.port_combo.clear()
-        self.force_port_combo.clear()
-        ports = serial.tools.list_ports.comports()
-        for port in ports:
-            port_text = f"{port.device} - {port.description}"
-            self.port_combo.addItem(port_text)
-            self.force_port_combo.addItem(port_text)
+        """Fill both port combos with every available port; a port held by one device is hidden from the other."""
+        ports = list_ports()
+        self._fill_port_combo(self.port_combo, ports, DeviceRole.ADC)
+        self._fill_port_combo(self.force_port_combo, ports, DeviceRole.FORCE)
 
-        if self.port_combo.count() == 0:
-            self.port_combo.addItem("No ports found")
-            self.force_port_combo.addItem("No ports found")
+    def _connected_devices(self) -> dict[DeviceRole, str | None]:
+        return {
+            DeviceRole.ADC: connected_port_name(getattr(self, "serial_port", None)),
+            DeviceRole.FORCE: connected_port_name(getattr(self, "force_serial_port", None)),
+        }
+
+    def _fill_port_combo(self, combo, ports, role: DeviceRole):
+        """Plain 'port - description' list; keeps a still-listed selection, else a role-specific default."""
+        connected = self._connected_devices()
+        held_by_other = {device for other, device in connected.items() if other is not role and device}
+        available = [port for port in ports if port.device not in held_by_other]
+        previous_device = parse_port_label(combo.currentText()) if combo.count() else None
+        combo.clear()
+        for port in available:
+            combo.addItem(format_port_label(port.device, port.description))
+        if combo.count() == 0:
+            combo.addItem("No ports found")
+            return
+        combo.setCurrentIndex(min(DEFAULT_PORT_INDEX[role], combo.count() - 1))
+        for device in (previous_device, connected[role]):
+            if device:
+                select_port_in_combo(combo, device)
+
+    def _record_board_name(self, outcome):
+        """Store the name the board reported for a saved ADC device; ask the user if it reported none."""
+        saved = next((item for item in scan_configured_ports()
+                      if item.port.device == outcome.port_name and item.saved_role is DeviceRole.ADC), None)
+        if saved is None:
+            return
+        name = build_detected_mcu_state(outcome.mcu_name).label_text if outcome.mcu_name else self._ask_unknown_board_name()
+        if name and name != saved.saved_entry["name"]:
+            DeviceRegistry(DEVICE_CONFIG_PATH).upsert(DeviceRole.ADC, saved.port, name)
+            self.update_port_list()
+
+    def _ask_unknown_board_name(self) -> str | None:
+        name, accepted = QInputDialog.getText(
+            self, "Unknown board",
+            "This board did not report a name (unknown board).\nEnter a name for it:",
+        )
+        return name.strip() if accepted and name.strip() else None
+
+    def open_port_finder(self):
+        """Let the user label ports as ADC/Force; saved devices feed auto-connect for everyone."""
+        registry = DeviceRegistry(DEVICE_CONFIG_PATH)
+        dialog = PortFinderDialog(
+            self,
+            scan=scan_configured_devices,
+            save=registry.upsert,
+            delete=registry.remove,
+        )
+        dialog.exec()
+        self.update_port_list()
 
     def toggle_connection(self):
         """Connect or disconnect from the serial port."""
@@ -92,24 +144,16 @@ class ADCSerialMixin:
             self.disconnect_serial()
 
     def _toggle_adc_connection(self):
-        """Main button handler: auto-connect when disconnected, disconnect when connected."""
+        """Main button handler: connect the selected port when disconnected, disconnect when connected."""
         if self.adc_conn_state == ADCConnectionState.CONNECTED:
             self.disconnect_serial()
         elif self.adc_conn_state == ADCConnectionState.DISCONNECTED:
-            self._auto_connect_adc()
-
-    def _show_adc_connect_menu(self):
-        adc_state = getattr(self, "adc_conn_state", ADCConnectionState.DISCONNECTED)
-        if adc_state != ADCConnectionState.DISCONNECTED:
-            return
-        btn = self._adc_arrow_btn
-        pos = btn.mapToGlobal(btn.rect().bottomLeft())
-        self._adc_connect_menu.exec(pos)
+            self.connect_serial()
 
     def _auto_connect_adc(self):
         """Try to connect to the first matching ADC device from adc_devices.json silently."""
         exclude_port = connected_port_name(getattr(self, "force_serial_port", None))
-        port, dev = find_adc_port(exclude_port=exclude_port)
+        port, dev = find_role_port(DeviceRole.ADC, exclude_port=exclude_port)
         if port is None:
             self.log_status("[Auto-connect ADC] No configured ADC device found — connect manually")
             return
@@ -118,10 +162,7 @@ class ADCSerialMixin:
         diagnostic(self, 'debug', f"Auto-connect discovered {dev['name']} on {port} (S/N: {sn})")
 
         # Pre-select the port in the combo so the UI stays coherent
-        for i in range(self.port_combo.count()):
-            if self.port_combo.itemText(i).startswith(port):
-                self.port_combo.setCurrentIndex(i)
-                break
+        select_port_in_combo(self.port_combo, port)
 
         self._start_adc_connect(
             port,
@@ -136,7 +177,10 @@ class ADCSerialMixin:
             return
 
         port_text = self.port_combo.currentText()
-        port_name = port_text.split(" - ")[0]
+        port_name = parse_port_label(port_text)
+        if port_name == connected_port_name(getattr(self, "force_serial_port", None)):
+            diagnostic(self, 'error', f"{port_name} is already used by the Force sensor", status='Port already in use by Force.')
+            return
 
         self._start_adc_connect(
             port_name,
@@ -165,6 +209,7 @@ class ADCSerialMixin:
 
     def _on_adc_connect_success(self, outcome):
         self._sync_adc_transport_state()
+        self.update_port_list()
 
         if outcome.mcu_name:
             self._apply_mcu_state(build_detected_mcu_state(outcome.mcu_name))
@@ -172,6 +217,7 @@ class ADCSerialMixin:
             self._apply_mcu_state(build_unknown_mcu_state())
 
         self.update_gui_for_mcu()
+        self._record_board_name(outcome)
         self._adc_connect_on_connected(outcome)
 
     def _on_adc_connect_failure(self, message: str):
@@ -243,6 +289,7 @@ class ADCSerialMixin:
             for warning in outcome.warnings:
                 diagnostic(self, 'warning', f"WARNING: {warning}")
             self._sync_adc_transport_state()
+            self.update_port_list()
             self._clear_adc_line_waiters()
             
             # Reset MCU detection

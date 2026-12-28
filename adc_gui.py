@@ -162,8 +162,7 @@ class ADCStreamerGUI(
         # Auto-connect on startup (configurable via adc_devices.json)
         cfg = load_device_config()
         if cfg.get("auto_connect", True):
-            QTimer.singleShot(300, self._auto_connect_adc)
-            QTimer.singleShot(600, self._auto_connect_force)
+            QTimer.singleShot(300, self.auto_connect_devices)
 
     def _init_serial_state(self):
         """Initialize serial connection state."""

@@ -17,7 +17,9 @@ from serial_communication.force_connection_state import (
     ForceConnectionState,
     build_force_disconnected_view_state,
 )
-from serial_communication.device_config import connected_port_name, find_force_port
+from serial_communication.device_config import connected_port_name, find_role_port
+from serial_communication.device_types import DeviceRole
+from serial_communication.port_scanner import parse_port_label, select_port_in_combo
 from serial_communication.force_session import ForceSessionController
 
 
@@ -29,6 +31,7 @@ class ForceSerialMixin:
         self.force_port_combo.setEnabled(view_state.port_selection_enabled)
         if hasattr(self, "force_reset_btn") and self.force_reset_btn is not None:
             self.force_reset_btn.setEnabled(view_state.reset_button_enabled)
+        self.refresh_serial_controls()
 
     def _sync_force_transport_state(self):
         """Mirror controller-owned transport objects on the GUI for existing callers."""
@@ -63,24 +66,16 @@ class ForceSerialMixin:
             self.disconnect_force_serial()
 
     def _toggle_force_connection(self):
-        """Main button handler: auto-connect when disconnected, disconnect when connected."""
+        """Main button handler: connect the selected port when disconnected, disconnect when connected."""
         if self.force_conn_state == ForceConnectionState.CONNECTED:
             self.disconnect_force_serial()
         elif self.force_conn_state == ForceConnectionState.DISCONNECTED:
-            self._auto_connect_force()
-
-    def _show_force_connect_menu(self):
-        force_state = getattr(self, "force_conn_state", ForceConnectionState.DISCONNECTED)
-        if force_state != ForceConnectionState.DISCONNECTED:
-            return
-        btn = self._force_arrow_btn
-        pos = btn.mapToGlobal(btn.rect().bottomLeft())
-        self._force_connect_menu.exec(pos)
+            self.connect_force_serial()
 
     def _auto_connect_force(self):
         """Try to connect to the first matching Force device from adc_devices.json silently."""
         exclude_port = connected_port_name(getattr(self, "serial_port", None))
-        port, dev = find_force_port(exclude_port=exclude_port)
+        port, dev = find_role_port(DeviceRole.FORCE, exclude_port=exclude_port)
         if port is None:
             self.log_status("[Auto-connect Force] No configured Force device found — connect manually")
             return
@@ -89,10 +84,7 @@ class ForceSerialMixin:
         diagnostic(self, 'debug', f"Auto-connect discovered {dev['name']} on {port} (S/N: {sn})", device_role='force')
 
         # Pre-select the port in the combo so the UI stays coherent
-        for i in range(self.force_port_combo.count()):
-            if self.force_port_combo.itemText(i).startswith(port):
-                self.force_port_combo.setCurrentIndex(i)
-                break
+        select_port_in_combo(self.force_port_combo, port)
 
         self._start_force_connect(
             port,
@@ -110,7 +102,10 @@ class ForceSerialMixin:
             return
 
         port_text = self.force_port_combo.currentText()
-        port_name = port_text.split(" - ")[0]
+        port_name = parse_port_label(port_text)
+        if port_name == connected_port_name(getattr(self, "serial_port", None)):
+            diagnostic(self, 'error', f"{port_name} is already used by the ADC", status='Port already in use by ADC.', device_role='force')
+            return
 
         self._start_force_connect(
             port_name,
@@ -142,6 +137,7 @@ class ForceSerialMixin:
 
     def _on_force_connect_success(self, outcome):
         self._sync_force_transport_state()
+        self.update_port_list()
         self.log_status(f"Calibrating force sensors (collecting {FORCE_CALIBRATION_SAMPLES} samples)…")
         QTimer.singleShot(3000, self._warn_if_no_force_data_received)
 
@@ -205,6 +201,7 @@ class ForceSerialMixin:
                 diagnostic(self, 'warning', f"WARNING: {warning}", device_role='force')
 
             self._sync_force_transport_state()
+            self.update_port_list()
             state.selected_port_text = None
             state.recent_raw_samples.clear()
             

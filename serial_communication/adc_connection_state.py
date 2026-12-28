@@ -133,7 +133,7 @@ def build_connecting_view_state() -> ADCConnectionViewState:
 
 def build_disconnected_view_state() -> ADCConnectionViewState:
     return ADCConnectionViewState(
-        connect_button_text="Auto-connect ADC",
+        connect_button_text="Connect ADC",
         configure_enabled=False,
         configure_style=None,
         start_enabled=False,

@@ -435,7 +435,6 @@ class CaptureLifecycleMixin:
         """Enable or disable configuration controls."""
         self._acquisition_controls_enabled = enabled
         self.port_combo.setEnabled(enabled and not self.serial_port)
-        self.refresh_ports_btn.setEnabled(enabled and not self.serial_port)
 
         self.vref_combo.setEnabled(enabled)
         self.osr_combo.setEnabled(enabled)
