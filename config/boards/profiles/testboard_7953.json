@@ -83,7 +83,7 @@
         },
         "vmid_sampling": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "label": "Use Vmid Sample",
           "policy": "editable",
           "section": "acquisition",

@@ -75,7 +75,7 @@ def test_bad_definitions_fail_startup(definitions, edit):
 
 def test_requested_effective_rules_and_profile_only_scan(definitions):
     context = BoardRegistry(definitions).context('TestBoard_7953')
-    auto = context.mode.resolve_settings({'settling_conversions': 3, 'sequence': 'auto1', 'scan_order': 'invalid'})
+    auto = context.mode.resolve_settings({'vmid_sampling': False, 'settling_conversions': 3, 'sequence': 'auto1', 'scan_order': 'invalid'})
     assert auto.requested['settling_conversions'] == 3
     assert auto.effective['settling_conversions'] == 1
     assert not auto.enabled['settling_conversions']

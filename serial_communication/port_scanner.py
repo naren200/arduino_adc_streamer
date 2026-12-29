@@ -19,6 +19,12 @@ from serial_communication.device_types import (
 
 
 PORT_LABEL_SEPARATOR = " - "
+LEGACY_NAME_PREFIX = "MCU: "
+
+
+def bare_device_name(saved_name: str) -> str:
+    """Saved names written by older versions carry the "MCU: " label prefix; the name is what follows it."""
+    return saved_name.removeprefix(LEGACY_NAME_PREFIX).strip()
 
 
 def format_port_label(device: str, name: str) -> str:

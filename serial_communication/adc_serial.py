@@ -25,10 +25,10 @@ from serial_communication.adc_connection_state import (
     build_default_last_sent_config,
     build_disconnected_view_state,
 )
-from serial_communication.device_config import DEVICE_CONFIG_PATH, connected_port_name, find_role_port, scan_configured_devices, scan_configured_ports
+from serial_communication.device_config import DEVICE_CONFIG_PATH, connected_port_name, find_role_port, load_device_config, scan_configured_devices, scan_configured_ports
 from serial_communication.device_registry import DeviceRegistry
 from serial_communication.device_types import DeviceRole
-from serial_communication.port_scanner import format_port_label, list_ports, parse_port_label, select_port_in_combo
+from serial_communication.port_scanner import bare_device_name, format_port_label, list_ports, parse_port_label, scan_ports, select_port_in_combo
 from gui.port_finder_dialog import PortFinderDialog
 from serial_communication.adc_session import ADCSessionController
 
@@ -90,14 +90,16 @@ class ADCSerialMixin:
         }
 
     def _fill_port_combo(self, combo, ports, role: DeviceRole):
-        """Plain 'port - description' list; keeps a still-listed selection, else a role-specific default."""
+        """'port - saved name' (else description) list; keeps a still-listed selection, else a role-specific default."""
         connected = self._connected_devices()
         held_by_other = {device for other, device in connected.items() if other is not role and device}
         available = [port for port in ports if port.device not in held_by_other]
         previous_device = parse_port_label(combo.currentText()) if combo.count() else None
+        saved_names = {item.port.device: bare_device_name(item.saved_entry["name"])
+                       for item in scan_ports(load_device_config(), ports) if item.saved_entry and item.saved_entry.get("name")}
         combo.clear()
         for port in available:
-            combo.addItem(format_port_label(port.device, port.description))
+            combo.addItem(format_port_label(port.device, saved_names.get(port.device, port.description)))
         if combo.count() == 0:
             combo.addItem("No ports found")
             return
@@ -112,7 +114,7 @@ class ADCSerialMixin:
                       if item.port.device == outcome.port_name and item.saved_role is DeviceRole.ADC), None)
         if saved is None:
             return
-        name = build_detected_mcu_state(outcome.mcu_name).label_text if outcome.mcu_name else self._ask_unknown_board_name()
+        name = outcome.mcu_name.strip() if outcome.mcu_name else self._ask_unknown_board_name()
         if name and name != saved.saved_entry["name"]:
             DeviceRegistry(DEVICE_CONFIG_PATH).upsert(DeviceRole.ADC, saved.port, name)
             self.update_port_list()

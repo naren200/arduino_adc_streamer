@@ -90,12 +90,17 @@ def _record_with_saved_adc(gui, saved_name, mcu_name, asked_name="Bench board"):
 def test_board_reported_name_replaces_placeholder_without_asking(gui):
     ask = _record_with_saved_adc(gui, "ADC 20321350", "TestBoard_7953")
     ask.assert_not_called()
-    assert [name for _, _, name in RecordingRegistry.upserts] == ["MCU: TestBoard_7953"]
+    assert [name for _, _, name in RecordingRegistry.upserts] == ["TestBoard_7953"]
 
 
 def test_unchanged_board_name_is_not_rewritten(gui):
-    _record_with_saved_adc(gui, "MCU: TestBoard_7953", "TestBoard_7953")
+    _record_with_saved_adc(gui, "TestBoard_7953", "TestBoard_7953")
     assert RecordingRegistry.upserts == []
+
+
+def test_legacy_prefixed_name_is_rewritten_without_prefix(gui):
+    _record_with_saved_adc(gui, "MCU: TestBoard_7953", "TestBoard_7953")
+    assert [name for _, _, name in RecordingRegistry.upserts] == ["TestBoard_7953"]
 
 
 def test_unknown_board_asks_user_for_a_name(gui):
@@ -172,3 +177,14 @@ def test_idle_combos_list_every_port_and_force_defaults_to_a_different_one(gui):
 def test_unknown_board_cancelled_prompt_keeps_existing_name(gui):
     _record_with_saved_adc(gui, "ADC 20321350", None, asked_name=None)
     assert RecordingRegistry.upserts == []
+
+
+def test_saved_port_shows_its_name_without_legacy_prefix(gui):
+    from serial_communication.device_types import PortInfo
+
+    ports = [PortInfo("COM3", "USB Serial Device", 0x16C0, 0x0483, "20321350"), PortInfo("COM4", "Other", 1, 2, None)]
+    config = {"adc_devices": [{"name": "MCU: TestBoard_7953", "vid": "0x16C0", "pid": "0x0483", "serial_number": "20321350"}]}
+    with patch("serial_communication.adc_serial.list_ports", return_value=ports), \
+         patch("serial_communication.adc_serial.load_device_config", return_value=config):
+        gui.update_port_list()
+    assert [gui.port_combo.itemText(i) for i in range(2)] == ["COM3 - TestBoard_7953", "COM4 - Other"]
