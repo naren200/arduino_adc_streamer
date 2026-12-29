@@ -398,7 +398,7 @@ class ControlPanelsMixin(ArrayPanelMixin):
         layout.addWidget(self.board_sequence_combo, 8, 1, 1, 2)
         self.display_array_label = QLabel("Display Array:")
         self.display_array_combo = QComboBox()
-        self.display_array_combo.addItems(["1", "2"])
+        self.display_array_combo.addItems(["Both", "Array 1", "Array 2"])
         self.display_array_combo.currentTextChanged.connect(self.on_display_array_changed)
         layout.addWidget(self.display_array_label, 9, 0)
         layout.addWidget(self.display_array_combo, 9, 1, 1, 2)

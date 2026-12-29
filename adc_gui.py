@@ -91,6 +91,7 @@ from data_processing import (
     DataProcessorMixin,
     SpectrumProcessorMixin,
 )
+from data_processing.channel_selection import ChannelSelectionModel
 from data_processing.force_state import build_default_force_runtime_state
 from file_operations import (
     ArchiveLoaderMixin,
@@ -268,10 +269,10 @@ class ADCStreamerGUI(
 
     def _init_ui_state(self):
         """Initialize UI-related state."""
-        self.channel_checkboxes: Dict[int, QCheckBox] = {}
+        self.channel_selection = ChannelSelectionModel()
+        self.channel_selection.subscribe(lambda: self.trigger_plot_update())
+        self.channel_selection.subscribe(self.on_channel_scope_changed)
         self.rosette_channel_checkboxes: Dict[object, QCheckBox] = {}
-        self.force_x_checkbox: Optional[QCheckBox] = None
-        self.force_z_checkbox: Optional[QCheckBox] = None
         self.rosette_force_x_checkbox: Optional[QCheckBox] = None
         self.rosette_force_z_checkbox: Optional[QCheckBox] = None
         

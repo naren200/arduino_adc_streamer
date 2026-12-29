@@ -182,7 +182,7 @@ def test_json_only_board_gui_configure_capture_archive_and_transition(future_boa
         gui.pzt_sequence_input.setText('1,3')
         assert gui.active_sensor_config_name == layout['name']
         assert gui.board_spi_clock_spin.value() == 7
-        assert gui.display_array_combo.count() == 3 and gui.display_array_id == 2
+        assert gui.display_array_combo.count() == 4 and gui.display_array_id == 2  # Both + 3 arrays
         gui.sampled_array_combo.setCurrentIndex(gui.sampled_array_combo.findData('7'))
         assert gui.get_array_selection() == '7' and gui.display_array_id == 7
         gui.use_ground_check.setChecked(True)

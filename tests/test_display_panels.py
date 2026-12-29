@@ -5,8 +5,10 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pyqtgraph as pg
 from PyQt6.QtWidgets import QApplication
 
+from data_processing.channel_selection import ChannelSelectionModel
 from gui.display_panels import DisplayPanelsMixin
 
 
@@ -30,6 +32,9 @@ class DisplayPanelsHarness(DisplayPanelsMixin):
     def __init__(self):
         self.remove_ghost_check = DummyCheckBox(True)
         self.remove_ghost_attenuation_spin = DummySpinBox(0.5)
+        self.channel_selection = ChannelSelectionModel()
+        self.plot_widget = pg.PlotWidget()
+        self.plot_widget_secondary = pg.PlotWidget()
         self.settings_calls = []
         self.reset_calls = []
 
@@ -38,12 +43,6 @@ class DisplayPanelsHarness(DisplayPanelsMixin):
 
     def reset_pressure_force_display_for_baseline_change(self):
         self.reset_calls.append(True)
-
-    def select_all_channels(self):
-        pass
-
-    def deselect_all_channels(self):
-        pass
 
     def on_yaxis_range_changed(self):
         pass

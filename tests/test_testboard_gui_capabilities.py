@@ -10,6 +10,7 @@ import pytest
 from PyQt6.QtWidgets import QApplication
 
 from config.adc_configuration_service import ADCConfigurationRequest, ADCConfigurationService
+from data_processing.channel_selection import ArrayScope
 from config.mcu_profile import resolve_mcu_profile
 from config.sensor_config import normalize_combined_sensor_config, SensorConfigStore
 from config.testboard_acquisition import build_descriptor, descriptor_specs, normalize_settings
@@ -194,6 +195,8 @@ def test_gui_constraints_board_transition_and_default_controls(gui):
     gui.use_ground_check.setChecked(False)
     assert gui.repeat_spin.maximum()==3 and gui.repeat_spin.value()==1
     assert gui.buffer_spin.isHidden() and gui.channels_input.isHidden() and gui.ground_pin_spin.isHidden()
+    assert gui.use_ground_check.isChecked()  # Vmid sampling defaults on for this board
+    gui.use_ground_check.setChecked(False)  # auto sequences need Vmid off
     gui.repeat_spin.setValue(3)
     gui.testboard_sequence_combo.setCurrentText('auto1')
     assert gui.config['repeat']==1 and gui.config['testboard_channel_repeat']==3
@@ -236,12 +239,13 @@ def test_display_array_refresh_uses_frozen_capture_without_current_array_profile
     gui.display_array_combo.blockSignals(True)
     gui.display_array_combo.clear()
     gui.display_array_combo.blockSignals(False)
-    gui.display_array_id = 2
+    gui.channel_selection.set_scope(ArrayScope.ARRAY_2)
     gui.refresh_display_array_control()
     assert not gui.display_array_combo.isHidden()
     assert gui.display_array_combo.isEnabled()
-    assert [gui.display_array_combo.itemText(i) for i in range(gui.display_array_combo.count())] == ['1', '2']
-    assert gui.display_array_combo.currentText() == '2'
+    assert [gui.display_array_combo.itemText(i) for i in range(gui.display_array_combo.count())] == ['Both', 'Array 1', 'Array 2']
+    assert gui.display_array_combo.currentText() == 'Array 2'
+    assert gui.display_array_id == 2
     assert gui.array_capture_descriptor == descriptor
 
 
@@ -254,7 +258,7 @@ def test_live_capture_has_visible_curves_on_selected_array(gui, tmp_path, displa
     from serial_communication.adc_session import ADCSessionController
     gui._build_adc_configuration_request()
     gui.update_channel_list()
-    gui.display_array_combo.setCurrentText(display_array)
+    gui.display_array_combo.setCurrentText(f'Array {display_array}')
     gui.show()
     QApplication.processEvents()
     if zoomed:
@@ -420,7 +424,7 @@ def test_switching_display_keeps_capture_descriptor_buffer_and_validity(gui):
     descriptor=copy.deepcopy(gui.testboard_capture_descriptor)
     original=gui.raw_data_buffer.copy()
     with patch.object(gui,'send_command') as send:
-        gui.display_array_combo.setCurrentText('2')
+        gui.display_array_combo.setCurrentText('Array 2')
         assert all(s['array_number']==2 for s in gui.get_display_channel_specs())
         assert gui.config_is_valid and gui.is_capturing
         assert gui.display_array_combo.isEnabled() and not gui.testboard_sequence_combo.isEnabled()
@@ -450,7 +454,7 @@ def test_export_reload_preserves_both_arrays_after_disconnect(gui, tmp_path, dis
     gui.raw_data_buffer = np.tile(payload, (32, 1))
     gui.sweep_timestamps_buffer = np.arange(32) * .01
     gui.samples_per_sweep = 20; gui.sweep_count = 32; gui.buffer_write_index = 32
-    gui.display_array_combo.setCurrentText(display_array)
+    gui.display_array_combo.setCurrentText(f'Array {display_array}')
     gui.current_mcu = 'Unknown'; gui.update_gui_for_mcu()
     gui.dir_input.setText(str(tmp_path)); gui.filename_input.setText('two_arrays')
     with patch('file_operations.data_exporter.QMessageBox.information'), patch('file_operations.data_exporter.QMessageBox.warning') as warning:

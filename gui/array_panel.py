@@ -1,6 +1,8 @@
 """Multi-array sensor/display components; scalar controls bind board parameters."""
 from config.array_scan import selected_arrays
+from config.acquisition_runtime import ARRAY_TEXT_PREFIX, BOTH_ARRAYS_TEXT, MIN_ARRAYS_FOR_BOTH
 from config.boards.settings import context_for, parameter_values, legacy_updates
+from data_processing.channel_selection import ArrayScope
 
 
 class ArrayPanelMixin:
@@ -76,7 +78,26 @@ class ArrayPanelMixin:
         self.display_array_id = array
         self.display_array_combo.blockSignals(True)
         self.display_array_combo.clear()
-        self.display_array_combo.addItems([str(a) for a in arrays])
-        self.display_array_combo.setCurrentText(str(array))
+        if len(arrays) >= MIN_ARRAYS_FOR_BOTH:
+            self.display_array_combo.addItem(BOTH_ARRAYS_TEXT)
+        self.display_array_combo.addItems([f"{ARRAY_TEXT_PREFIX}{a}" for a in arrays])
         self.display_array_combo.blockSignals(False)
         self.display_array_combo.setEnabled(len(arrays) > 1)
+        self.select_display_array_combo_entry()
+
+    def select_display_array_combo_entry(self):
+        """Point the combo at the model scope without echoing it back as an intent."""
+        combo = getattr(self, "display_array_combo", None)
+        if combo is None:
+            return
+        scope = self.channel_selection.scope
+        scoped_text = f"{ARRAY_TEXT_PREFIX}{scope.value}"
+        if scope is not ArrayScope.BOTH and combo.findText(scoped_text) >= 0:
+            text = scoped_text
+        elif combo.findText(BOTH_ARRAYS_TEXT) >= 0:
+            text = BOTH_ARRAYS_TEXT
+        else:
+            text = f"{ARRAY_TEXT_PREFIX}{getattr(self, 'display_array_id', None)}"
+        combo.blockSignals(True)
+        combo.setCurrentText(text)
+        combo.blockSignals(False)

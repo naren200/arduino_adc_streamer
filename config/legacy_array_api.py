@@ -52,7 +52,6 @@ class LegacyArrayAPI:
     _testboard_controls_active = _legacy_attribute('_array_controls_active')
     _pre_testboard_config = _legacy_attribute('_pre_array_config')
     _pre_testboard_sensor_name = _legacy_attribute('_pre_array_sensor_name')
-    _testboard_channel_choices = _legacy_attribute('_array_channel_choices')
     _testboard_calibration_array_id = _legacy_attribute('_calibration_array_id')
     testboard_spi_clock_spin = _legacy_attribute('board_spi_clock_spin')
     testboard_spi_clock_label = _legacy_attribute('board_spi_clock_label')

@@ -177,8 +177,9 @@ class CaptureLifecycleMixin:
         from config.boards.capture import freeze_owner_context
         freeze_owner_context(self)
 
-        self.plot_widget.setMouseEnabled(x=False, y=False)
-        self.plot_widget.setMenuEnabled(False)
+        for widget in self._time_series_plot_widgets():
+            widget.setMouseEnabled(x=False, y=False)
+            widget.setMenuEnabled(False)
         # A stopped plot may have been panned/zoomed. Clipping the new live
         # curves to that old viewport can leave only one point and no line.
         self.plot_widget.enableAutoRange(axis='x', enable=True)
@@ -372,8 +373,9 @@ class CaptureLifecycleMixin:
         if not self.is_full_view:
             self.full_view_btn.setEnabled(True)
 
-        self.plot_widget.setMouseEnabled(x=True, y=True)
-        self.plot_widget.setMenuEnabled(True)
+        for widget in self._time_series_plot_widgets():
+            widget.setMouseEnabled(x=True, y=True)
+            widget.setMenuEnabled(True)
 
         self.statusBar().showMessage("Connected - Static Display Mode")
 

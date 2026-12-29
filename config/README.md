@@ -153,12 +153,10 @@ plot-update debouncing.
 - `on_configuration_success()` / `on_configuration_failed()` — finalize Configure button state after a run.
 - `verify_configuration()` — re-verify current `ArduinoStatus` against the active config without resending commands.
 - `update_start_button_state()` — refresh Start button enabled/style/text from connection and config validity.
-- `_reset_force_channel_checkbox_refs()` / `_should_show_force_channel_checkboxes()` /
-  `_add_force_channel_checkboxes(start_index)` / `_set_force_channel_checkboxes_checked(checked)`
-  — manage the optional Force X/Z overlay checkboxes appended after channel checkboxes.
-- `update_channel_list()` — rebuild the channel checkbox grid from current display specs.
+- `_should_show_force_channel_checkboxes()` / `_force_channel_descriptors()` — offer the Force X/Z overlay channels only while the force port is open.
+- `update_channel_list()` — refill `self.channel_selection` (ChannelSelectionModel) from the display specs plus force descriptors.
 - `update_rosette_channel_list()` — rebuild the Rosette (RS) checkbox grid, preserving prior checked state.
-- `select_all_channels()` / `deselect_all_channels()` / `select_all_rosette_channels()` /
+- `select_all_rosette_channels()` /
   `deselect_all_rosette_channels()` — bulk checkbox toggles.
 - `trigger_plot_update()` — restart the debounce timer that schedules a plot redraw.
 - `reset_graph_view()` — leave full-view mode and return to the normal windowed plot view.
