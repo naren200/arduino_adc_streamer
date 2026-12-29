@@ -191,8 +191,6 @@ def gui(tmp_path,monkeypatch):
 def test_gui_constraints_board_transition_and_default_controls(gui):
     assert gui.vref_combo.currentText()=='2.5 V'
     assert gui.testboard_spi_clock_spin.value()==20
-    assert gui.use_ground_check.isChecked()
-    gui.use_ground_check.setChecked(False)
     assert gui.repeat_spin.maximum()==3 and gui.repeat_spin.value()==1
     assert gui.buffer_spin.isHidden() and gui.channels_input.isHidden() and gui.ground_pin_spin.isHidden()
     assert gui.use_ground_check.isChecked()  # Vmid sampling defaults on for this board
